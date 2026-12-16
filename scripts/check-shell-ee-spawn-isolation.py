@@ -65,8 +65,8 @@ CALL_TOKEN = re.compile(
     r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.|(?<!\S)\#.*|\$\([^()]*\)|\[\[.*?\]\]|\(\(.*?\)\)|"""
     r"""[<>]&|&>>?|(?P<operator>&&|\|\||[;&|]|$)"""
 )
-CONDITION_CALL = re.compile(r"^(?:if|elif|while|until)\s+(?:!\s+)?(\w+)(?=[\s;]|$)")
-CASE_CALL = re.compile(r"^[\w.*?|/-]+\)\s+(\w+)(?:\s+[^;&|]*)?\s*;;(?:\s*#.*)?$")
+CASE_LABEL = r"^\(?[\w.*?|/-]+\)\s*"
+CASE_ARM = re.compile(CASE_LABEL + r"(.*?)\s*;;(?:\s*#.*)?$")
 # One assignment can contain quoted spaces, escaped separators or an empty
 # value. Read the whole word so NOTE="example HOME=here" never sets HOME.
 ASSIGNMENT = re.compile(r"""([A-Za-z_]\w*)=((?:[^\s'"\\;&|]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")*)""")
@@ -74,7 +74,8 @@ STANDALONE = re.compile(
     rf"(?P<export>export\s+)?(?P<assignments>{ASSIGNMENT.pattern}(?:\s+{ASSIGNMENT.pattern})*)(?:\s+#.*)?"
 )
 SPAWN = re.compile(
-    r"""(?:^|\$\(|[;&|]\s*|\b(?:if|then|exec|command|env|e2e_log_command)\s+)"""
+    rf"""(?:(?:^|\$\(|[;&|]\s*|{CASE_LABEL})(?:(?:if|elif|then|else|while|until|do)\s+)*"""
+    r"""|\b(?:exec|command|env|e2e_log_command)\s+)"""
     rf"""(?:!\s+)?(?P<assignments>(?:{ASSIGNMENT.pattern}\s+)*)"""
     r"""(?:\$\{env_(?:args|overrides)\[@\]\+\S+\s+)?"""
     r"""["']?(?:\$\{?(?:REAL_EE|LIVE_EE_BIN|EE_BIN(?:ARY|_RESOLVED|_ABS)?)\}?|ee|"""
@@ -97,16 +98,19 @@ def strip_comments(text: str) -> str:
 def spawns_ee(text: str) -> bool:
     code = strip_comments(text)
     return any(pattern.search(code) for pattern in SPAWN_PATTERNS) or any(
-        SPAWN.search(line.strip()) for line in code.splitlines()
+        SPAWN.search(FUNCTION.sub("", line.strip()).lstrip()) for line in code.splitlines()
     )
 
 
 def command_parts(line: str) -> list[tuple[str, str]]:
     """Keep shell order and scope for simple lists. Case patterns can contain pipes."""
-    if CASE_CALL.match(line) or line.endswith(";;"):
+    if arm := CASE_ARM.match(line):
+        return [(arm[1], "conditional")]
+    if line.endswith(";;"):
         return [(line, "parent")]
     parts = []
     group = []
+    group_start = 0
     start = 0
     previous = ""
     for match in CALL_TOKEN.finditer(line):
@@ -120,10 +124,14 @@ def command_parts(line: str) -> list[tuple[str, str]]:
             scope = "conditional"
         group.append((line[start:match.start()].strip(), scope))
         if operator in (";", "&", ""):
-            # A trailing & backgrounds the entire AND-OR list, including
-            # setup in "prepare && work &". A semicolon ends that list.
-            parts.extend((part, "child" if operator == "&" else mode) for part, mode in group)
+            # A background list shares one shell. In "unset HOME && work &"
+            # the unset reaches work, but never reaches the parent.
+            if operator == "&":
+                parts.append((line[group_start:match.start()].strip(), "child"))
+            else:
+                parts.extend(group)
             group = []
+            group_start = match.end()
         start = match.end()
         previous = operator
     return parts
@@ -183,17 +191,10 @@ def check_commands(
         line, callers, scope = pending.pop()
         if not line or line.startswith("#"):
             continue
-        if scope != "parent":
-            child_loaded, child_exported = loaded.copy(), exported.copy()
-            child = check_commands([line], functions, child_loaded, child_exported, callers, overrides)
-            if child == "unisolated":
-                return child
-            dispatched |= child == "isolated"
-            if scope == "conditional":
-                loaded.intersection_update(child_loaded)
-                exported.intersection_update(child_exported)
-            continue
-        word = line.split()[0]
+        # In "if test_a | test_b", only the tests run in children. The
+        # branch itself belongs to the shell that runs the body.
+        parts = line.split(maxsplit=1)
+        word = parts[0]
         if word in ("if", "case", "for", "while", "until"):
             branches.append((loaded.copy(), exported.copy()))
         if word in ("else", "elif", "fi", "esac", "done") and branches:
@@ -207,18 +208,29 @@ def check_commands(
             exported.intersection_update(branches[-1][1])
             if word not in ("else", "elif"):
                 branches.pop()
+        # An inline condition or body can run any command, including
+        # assignments and unsets. Reuse the ordinary command checks. A
+        # condition may invalidate earlier setup but cannot guarantee it.
+        if word in ("if", "elif", "while", "until", "then", "else", "do", "!"):
+            if len(parts) == 2:
+                if scope == "parent" and word in ("if", "elif", "while", "until"):
+                    scope = "conditional"
+                pending.append((parts[1], callers, scope))
+            continue
+        if scope != "parent":
+            child_loaded, child_exported = loaded.copy(), exported.copy()
+            child = check_commands([line], functions, child_loaded, child_exported, callers, overrides)
+            if child == "unisolated":
+                return child
+            dispatched |= child == "isolated"
+            if scope == "conditional":
+                loaded.intersection_update(child_loaded)
+                exported.intersection_update(child_exported)
+            continue
         # In result="$(read_pack ...)" the function runs now, with a copy
         # of the current environment. Its exports cannot protect later calls
         # in the parent. A quoted literal such as '$(read_pack)' does not run.
-        # A condition can dispatch a scenario, and an inline case arm can
-        # call it in turn. Inspect possible calls without crediting setup
-        # from a skipped arm. Unlike a substitution, a branch can unset a
-        # root in the current shell.
-        # Recognize case patterns (read|show) before looking for pipes.
-        branch = CONDITION_CALL.match(line) or CASE_CALL.match(line)
-        capture = CAPTURE.match(line)
-        call = branch or capture
-        if call and call[1] in functions and call[1] not in callers:
+        if (call := CAPTURE.match(line)) and call[1] in functions and call[1] not in callers:
             name = call[1]
             child_loaded, child_exported = loaded.copy(), exported.copy()
             child = check_commands(
@@ -227,9 +239,6 @@ def check_commands(
             if child == "unisolated":
                 return child
             dispatched |= child == "isolated"
-            if branch:
-                loaded.intersection_update(child_loaded)
-                exported.intersection_update(child_exported)
         # Substitutions in a setup argument execute before the helper.
         spawns = list(SPAWN.finditer(line))
         if spawns and "$(" in line and not ROOTS <= exported:
@@ -270,8 +279,12 @@ def check_commands(
                 args = shlex.split(line, comments=True)[1:]
             except ValueError:
                 args = line.split()[1:]
-            if word != "export" or any(arg.startswith("-") and "n" in arg for arg in args):
-                exported.difference_update(arg.partition("=")[0] for arg in args)
+            # A bare export preserves an existing value. Assignments missed
+            # by STANDALONE (e.g. export "HOME=") cannot establish safety.
+            unexport = any(arg.startswith("-") and "n" in arg for arg in args)
+            for arg in args:
+                if word != "export" or unexport or "=" in arg:
+                    exported.discard(arg.partition("=")[0])
         for spawn in spawns:
             dispatched = True
             if not ROOTS <= exported:
@@ -489,6 +502,14 @@ def self_test() -> int:
         ("lost state root", source + setup + "unset XDG_STATE_HOME\n" + spawn),
         ("quoted unset", source + setup + "unset -v 'HOME'\n" + spawn),
         ("export removed", source + setup + 'export -n "XDG_DATA_HOME"\n' + spawn),
+        ("quoted export assignment", source + setup + 'export "HOME="\n' + spawn),
+        ("export option terminator", source + setup + "export -- XDG_STATE_HOME=\n" + spawn),
+        ("inline unset", source + setup + "if true; then unset HOME; fi\n" + spawn),
+        ("inline else", source + setup + "if false; then true; else HOME=; fi\n" + spawn),
+        ("inline condition", source + setup + "if ! unset HOME; then true; fi\n" + spawn),
+        ("inline loop", source + setup + 'for i in x; do export -n "HOME"; done\n' + spawn),
+        ("inline case", source + setup + 'case x in\nx|y) unset HOME; true ;;\nesac\n' + spawn),
+        ("skipped piped condition", prepare + "if true | false; then prepare; fi\n" + spawn),
         ("shadowed root", source + setup + 'run() { local HOME=""; ee status; }\nrun\n'),
         ("unset after command", source + setup + "true; unset HOME\n" + spawn),
         ("conditional loss", source + setup + "test -n x && unset HOME\n" + spawn),
@@ -514,6 +535,8 @@ def self_test() -> int:
         ("background helper", prepare + "prepare &\n" + spawn),
         ("background AND list", prepare + "prepare&&true&\n" + spawn),
         ("background OR list", prepare + "prepare || exit 3 &\n" + spawn),
+        ("background unset reaches reader", prepare + "prepare; unset HOME && ee status & wait\n"),
+        ("background loss before pipe", prepare + "prepare; true && unset HOME && ee status | cat & wait\n"),
         ("substitution before background", prepare + 'prepare "$(echo ok)" &\n' + spawn),
         ("redirected background helper", prepare + "prepare 2>&1 &\n" + spawn),
         ("redirected pipeline", prepare + "prepare >out 2>&1 | cat\n" + spawn),
@@ -564,7 +587,12 @@ def self_test() -> int:
         ("called function", source + "prepare() {\n" + setup + "}\nprepare\n" + spawn),
         ("foreground helper", prepare + "prepare || exit 3\n" + spawn),
         ("foreground before background list", prepare + "prepare; true &\n" + spawn),
+        ("setup reaches background reader", prepare + "prepare && ee status & wait\n"),
+        ("pipeline unset stays local in background", prepare + "prepare; unset HOME | ee status & wait\n"),
         ("foreground before pipeline", prepare + "prepare && true | cat\n" + spawn),
+        ("inline launch after setup", prepare + "if true; then prepare; ee status; fi\n"),
+        ("pipeline unset in condition", source + setup + "if unset HOME | true; then true; fi\n" + spawn),
+        ("bare export keeps value", source + setup + 'export "HOME" NOTE="XDG_DATA_HOME="\n' + spawn),
         ("same-line setup and launch", prepare + "prepare; " + spawn),
         ("quoted separator", prepare + 'prepare; echo "; unset HOME" # ; unset HOME\n' + spawn),
         ("redirected helper", prepare + "prepare 2>&1\n" + spawn),
@@ -579,6 +607,17 @@ def self_test() -> int:
         ("overhaul setup", 'source "$DIR/lib/shared.sh"\nepic_setup case\n' + spawn),
     ):
         arm(label, isolation_status(script) == "isolated")
+    for script in (
+        "if false; then true; else ee status; fi",
+        "while ee status; do break; done",
+        "until ee status; do break; done",
+        "for x in one; do ee status; done",
+        "case one in\none|two) ee status ;;\nesac",
+        "read_pack() { ee status; }\nread_pack",
+        "read_pack() { if ee status; then true; fi; }\nread_pack",
+    ):
+        arm(f"inventory inline launch in {script.splitlines()[0]}", unisolated_shell_spawn(script) == 1)
+    arm("control words inside prose are inert", not spawns_ee('echo "while ee runs, do ee setup"'))
     arm(
         "indirect invocation stays unresolved",
         isolation_status('runner "$EE_BIN"') == "unresolved",
