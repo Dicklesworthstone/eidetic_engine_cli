@@ -30737,8 +30737,9 @@ mod tests {
             "live admission must resolve the actual canonical workspace row rather than synthesize its id: {initially_admitted:?}"
         );
 
-        // Count the actual batch reads across the widening probe and final
-        // visibility pass. A second hit with a stale witness must still fail.
+        // Measure only the final visibility pass. The widening probe also
+        // reads evidence for independent incident-card admission, which
+        // must not be counted as a visibility cache miss.
         {
             let reader = DbConnection::open_file_read_only(&database_path)
                 .map_err(|error| error.to_string())?;
@@ -30753,16 +30754,19 @@ mod tests {
             hit.metadata = None;
             for reuse in [false, true] {
                 let mut rows = reuse.then(BTreeMap::new);
+                let mut filter = SearchCandidateFilter::Workspace {
+                    connection: &reader,
+                    filters: SearchMemoryFilters::default(),
+                    pinned_evidence: rows.as_mut(),
+                };
+                let ids = filter
+                    .live_admitted_ids(&initial_options, std::slice::from_ref(&hit))
+                    .expect("workspace admission");
+                assert!(ids.contains(&evidence_id));
+                if let Some(rows) = &rows {
+                    assert!(rows.contains_key(&evidence_id));
+                }
                 let (visible, queries) = crate::db::capture_query_sql_for_test(|| {
-                    let mut filter = SearchCandidateFilter::Workspace {
-                        connection: &reader,
-                        filters: SearchMemoryFilters::default(),
-                        pinned_evidence: rows.as_mut(),
-                    };
-                    let ids = filter
-                        .live_admitted_ids(&initial_options, std::slice::from_ref(&hit))
-                        .expect("workspace admission");
-                    assert!(ids.contains(&evidence_id));
                     let mut stale = hit.clone();
                     stale.metadata = Some(serde_json::json!({"content_hash": "stale"}));
                     let mut degraded = Vec::new();
@@ -30784,7 +30788,7 @@ mod tests {
                     .iter()
                     .filter(|sql| sql.contains("FROM evidence_spans e WHERE e.id IN"))
                     .count();
-                assert_eq!(reads, if reuse { 1 } else { 2 });
+                assert_eq!(reads, usize::from(!reuse), "pinned row reuse = {reuse}");
             }
             snapshot.finish().map_err(|error| error.to_string())?;
         }
