@@ -70064,7 +70064,7 @@ where
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     };
     let threshold = wal_checkpoint_bytes_threshold();
-    if !database_path.exists() {
+    if matches!(database_path.try_exists(), Ok(false)) {
         // A missing addressed store is an addressing failure, not a
         // maintenance outcome: canonical storeless identity (exact
         // looked-for path, nearby stores first, conditional `ee init`
@@ -70076,6 +70076,36 @@ where
             stdout,
             stderr,
         );
+    }
+
+    // Even a schema-only open can create sidecars. Refuse damaged files
+    // before opening the engine, then check the visible source against the
+    // published generation before acquiring a writer or claiming a safe plan.
+    let blocked = crate::core::doctor::unreadable_database_file(&database_path).or_else(|| {
+        crate::core::index::check_checkpoint_generation(&workspace_path, &database_path)
+            .err()
+            .map(|reason| (crate::models::error_codes::DATABASE_UNAVAILABLE, reason))
+    });
+    if let Some((code, reason)) = blocked {
+        let data = serde_json::json!({
+            "schema": MAINTENANCE_RUN_SCHEMA_V1,
+            "command": "maintenance wal-checkpoint",
+            "requestedJob": "wal_checkpoint",
+            "workspace": workspace_path.display().to_string(),
+            "databasePath": database_path.display().to_string(),
+            "dryRun": args.dry_run,
+            "mode": args.mode.as_str(),
+            "durableMutation": false,
+            "summary": {"total": 1, "succeeded": 0, "skipped": 0, "failed": 1},
+            "checkpoint": null,
+            "code": "wal_checkpoint_source_unverified",
+            "errorCode": code.id,
+            "severity": "high",
+            "message": reason,
+            "repair": crate::core::index::REVIEW_SOURCE_BACKUPS,
+            "next": format!("Checkpoint withheld. {}. Preserve the store and review backups before retrying.", reason.trim_end_matches('.')),
+        });
+        return write_maintenance_response(cli, stdout, false, data);
     }
 
     let lock_holder = format!(
@@ -89359,6 +89389,88 @@ mod tests {
         .map_err(|e| e.to_string())?;
         assert_eq!(run(&[]).0, ProcessExitCode::Configuration);
         assert_eq!(read_wal(&default)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn maintenance_wal_checkpoint_refuses_damaged_sources_before_open() -> TestResult {
+        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let workspace = root.path().canonicalize().map_err(|e| e.to_string())?;
+        let seed = workspace.join("seed.db");
+        let db = crate::db::DbConnection::open_file(&seed).map_err(|e| e.to_string())?;
+        db.migrate().map_err(|e| e.to_string())?;
+        db.insert_workspace(
+            &crate::core::curate::stable_workspace_id(&workspace),
+            &crate::db::CreateWorkspaceInput {
+                path: workspace.display().to_string(),
+                name: None,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        db.close().map_err(|e| e.to_string())?;
+        let main = fs::read(&seed).map_err(|e| e.to_string())?;
+        let frames = fs::read(super::wal_sidecar_path(&seed)).map_err(|e| e.to_string())?;
+        assert!(main.len() >= 100 && frames.len() > 32);
+        let mut bad_header = frames.clone();
+        bad_header[0] ^= 1;
+        for (name, contents, sidecar, code) in [
+            ("empty", &[][..], None, "EE-E206"),
+            ("short-main", &main[..99], None, "EE-E202"),
+            ("short-wal", &main[..], Some(&frames[..13]), "EE-E207"),
+            ("bad-header", &main[..], Some(&bad_header[..]), "EE-E207"),
+            (
+                "torn",
+                &main[..],
+                Some(&frames[..frames.len() - 1]),
+                "EE-E207",
+            ),
+        ] {
+            let database = workspace.join(format!("{name}.db"));
+            let wal = super::wal_sidecar_path(&database);
+            fs::write(&database, contents).map_err(|e| e.to_string())?;
+            if let Some(bytes) = sidecar {
+                fs::write(&wal, bytes).map_err(|e| e.to_string())?;
+            }
+            for dry_run in [true, false] {
+                let mut argv = vec![
+                    "ee",
+                    "--workspace",
+                    workspace.to_str().ok_or("invalid workspace")?,
+                    "--json",
+                    "maintenance",
+                    "wal-checkpoint",
+                    "--database",
+                    database.to_str().ok_or("invalid database")?,
+                    "--mode",
+                    "truncate",
+                ];
+                if dry_run {
+                    argv.push("--dry-run");
+                }
+                let (exit, stdout, stderr) = invoke(&argv);
+                assert_eq!(
+                    exit,
+                    ProcessExitCode::UnsatisfiedDegradedMode,
+                    "{stdout} {stderr}"
+                );
+                let output: serde_json::Value =
+                    serde_json::from_str(&stdout).map_err(|e| e.to_string())?;
+                assert_eq!(output["success"], false);
+                let data = &output["data"];
+                assert_eq!(data["errorCode"], code);
+                assert_eq!(data["dryRun"], dry_run);
+                assert_eq!(data["durableMutation"], false);
+                assert_eq!(data.get("checkpoint"), Some(&serde_json::Value::Null));
+                assert_eq!(fs::read(&database).map_err(|e| e.to_string())?, contents);
+                if let Some(bytes) = sidecar {
+                    assert_eq!(fs::read(&wal).map_err(|e| e.to_string())?, bytes);
+                } else {
+                    assert!(!wal.exists());
+                }
+                assert!(!super::shm_sidecar_path(&database).exists());
+                assert!(!database.with_extension("write.lock").exists());
+            }
+        }
         Ok(())
     }
 

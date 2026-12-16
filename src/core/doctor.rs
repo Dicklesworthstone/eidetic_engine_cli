@@ -3913,7 +3913,7 @@ fn probe_database_path(workspace_path: &Path) -> Result<PathBuf, (ErrorCode, Str
     Ok(database_path)
 }
 
-fn unreadable_database_file(database_path: &Path) -> Option<(ErrorCode, String)> {
+pub(crate) fn unreadable_database_file(database_path: &Path) -> Option<(ErrorCode, String)> {
     use std::io::Read as _;
 
     // Match the engine's path policy before interpreting any bytes. A

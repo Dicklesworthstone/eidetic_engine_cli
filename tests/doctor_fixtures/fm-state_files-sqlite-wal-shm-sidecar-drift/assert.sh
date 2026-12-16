@@ -50,3 +50,27 @@ doctor_fixture_content_digest "$target" > "$base/after-fix.sha256"
 cmp "$base/before.sha256" "$base/after-fix.sha256"
 cmp "$base/seed.db" "$target/.ee/ee.db"
 cmp "$base/first.wal" "$target/.ee/ee.db-wal"
+
+# The explicit command must not apply the old WAL or offer a successful
+# preview of an operation Doctor just told the operator to withhold.
+assert_checkpoint_blocked() {
+    local dry="$1" report="$base/checkpoint-$1.json" rc=0
+    shift
+    "$ee_bin" maintenance wal-checkpoint --workspace "$target" --mode truncate \
+        --json "$@" > "$report" || rc=$?
+    test "$rc" -eq 6
+    jq -es --argjson dry "$dry" '
+        length == 1 and (.[0] |
+            .success == false and .data.dryRun == $dry and
+            .data.code == "wal_checkpoint_source_unverified" and
+            .data.errorCode == "EE-E207" and .data.durableMutation == false and
+            (.data | has("checkpoint") and .checkpoint == null) and
+            (.data.message | contains("newer than database generation")))
+    ' "$report" >/dev/null
+    cmp "$base/seed.db" "$target/.ee/ee.db"
+    cmp "$base/first.wal" "$target/.ee/ee.db-wal"
+    doctor_fixture_content_digest "$target" > "$base/checkpoint-$dry.sha256"
+    cmp "$base/before.sha256" "$base/checkpoint-$dry.sha256"
+}
+assert_checkpoint_blocked true --dry-run
+assert_checkpoint_blocked false

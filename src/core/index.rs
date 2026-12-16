@@ -11748,6 +11748,43 @@ fn index_vacuum_degraded_data_json(degraded: &[IndexVacuumDegradation]) -> Vec<s
 
 pub(crate) const REVIEW_SOURCE_BACKUPS: &str = "ee backup list --workspace .";
 
+/// Check the same generation reversal as Doctor before a checkpoint can
+/// apply an old but well-formed WAL to the main file. The caller has already
+/// checked the physical layout. Only compare watermarks here: never scan
+/// the corpus, load an embedder or repair the index as part of maintenance.
+pub(crate) fn check_checkpoint_generation(workspace: &Path, database: &Path) -> Result<(), String> {
+    let index_dir =
+        super::config_surface::resolve_workspace_index_dir(workspace, Some(database), None)
+            .map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    let Some(_lease) = IndexGenerationLease::try_read_for_inspection(&index_dir)
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(());
+    };
+    let Some(index) = parse_index_metadata(&index_dir)?.and_then(|metadata| metadata.generation)
+    else {
+        return Ok(());
+    };
+    let db = DbConnection::open_file_read_only(database).map_err(|error| error.to_string())?;
+    let source = source_snapshot::capture(&db, || {
+        let Some(id) = workspace_id_for_index_status(&db, workspace)? else {
+            return Ok(None);
+        };
+        Ok(db.get_workspace_generation(&id)?)
+    })
+    .map_err(|error| error.to_string())?;
+    if source.is_none() && index > 0 {
+        return Err(format!(
+            "Cannot verify the selected store against published index generation {index}"
+        ));
+    }
+    if let Some(reason) = source_generation_conflict(source, Some(index)) {
+        return Err(reason);
+    }
+    Ok(())
+}
+
 /// A restore, a mismatched WAL or a concurrent publication can put an
 /// index ahead of this snapshot. Rebuilding could erase the only evidence
 /// of a newer source. The mismatch alone cannot tell us which side is right.
