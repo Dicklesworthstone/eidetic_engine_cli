@@ -6662,6 +6662,19 @@ impl ManualRunner {
                 "See ee maintenance graph-snapshot-prune --help for supported --graph values.",
             );
         }
+        let limit = match graph_snapshot_prune_limit(self.options.item_limit) {
+            Ok(limit) => limit,
+            Err(message) => {
+                return steward_job_failure(
+                    GRAPH_SNAPSHOT_PRUNE_JOB_SCHEMA_V1,
+                    "graph_snapshot_prune_limit_too_large",
+                    message,
+                    self.options.dry_run,
+                    self.options.database_path.as_deref(),
+                    "Use the default batch size or a smaller --item-limit.",
+                );
+            }
+        };
         let opened = match self.open_workspace_database_for_job(
             GRAPH_SNAPSHOT_PRUNE_JOB_SCHEMA_V1,
             "graph_snapshot_prune",
@@ -6690,24 +6703,6 @@ impl ManualRunner {
                     );
                 }
             }
-        };
-        let limit = match self.options.item_limit {
-            Some(limit) => match u32::try_from(limit) {
-                Ok(limit) if limit <= GRAPH_SNAPSHOT_PRUNE_DEFAULT_LIMIT => limit,
-                _ => {
-                    return steward_job_failure(
-                        GRAPH_SNAPSHOT_PRUNE_JOB_SCHEMA_V1,
-                        "graph_snapshot_prune_limit_too_large",
-                        format!(
-                            "Graph snapshot prune item limit exceeds {GRAPH_SNAPSHOT_PRUNE_DEFAULT_LIMIT}"
-                        ),
-                        self.options.dry_run,
-                        Some(&opened.database_path),
-                        "Use the default batch size or a smaller --item-limit.",
-                    );
-                }
-            },
-            None => GRAPH_SNAPSHOT_PRUNE_DEFAULT_LIMIT,
         };
         let retention_days = GRAPH_SNAPSHOT_PRUNE_RETENTION_DAYS;
         let cutoff_timestamp = (Utc::now() - ChronoDuration::days(retention_days))
@@ -8696,6 +8691,20 @@ fn steward_read_env_u64(var: EnvVar) -> Option<u64> {
 
 fn steward_read_env_bool(var: EnvVar) -> Option<bool> {
     read_env_var(var).and_then(|raw| parse_env_bool_flag(&raw))
+}
+
+pub(crate) fn graph_snapshot_prune_limit(requested: Option<u64>) -> Result<u32, String> {
+    let Some(limit) = requested else {
+        return Ok(GRAPH_SNAPSHOT_PRUNE_DEFAULT_LIMIT);
+    };
+    u32::try_from(limit)
+        .ok()
+        .filter(|limit| *limit <= GRAPH_SNAPSHOT_PRUNE_DEFAULT_LIMIT)
+        .ok_or_else(|| {
+            format!(
+                "Graph snapshot prune --item-limit exceeds {GRAPH_SNAPSHOT_PRUNE_DEFAULT_LIMIT}"
+            )
+        })
 }
 
 fn graph_snapshot_prune_holder_id() -> String {
@@ -17141,6 +17150,34 @@ mod tests {
             "refresh-conflict lock should release after the runner returns",
         )?;
         connection.close().map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn graph_snapshot_prune_rejects_oversize_batches_before_store_access() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let database = temp.path().join("missing.db");
+        assert_eq!(graph_snapshot_prune_limit(None)?, 10_000);
+        assert_eq!(graph_snapshot_prune_limit(Some(10_000))?, 10_000);
+        assert_eq!(graph_snapshot_prune_limit(Some(0))?, 0);
+        for limit in [10_001, u64::MAX] {
+            for preview in [true, false] {
+                let mut runner = ManualRunner::new(
+                    RunnerOptions::new()
+                        .with_database_path(database.clone())
+                        .with_workspace_id(SCORE_WORKSPACE_ID)
+                        .with_item_limit(limit)
+                        .with_dry_run(preview),
+                );
+                let result = runner.run_job_type(JobType::GraphSnapshotPrune, None);
+                assert_eq!(result.outcome, RunOutcome::Failed);
+                let details = result.details.ok_or("missing oversize rejection")?;
+                assert_eq!(details["code"], "graph_snapshot_prune_limit_too_large");
+                assert_eq!(details["dryRun"], preview);
+                assert_eq!(details["durableMutation"], false);
+                assert!(!database.exists());
+            }
+        }
+        Ok(())
     }
 
     #[test]

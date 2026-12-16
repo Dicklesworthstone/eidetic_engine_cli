@@ -70632,6 +70632,17 @@ where
         };
         return write_domain_error(&error, cli.renderer(), stdout, &mut std::io::stderr());
     }
+    // A rejected batch is a usage error. It must not reach the history
+    // writer, which can create .ee even after the job itself fails.
+    if request.job_type == JobType::GraphSnapshotPrune
+        && let Err(message) = crate::steward::graph_snapshot_prune_limit(request.item_limit)
+    {
+        let error = DomainError::Usage {
+            message,
+            repair: Some("ee maintenance graph-snapshot-prune --help".to_owned()),
+        };
+        return write_domain_error(&error, cli.renderer(), stdout, &mut std::io::stderr());
+    }
     if request.after_memory.is_some()
         && (request.job_type != JobType::FreshnessSweep
             || request
@@ -70923,6 +70934,17 @@ where
                 .graph_snapshot_prune_type
                 .unwrap_or(crate::db::GraphSnapshotType::MemoryLinks);
             repair.push_str(&format!(" --graph {}", graph_type.as_str()));
+            if let Some(limit) = request.item_limit {
+                repair.push_str(&format!(" --item-limit {limit}"));
+            }
+            if let Some(ms) = request.time_limit_ms {
+                repair.push_str(&format!(" --time-limit-ms {ms}"));
+            }
+        }
+        // Retrying a failed preview must never turn it into a write. For
+        // prune failures always preview the current candidate set again.
+        if request.dry_run || request.job_type == JobType::GraphSnapshotPrune {
+            repair.push_str(" --dry-run");
         }
         for (flag, path) in [
             ("workspace", selected_workspace.as_deref()),
@@ -88997,13 +89019,42 @@ mod tests {
     }
 
     #[test]
+    fn graph_snapshot_prune_rejects_oversize_batches_before_history() -> TestResult {
+        for command in graph_snapshot_prune_cli_forms() {
+            for preview in [true, false] {
+                let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+                let workspace = directory.path().to_string_lossy().into_owned();
+                let mut arguments = vec!["ee", "--workspace", &workspace, "--json"];
+                arguments.extend(command.iter().copied());
+                arguments.extend(["--item-limit", "10001"]);
+                if preview {
+                    arguments.push("--dry-run");
+                }
+                let (exit, stdout, _) = invoke(&arguments);
+                assert_eq!(exit, ProcessExitCode::Usage, "{stdout}");
+                assert!(stdout.contains("--item-limit exceeds 10000"), "{stdout}");
+                assert!(!directory.path().join(".ee").exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn graph_snapshot_prune_missing_store_preview_preserves_family_in_repair() -> TestResult {
         for command in graph_snapshot_prune_cli_forms() {
             let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
             let workspace = directory.path().to_string_lossy().into_owned();
             let mut arguments = vec!["ee", "--workspace", &workspace, "--json"];
             arguments.extend(command);
-            arguments.extend(["--graph", "causal_evidence", "--dry-run"]);
+            arguments.extend([
+                "--graph",
+                "causal_evidence",
+                "--dry-run",
+                "--item-limit",
+                "2",
+                "--time-limit-ms",
+                "60000",
+            ]);
             let (exit, stdout, _) = invoke(&arguments);
             ensure(
                 exit != ProcessExitCode::Success,
@@ -89018,9 +89069,12 @@ mod tests {
                 degraded.iter().any(|entry| {
                     entry["repair"].as_str().is_some_and(|repair| {
                         repair.contains("ee job run graph_snapshot_prune --graph causal_evidence")
+                            && repair.contains(" --item-limit 2 ")
+                            && repair.contains(" --time-limit-ms 60000 ")
+                            && repair.split_whitespace().any(|arg| arg == "--dry-run")
                     })
                 }),
-                "failed prune repair retains the selected graph family",
+                "failed prune repair retains the family, preview mode and bounds",
             )?;
             ensure_equal(
                 &response["data"]["history"]["persisted"],

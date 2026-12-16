@@ -30,7 +30,8 @@ rebuilt from memory, link, evidence, and revision rows.
 
 ## Snapshot Families
 
-The graph-accretion rollout uses five operational snapshot families:
+Snapshot pruning supports the first five families below. Retrieval affinity
+uses a separate projection and refresh job.
 
 | Family | Stored type | Refresh trigger | Primary consumers |
 | --- | --- | --- | --- |
@@ -83,13 +84,16 @@ Archived snapshots are bounded derived data.
   and `ee job run graph_snapshot_prune --graph causal_evidence --json`.
 - `--graph` is rejected for other maintenance jobs. Unsupported families,
   retrieval affinity, and `all` are rejected before store access.
-- Each run is scoped to one workspace and one family. `--item-limit` bounds the
-  archived rows examined and deleted; the default is 10,000. Repeated bounded
-  runs drain an old backlog.
+- Each run covers one workspace and one family. `--item-limit` bounds the
+  eligible rows in a batch. The default and maximum are 10,000. Larger
+  requests fail before the store, locks or job history are opened. The
+  database may examine more rows to skip malformed timestamps.
 - Dry-run mode reports candidate counts and bytes without deleting rows,
   acquiring advisory or workspace maintenance locks, or writing job history.
-- Durable mode removes only rows with `status = archived` and
-  `created_at < now - 7 days`.
+- Durable mode removes only archived rows whose RFC 3339 creation instants
+  precede the seven-day cutoff. Equality and invalid dates are retained.
+  The writer rechecks the selected batch in its transaction and stops if
+  the selection changes or the job loses its budget.
 - Durable mode must never remove `valid`, `stale`, or `invalid` rows.
 - The source rows that built the snapshot are never deleted by snapshot pruning.
 
@@ -141,8 +145,9 @@ their existing workspace lock.
 
 ## Memory And Disk Budgets
 
-The target in-memory budget is 50 MB per snapshot family and 250 MB total for
-the five operational families.
+Runtime admission defaults to 250 MiB for a snapshot and 100 MiB per
+algorithm. The storage test measures a different quantity. It limits stored
+`metrics_json` to 50 MiB per family and 250 MiB across all five families.
 
 ## Retrieval affinity: rebuilding a derived projection
 
@@ -187,7 +192,7 @@ The storage-footprint contract for this bead is:
 
 - A deterministic 5k-memory fixture persists all five operational snapshot
   families.
-- Total `graph_snapshots.metrics_json` bytes for the fixture stay under 250 MB.
+- Total `graph_snapshots.metrics_json` bytes for the fixture stay within 250 MiB.
 - The test reports per-family byte counts so regressions are actionable.
 
 ## Refresh Cadence
@@ -218,7 +223,8 @@ envelope contract:
 - `repair` points to a concrete command.
 - Stable fields are ordered deterministically.
 
-Minimum fields for prune responses:
+The CLI returns the prune report at `.data.results[0].details` in the
+maintenance response. This example shows a preview with no candidates.
 
 ```json
 {
@@ -228,15 +234,21 @@ Minimum fields for prune responses:
   "graphType": "memory_links",
   "dryRun": true,
   "retentionDays": 7,
+  "cutoffTimestamp": "2026-05-08T00:00:00Z",
   "candidateCount": 0,
   "prunedCount": 0,
   "candidateBytes": 0,
   "prunedBytes": 0,
   "oldestRetainedAt": null,
+  "candidates": [],
   "lock": {
     "resourceType": "graph_snapshot_prune",
-    "resourceId": "wsp_...:memory_links"
-  }
+    "resourceId": "wsp_...:memory_links",
+    "ttlSeconds": 300,
+    "acquired": false,
+    "holderId": null
+  },
+  "degraded": []
 }
 ```
 
@@ -284,10 +296,11 @@ Snapshot pruning is safe only for archived derived rows. Agents should start
 with dry-run mode and inspect counts before allowing a durable maintenance run:
 
 ```bash
-ee maintenance graph-snapshot-prune --workspace . --dry-run --json
+ee maintenance graph-snapshot-prune --workspace . --dry-run --json |
+  jq '.data.results[0].details | {schema, graphType, dryRun, candidateCount, prunedCount, candidateBytes, prunedBytes}'
 ```
 
-Expected dry-run shape:
+Example output for a batch of twelve eligible snapshots
 
 ```json
 {
@@ -301,55 +314,25 @@ Expected dry-run shape:
 }
 ```
 
-Agent interpretation: a dry-run response is evidence for a maintenance plan,
-not permission to delete source data. The prune surface never deletes memories,
-links, evidence, revisions, packs, or source databases.
+If a prune fails, the job retry command requests a fresh preview. It preserves
+the selected graph family and explicit item and time limits. Inspect the
+candidate set before choosing to run a durable prune.
 
-## Implementation Checklist
+## Lifecycle tests
 
-- Add per-graph-type advisory lock IDs instead of a workspace-wide graph
-  snapshot lock. (Implemented for refresh writes and prune jobs.)
-- Archive older valid snapshots inside the same transaction that inserts a new
-  valid snapshot.
-- Add repository helpers for listing and pruning archived snapshots by
-  workspace, graph type, status, and cutoff timestamp. (Implemented for
-  archived candidate listing and prune execution.)
-- Add `GraphSnapshotPrune` to the maintenance job taxonomy. (Taxonomy entry and
-  DB-backed runner surface support all five operational families.)
-- Add the `ee maintenance graph-snapshot-prune` command or an equivalent
-  subcommand that delegates to the same job handler. (Dedicated CLI route is
-  implemented and delegates to the `GraphSnapshotPrune` steward job.)
-- Add `ee.graph.snapshot_prune.v1` schema documentation if the prune command
-  emits its own payload. (Schema covers all five families and nullable preview
-  lock holders.)
-- Add a focused unit test for per-type lock independence and prune/refresh
-  conflict behavior.
-- Add a focused unit test that a new valid snapshot archives only older valid
-  snapshots of the same graph type.
-- Add a focused unit test that prune removes only archived rows older than the
-  retention cutoff.
-- Add the 5k-memory storage-footprint contract test. (Implemented as a
-  DB-level compact metrics payload contract for the five operational families.)
+| Behavior | Where to look |
+| --- | --- |
+| Family selection, safe retries, job history and preview side effects | `graph_snapshot_prune_` tests in `src/cli/mod.rs` |
+| Family isolation, refresh lock conflicts, bounded batches and cancellation | `src/steward/mod.rs` |
+| Cutoff equality, invalid timestamps, transaction rechecks and retained rows | `graph_snapshot_prune_only_removes_old_archived_same_type_rows` in `src/db/mod.rs` |
+| Empty replacements, failed refresh and eviction | `typed_graph_snapshot_` tests in `src/graph/mod.rs` |
+| Preview and durable report fields | [Prune schema](../schemas/ee.graph.snapshot_prune.v1.json) and `graph_snapshot_prune_schema_documents_archived_row_safety` |
 
-## Implementation Status
-
-This page is the contract for `bd-bife.7`, but the bead is not complete until
-the runtime and test evidence below exists. Keep this table in sync with tracker
-comments so agents can distinguish documented policy from implemented behavior.
-
-| Area | Current status | Remaining proof |
-| --- | --- | --- |
-| Lifecycle policy document | Documented here, including family list, status transitions, 7-day retention, locks, budgets, refresh cadence, and JSON shape. | Keep this page updated when the runtime surface changes. |
-| Same-type archival | A new valid snapshot archives prior valid snapshots for the same workspace and family. Typed sources that become empty persist an empty replacement and evict old algorithm results. | Execute the new populated-to-empty, source-error, and export regressions through RCH. |
-| Per-type refresh locks | Implemented for refresh writes with graph-type scoped `graph_snapshot` advisory lock IDs. | Keep the focused lock-scope test green under the full remote suite. |
-| Prune repository helpers | Implemented for archived candidate listing and prune execution in `DbConnection`. | Keep the focused archived-row safety test green under the remote suite. |
-| Prune response schema | Documented as `docs/schemas/ee.graph.snapshot_prune.v1.json`; exported through the public schema registry with drift coverage. | Keep the schema aligned as graph-family and lock options expand. |
-| Prune job taxonomy | `graph_snapshot_prune` performs bounded archived-row pruning for any one of the five operational families. Public runner options reject unsupported families before store access. | Execute the all-family runner matrix and unsupported-family regressions through RCH. |
-| Prune CLI/job surface | The dedicated command, `maintenance run`, and `job run` thread `--graph` into the same runner. The default remains `memory_links`. Previews report `lock.acquired=false` and `holderId=null`; durable runs include a holder. | Execute parser, dispatch, and preview side-effect coverage through RCH. |
-| Prune locking | Implemented for durable prune jobs with a per-type `graph_snapshot_prune` advisory lock plus the matching per-type `graph_snapshot` lock, so pruning conflicts with same-family refresh while different graph families remain independently lockable. | Keep the focused prune/refresh conflict test green under the remote suite. |
-| Prune safety test | Coverage includes strict cutoff equality, old archived rows, young/active/stale/invalid rows, other families and workspaces, bounded repeated runs, and independent family locks. | New tests are authored; runtime verification remains pending. |
-| Storage footprint contract | Implemented as a DB-level 5k-memory fixture contract that stores one compact metrics payload for each operational snapshot family and checks <= 50 MB per family / <= 250 MB total. | Replace the compact fixture with live producer output once all five family builders are wired. |
-| RCH verification | Historical evidence predates these lifecycle and family-selector changes. The current changes received source review only; no attached execution environment was available. | RCH-only focused and relevant broader gates; no local Cargo fallback. |
+`graph_snapshot_storage_footprint_5k_fixture_stays_under_budget` uses the
+production graph builders on deterministic inputs, including synthetic
+centrality scores. It reads each stored payload back, checks node and edge
+counts and measures the serialized bytes. Peak runtime memory and live
+centrality computation require separate measurements.
 
 ## Non-Goals
 

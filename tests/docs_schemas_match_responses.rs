@@ -1110,6 +1110,20 @@ fn graph_snapshot_prune_schema_documents_archived_row_safety() -> TestResult {
                 .map_err(|error| format!("{graph_type} dry_run={dry_run}: {error}"))?;
         }
     }
+    for unsupported in [
+        "session_graph",
+        "procedure_graph",
+        "evidence_graph",
+        "composite",
+        "retrieval_affinity",
+        "all",
+    ] {
+        let mut report = example.clone();
+        report["graphType"] = serde_json::json!(unsupported);
+        if validate_json_schema(&report, &schema, &schema, "$.prune").is_ok() {
+            return Err(format!("prune schema accepted unsupported {unsupported}"));
+        }
+    }
 
     Ok(())
 }

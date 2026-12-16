@@ -103,10 +103,6 @@
       "type": "string",
       "enum": [
         "memory_links",
-        "session_graph",
-        "procedure_graph",
-        "evidence_graph",
-        "composite",
         "causal_evidence",
         "revision_dag",
         "rule_provenance",
