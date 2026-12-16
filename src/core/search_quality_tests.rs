@@ -1994,16 +1994,26 @@ fn filtered_collection_preserves_exclusion_admission_after_runtime_recovery() {
     documents.push(IndexableDocument::new(matching.as_str(), BODY));
     let producer = build_filtered_candidate_test_index(&fixture, documents);
     producer.fail_inference.store(true, Ordering::Relaxed);
-    let mut options = fixture.options();
-    options.query = "qualityquasar -excludedword".to_owned();
-    let index = options.resolve_index_dir();
-    let reader = DbConnection::open_file_read_only(options.resolve_database_path()).unwrap();
-    crate::core::run_cli_with_cx(Duration::from_secs(60), |cx| async move {
-        for source_mode in [
-            SearchSourceMode::LexicalOnly,
-            SearchSourceMode::SemanticOnly,
-            SearchSourceMode::Hybrid,
-        ] {
+    for (source_mode, restore_sources) in [
+        (SearchSourceMode::LexicalOnly, false),
+        (SearchSourceMode::SemanticOnly, false),
+        (SearchSourceMode::Hybrid, false),
+        (SearchSourceMode::Hybrid, true),
+    ] {
+        if restore_sources {
+            // Give the native hybrid arm real text to check. These notes
+            // still cannot satisfy the requested failure filter.
+            for number in 1..=120 {
+                fixture.memory_with_content(number, 1.0, 1.0, now, "qualityquasar qualityquasar");
+            }
+        }
+        let mut options = fixture.options();
+        options.query = "qualityquasar -excludedword".to_owned();
+        let index = options.resolve_index_dir();
+        let reader = DbConnection::open_file_read_only(options.resolve_database_path()).unwrap();
+        let matching = matching.as_str();
+        let producer = producer.clone();
+        crate::core::run_cli_with_cx(Duration::from_secs(60), |cx| async move {
             producer.embeds.store(0, Ordering::Relaxed);
             let mut trace = SearchPerformanceTrace::default();
             let result = search_filtered_sync_with_performance(
@@ -2015,7 +2025,7 @@ fn filtered_collection_preserves_exclusion_admission_after_runtime_recovery() {
                 Deterministic::from_seed(0),
                 SearchRerankRuntime::disabled(),
                 SearchFusionWeights::default(),
-                Some(producer.clone()),
+                Some(producer),
                 Some((&options, &reader)),
                 SearchCandidateFilter::Workspace {
                     connection: &reader,
@@ -2027,8 +2037,18 @@ fn filtered_collection_preserves_exclusion_admission_after_runtime_recovery() {
                 },
                 &mut trace,
             )
-            .await
-            .unwrap();
+            .await;
+            if source_mode == SearchSourceMode::Hybrid && !restore_sources {
+                // The native lexical arm must verify every candidate for
+                // negations. An inference outage cannot mask that refusal.
+                assert_eq!(
+                    result.err().map(|error| error.to_string()),
+                    Some(search_exclusion_source_error().to_string()),
+                    "missing exclusion text must stop hybrid search"
+                );
+                return;
+            }
+            let result = result.unwrap();
             assert_eq!(result.applied, SearchSourceMode::LexicalOnly);
             assert_eq!(result.hits.len(), 1, "{source_mode:?}");
             assert_eq!(result.hits[0].doc_id, matching, "{source_mode:?}");
@@ -2040,7 +2060,7 @@ fn filtered_collection_preserves_exclusion_admission_after_runtime_recovery() {
                     .filter(|timing| timing.name == "searchSync::planCache")
                     .count(),
                 2,
-                "authoritative source pruning must trigger a second round"
+                "source admission or kind filtering must trigger a second round"
             );
             assert_eq!(
                 trace
@@ -2065,9 +2085,9 @@ fn filtered_collection_preserves_exclusion_admission_after_runtime_recovery() {
                     .iter()
                     .all(|entry| { entry.code != "search_filter_candidate_budget_exhausted" })
             );
-        }
-    })
-    .unwrap();
+        })
+        .unwrap();
+    }
 }
 
 #[test]
@@ -2135,8 +2155,8 @@ fn filtered_semantic_negations_refill_a_native_post_filter_shortage() {
                     .iter()
                     .filter(|timing| timing.name == "searchSync::planCache")
                     .count(),
-                2,
-                "the initial 300 native candidates are all excluded, not exhausted"
+                1,
+                "native negation refill should supply all 100 matches in one ee round"
             );
             assert!(result.degraded.is_empty());
         }

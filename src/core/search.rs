@@ -11036,10 +11036,9 @@ impl<'a> SearchExclusionTextProvider<'a> {
     }
 
     fn retain_verified(&self, candidates: &mut Vec<crate::search::ScoredResult>) {
-        // Upstream's Option callback treats missing text as "no exclusion".
-        // Explicitly withhold missing/non-admitted rows here; do not invent a
-        // document body to force the upstream matcher to discard them. Existing
-        // live-admission gates similarly run after candidate collection.
+        // Native negation matching can refuse the whole query on missing
+        // text. Independently verify every returned identity, including
+        // candidates that did not go through the text callback.
         candidates.retain(|candidate| self.text_for_doc(&candidate.doc_id).is_some());
     }
 
@@ -17870,6 +17869,13 @@ pub(crate) fn map_frankensearch_error(
             phase: backend_phase,
             reason,
         } => search_backend_cancelled(cx, phase, &backend_phase, &reason),
+        // Missing or non-admitted source text is an exclusion refusal, not
+        // a bad user setting or a recoverable embedding outage.
+        frankensearch::SearchError::InvalidConfig { field, .. }
+            if field == "search.exclusion_text" =>
+        {
+            search_exclusion_source_error()
+        }
         // These fields identify refusal to use vectors from a different or
         // unverifiable producer. Keep malformed headers and unrelated config
         // failures on the integrity-error path; never infer this from prose.
@@ -22981,9 +22987,8 @@ mod tests {
             for id in unavailable {
                 assert!(provider.text_for_doc(id).is_none(), "admitted {id}");
             }
-            // Upstream keeps candidates whose callback returns None. The
-            // explicit retention gate must remove those IDs while preserving
-            // unrelated positively admitted results.
+            // Independently test the final retention gate with a mixed
+            // batch, even if native matching would refuse it earlier.
             let mut candidates = unavailable
                 .into_iter()
                 .chain([MEMORY])
