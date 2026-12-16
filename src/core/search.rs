@@ -2263,6 +2263,10 @@ impl PackSearchHandoff {
                 });
             }
         }
+        // Live admission replaces native metadata from the source. Reapply
+        // the handoff boundary after scoring, including for a refreshed rule
+        // whose workspace field now contains the absolute store path.
+        redact_pack_search_hits(&mut self.report.results);
         if self.report.results.is_empty() && self.report.status == SearchStatus::Success {
             self.report.status = SearchStatus::NoResults;
         }
@@ -9149,6 +9153,14 @@ pub(crate) fn run_pack_search_with_cached_local_embedder(
     run_pack_search_with_runtime_and_cached_local_embedder(options, loaded, None, false)
 }
 
+fn redact_pack_search_hits(hits: &mut [SearchHit]) {
+    for hit in hits {
+        if let Some(metadata) = &mut hit.metadata {
+            *metadata = crate::core::support_bundle::redact_json_value(metadata);
+        }
+    }
+}
+
 pub(crate) fn run_pack_search_with_runtime_and_cached_local_embedder(
     options: &SearchOptions,
     loaded: Option<crate::core::index::CachedLocalEmbedder>,
@@ -9204,17 +9216,9 @@ pub(crate) fn run_pack_search_with_runtime_and_cached_local_embedder(
     // The receiving pack resolves bodies and provenance from its own stores.
     // Keep internal scope/mesh routing metadata, but never make this internal
     // transport an alternate route to unredacted indexed content.
-    for hit in &mut report.results {
-        if let Some(metadata) = &mut hit.metadata {
-            *metadata = crate::core::support_bundle::redact_json_value(metadata);
-        }
-    }
+    redact_pack_search_hits(&mut report.results);
     if let Some(assist) = &mut report.query_assist {
-        for hit in &mut assist.did_you_mean {
-            if let Some(metadata) = &mut hit.metadata {
-                *metadata = crate::core::support_bundle::redact_json_value(metadata);
-            }
-        }
+        redact_pack_search_hits(&mut assist.did_you_mean);
         for reformulation in &mut assist.reformulations {
             reformulation.query =
                 crate::policy::redact_secret_like_content(&reformulation.query).content;

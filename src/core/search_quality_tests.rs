@@ -554,8 +554,22 @@ fn lexical_search_and_diagnostics_ignore_unrelated_semantic_identity() {
     options.speed = SpeedMode::Default;
     for mode in [SearchSourceMode::SemanticOnly, SearchSourceMode::Hybrid] {
         options.source_mode = mode;
-        assert!(run_search_with_embedder(&options, unrelated.clone()).is_err());
-        assert!(diagnostic_with_identity(&options, unrelated.clone()).is_err());
+        // Search returns an index-error report. The diagnostic entry point
+        // rejects the producer before collecting any component scores.
+        let refused = run_search_with_embedder(&options, unrelated.clone()).unwrap();
+        assert_eq!(refused.status, SearchStatus::IndexError);
+        assert!(refused.results.is_empty());
+        assert!(!refused.source_mode_fallback);
+        assert!(
+            refused
+                .degraded
+                .iter()
+                .any(|entry| entry.code == "index_incompatible")
+        );
+        assert!(matches!(
+            diagnostic_with_identity(&options, unrelated.clone()),
+            Err(SearchError::IndexIncompatible(_))
+        ));
     }
     assert_eq!(unrelated.embeds.load(Ordering::Relaxed), 0);
 }
@@ -872,15 +886,21 @@ fn operator_anchor_penalty_ranks_persisted_code_states_and_abstains_for_history(
         assert_eq!(scoring["components"]["freshnessDrift"], 1.0);
     }
 
-    fixture.db.execute_raw("DROP TABLE memory_anchors").unwrap();
+    // Keep the real memory rows available while the optional signal store
+    // has no schema. DDL on the live store can conflict with a pinned reader.
+    let ids: Vec<_> = hits.iter().map(|hit| hit.doc_id.as_str()).collect();
+    let memories = fixture.db.get_memories_by_id_seeks(&ids).unwrap();
+    assert_eq!(memories.len(), hits.len());
+    let missing = DbConnection::open_memory().unwrap();
+    assert!(missing.list_memory_anchors_batch(&ids).is_err());
     let mut degraded = Vec::new();
     apply_quality_scoring(
         &fixture.options(),
         &mut hits,
         config,
         Utc::now(),
-        Some(&fixture.db),
-        None,
+        Some(&missing),
+        Some(&memories),
         None,
         &mut degraded,
     );
@@ -890,7 +910,8 @@ fn operator_anchor_penalty_ranks_persisted_code_states_and_abstains_for_history(
             .any(|entry| entry.code == "search_quality_signals_unavailable")
     );
     assert!(hits.iter().all(|hit| {
-        hit.ranking_components_json().unwrap()["observedSignals"]["freshnessDrift"] == false
+        let signals = &hit.ranking_components_json().unwrap()["observedSignals"];
+        signals["confidence"] == true && signals["freshnessDrift"] == false
     }));
 }
 
@@ -3020,14 +3041,12 @@ fn global_memory_ownership_admission_uses_the_pinned_local_source() {
     assert!(retain_global_memories_without_local_owners(&reader, &mut malformed).is_err());
     assert_eq!(malformed, candidates, "failed admission must stay atomic");
 
-    fixture
-        .db
-        .execute_raw("ALTER TABLE memories RENAME TO unavailable_global_collision_sources")
-        .unwrap();
+    let missing = DbConnection::open_memory().unwrap();
+    assert!(missing.get_memory(&id).is_err());
     let mut unavailable = candidates.clone();
-    assert!(retain_global_memories_without_local_owners(&reader, &mut unavailable).is_err());
+    assert!(retain_global_memories_without_local_owners(&missing, &mut unavailable).is_err());
     assert_eq!(unavailable, candidates);
-    retain_global_memories_without_local_owners(&reader, &mut Vec::new()).unwrap();
+    retain_global_memories_without_local_owners(&missing, &mut Vec::new()).unwrap();
 }
 
 #[test]
@@ -3035,18 +3054,22 @@ fn unavailable_feedback_is_neutral_and_never_claims_observed_zero_harm() {
     let fixture = Fixture::new();
     let id = fixture.memory(1, 0.8, 0.7, Utc::now());
     let mut hits = fixture.search().results;
-    fixture
-        .db
-        .execute_raw("ALTER TABLE feedback_events RENAME TO unavailable_feedback_events")
-        .unwrap();
+    let memories = fixture.db.get_memories_by_id_seeks(&[&id]).unwrap();
+    let missing = DbConnection::open_memory().unwrap();
+    let now = Utc::now();
+    assert!(
+        missing
+            .memory_harmful_feedback_counts_at(&fixture.workspace, &[&id], now)
+            .is_err()
+    );
     let mut degraded = Vec::new();
     apply_quality_scoring(
         &fixture.options(),
         &mut hits,
         SearchScoringConfig::default(),
-        Utc::now(),
-        Some(&fixture.db),
-        None,
+        now,
+        Some(&missing),
+        Some(&memories),
         None,
         &mut degraded,
     );
@@ -3056,6 +3079,7 @@ fn unavailable_feedback_is_neutral_and_never_claims_observed_zero_harm() {
         .unwrap()
         .ranking_components_json()
         .unwrap();
+    assert_eq!(scoring["observedSignals"]["confidence"], true);
     assert!(scoring["inputs"]["harmfulCount"].is_null());
     assert_eq!(scoring["observedSignals"]["harmfulPenalty"], false);
     assert_eq!(scoring["components"]["harmfulPenalty"], 1.0);
@@ -4308,6 +4332,12 @@ fn handoff_native_rehydration_preserves_calibration_and_exact_pack_selection() {
             let (_, queries) = crate::db::capture_query_sql_for_test(|| {
                 handoff.revalidate_with_feedback(&search_options, reader, Some(&validated));
             });
+            assert!(
+                !serde_json::to_string(&handoff.report.results)
+                    .unwrap()
+                    .contains(fixture.root.to_str().unwrap()),
+                "rehydrated metadata must not expose the workspace path"
+            );
             assert_eq!(
                 serde_json::to_value(&handoff.report.results).unwrap(),
                 before_results
