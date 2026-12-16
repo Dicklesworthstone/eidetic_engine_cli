@@ -60,15 +60,17 @@ CAPTURE = re.compile(
     r'^(?:(?:local|export|readonly|declare)\s+)?[A-Za-z_]\w*="?\$\(\s*(\w+)(?=[\s)])'
 )
 # Consume case patterns before treating their alternatives as pipelines.
-CASE_PATTERN = r"""(?:[\w.*?/@+-]+|'[^']*'|"(?:[^"\\]|\\.)*")"""
-CASE_LABEL = rf"""\(?\s*{CASE_PATTERN}(?:\s*\|\s*{CASE_PATTERN})*\s*\)\s*"""
-CASE_HEADER = rf"""case\s+(?:{CASE_PATTERN}|\$\w+|\$\{{[^}}]+\}})\s+in"""
+# One word can mix literals, bracket globs, quotes and escaped separators.
+# A standalone "(ee)" is a subshell, not the start of an arm.
+CASE_PATTERN = r"""(?!#)(?:[^\s'"\\;&|()<>$]|\$(?!\{)|\$\{[^}]*\}|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)+"""
+CASE_LABEL = rf"""(?!\([^()]*\)\s*(?:[;&|]|$))\(?\s*{CASE_PATTERN}(?:\s*\|\s*{CASE_PATTERN})*\s*\)\s*"""
+CASE_HEADER = rf"""case\s+{CASE_PATTERN}\s+in"""
 # Skip quoted words, simple substitutions, tests and descriptor redirections
 # before recognizing a command boundary. "prep 2>&1 &" still runs in a child.
 CALL_TOKEN = re.compile(
-    rf"""(?:^|(?<=;))\s*(?:(?P<header>{CASE_HEADER})\s+)?(?P<label>{CASE_LABEL})|"""
+    rf"""(?:^|(?<=;)|(?<=;&))\s*(?:(?P<header>{CASE_HEADER})\s+)?(?P<label>{CASE_LABEL})|"""
     r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.|(?<!\S)\#.*|\$\([^()]*\)|\[\[.*?\]\]|\(\(.*?\)\)|"""
-    r"""[<>]&|&>>?|(?P<operator>&&|\|\||;;|[;&|]|$)"""
+    r"""[<>]&|&>>?|(?P<operator>&&|\|\||;;&|;&|;;|[;&|]|$)"""
 )
 # One assignment can contain quoted spaces, escaped separators or an empty
 # value. Read the whole word so NOTE="example HOME=here" never sets HOME.
@@ -77,7 +79,7 @@ STANDALONE = re.compile(
     rf"(?P<export>export\s+)?(?P<assignments>{ASSIGNMENT.pattern}(?:\s+{ASSIGNMENT.pattern})*)(?:\s+#.*)?"
 )
 SPAWN = re.compile(
-    r"""(?:(?:^|\$\(|[;&|]\s*)(?:(?:if|elif|then|else|while|until|do)\s+)*"""
+    r"""(?:(?:^(?:\(\s*)?|\$\(|[;&|]\s*)(?:(?:if|elif|then|else|while|until|do)\s+)*"""
     r"""|\b(?:exec|command|env|e2e_log_command)\s+)"""
     rf"""(?:!\s+)?(?P<assignments>(?:{ASSIGNMENT.pattern}\s+)*)"""
     r"""(?:\$\{env_(?:args|overrides)\[@\]\+\S+\s+)?"""
@@ -128,15 +130,15 @@ def command_parts(line: str) -> list[tuple[str, str]]:
         elif previous in ("&&", "||"):
             scope = "conditional"
         group.append((line[start:match.start()].strip(), scope))
-        if operator in (";", ";;", "&", ""):
+        if operator in (";", ";;", ";&", ";;&", "&", ""):
             # A background list shares one shell. In "unset HOME && work &"
             # the unset reaches work, but never reaches the parent.
             if operator == "&":
                 parts.append((line[group_start:match.start()].strip(), "child"))
             else:
                 parts.extend(group)
-                if operator == ";;":
-                    parts.append((";;", "parent"))
+                if operator in (";;", ";&", ";;&"):
+                    parts.append((operator, "parent"))
             group = []
             group_start = match.end()
         start = match.end()
@@ -207,15 +209,21 @@ def check_commands(
             branches.append((loaded.copy(), exported.copy()))
             if word == "case":
                 case_entries.append((loaded.copy(), exported.copy()))
-        if word == ";;" and case_entries and branches:
+        if word in (";;", ";&", ";;&") and case_entries and branches:
             # Each arm starts from the same environment. Save its losses
             # for esac, but never let its setup authorize a sibling arm.
             branches[-1][0].intersection_update(loaded)
             branches[-1][1].intersection_update(exported)
-            loaded.clear()
-            loaded.update(case_entries[-1][0])
-            exported.clear()
-            exported.update(case_entries[-1][1])
+            # Bash fallthrough may carry a loss into the next arm, which
+            # might also be entered directly without any earlier setup.
+            if word == ";;":
+                loaded.clear()
+                loaded.update(case_entries[-1][0])
+                exported.clear()
+                exported.update(case_entries[-1][1])
+            else:
+                loaded.intersection_update(case_entries[-1][0])
+                exported.intersection_update(case_entries[-1][1])
             continue
         if word == "esac" and case_entries:
             case_entries.pop()
@@ -538,6 +546,9 @@ def self_test() -> int:
          "case x in\ny)\n" + source + ";;\nx)\n" + setup + spawn + ";;\nesac\n"),
         ("nested case loses root", source + setup + "case x in\nx)\ncase y in y) unset HOME ;; esac\n;;\nesac\n" + spawn),
         ("case loss survives later arms", source + setup + "case x in\nx) unset HOME ;; y) true ;;\nesac\n" + spawn),
+        ("case fallthrough carries unset", source + setup + "case x in x) unset HOME ;& y) ee status ;; esac"),
+        ("case retest carries unset", source + setup + "case x in x) unset HOME ;;& [xy]) ee status ;; esac"),
+        ("skipped fallthrough setup", prepare + "case x in y) prepare ;& x) ee status ;; esac"),
         ("skipped piped condition", prepare + "if true | false; then prepare; fi\n" + spawn),
         ("shadowed root", source + setup + 'run() { local HOME=""; ee status; }\nrun\n'),
         ("unset after command", source + setup + "true; unset HOME\n" + spawn),
@@ -622,6 +633,8 @@ def self_test() -> int:
         ("inline launch after setup", prepare + "if true; then prepare; ee status; fi\n"),
         ("pipeline unset in condition", source + setup + "if unset HOME | true; then true; fi\n" + spawn),
         ("case setup reaches same arm", prepare + "case x in\nx|y) prepare\nee status ;;\nesac\n"),
+        ("glob arm setup reaches launch", prepare + 'case x in [a-z] | "y"*) prepare; (ee status) ;; esac'),
+        ("isolated subshell", source + setup + "(ee)"),
         ("case pipeline stays local", source + setup + "case x in\nx|y) unset HOME | cat\n;;\nesac\n" + spawn),
         ("case loss stays out of sibling", source + setup + "case x in y) unset HOME ;; x) ee status ;; esac\n"),
         ("quoted case separator", prepare + 'case x in\nx) prepare; echo ";;"; ee status ;;\nesac\n'),
@@ -647,6 +660,12 @@ def self_test() -> int:
         "for x in one; do ee status; done",
         "case one in\none|two) ee status ;;\nesac",
         'case "$1" in "one" | two) ee status ;; esac',
+        "case x in [[:alpha:]]) ee status ;; esac",
+        'case x in "$prefix"*) ee status ;; esac',
+        r"case x in y\)|x) ee status ;; esac",
+        'case ${1:-two words} in $pattern) ee status ;; esac',
+        "(ee)",
+        "(ee status)",
         "read_pack() { ee status; }\nread_pack",
         "read_pack() { if ee status; then true; fi; }\nread_pack",
     ):
