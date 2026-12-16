@@ -961,6 +961,7 @@ pub fn preserve_shard_fanout_source_database(
 /// TRUNCATE checkpoint leaves the WAL at exactly this length (SQLite truncates
 /// it to zero), and any frame makes the file longer.
 const HEADER_ONLY_WAL_BYTES: u64 = 32;
+pub(super) const DATABASE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-journal", "-shm"];
 
 // A main-file hash cannot bind committed pages living in a WAL, nor prove
 // that a rollback journal need not be replayed. Preserve these files in place
@@ -978,7 +979,7 @@ pub(super) fn ensure_standalone_database(
             });
         }
     };
-    for suffix in ["-wal", "-journal", "-shm"] {
+    for suffix in DATABASE_SIDECAR_SUFFIXES {
         let mut sidecar = database.as_os_str().to_owned();
         sidecar.push(suffix);
         let path = PathBuf::from(sidecar);

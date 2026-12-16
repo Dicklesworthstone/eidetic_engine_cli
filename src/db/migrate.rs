@@ -573,6 +573,58 @@ struct DestinationInspection {
     blockers: Vec<(usize, shard::ShardFanoutDegradation)>,
 }
 
+// The catalog is a sibling of the shard directory. Even with no workspaces
+// and no files on disk yet, mkdir must not occupy a future database or WAL.
+fn check_shard_directory(
+    plan: &ShardFanoutMigrationPlan,
+    root: &Path,
+    catalog: &Path,
+) -> Result<(), DomainError> {
+    let root = shard::normalize_shard_root(root)
+        .map_err(|error| storage_error(format!("Unsafe shard root: {error:?}"), None))?;
+    let conflict = || {
+        storage_error(
+            "Shard directory conflicts with a file required by the migration.".to_owned(),
+            Some("Choose a separate shard directory and retry the preview.".to_owned()),
+        )
+    };
+    let mut reserved = BTreeSet::new();
+    for database in [
+        plan.source_database_path.as_path(),
+        plan.preserved_source_database_path.as_path(),
+        catalog,
+    ] {
+        let path = std::path::absolute(database)
+            .map_err(|error| storage_error(error.to_string(), None))?;
+        let path = super::normalized_write_owner_file_key(&path);
+        for suffix in std::iter::once("").chain(shard::DATABASE_SIDECAR_SUFFIXES) {
+            let mut file = path.as_os_str().to_owned();
+            file.push(suffix);
+            let file = PathBuf::from(file);
+            if root.starts_with(&file) || !reserved.insert(file) {
+                return Err(conflict());
+            }
+        }
+    }
+    if plan
+        .workspaces
+        .iter()
+        .filter_map(|workspace| workspace.shard_path.as_ref())
+        .any(|file| reserved.contains(file))
+    {
+        return Err(conflict());
+    }
+    match fs::symlink_metadata(&root) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(conflict()),
+        Err(error) => Err(storage_error(
+            format!("Cannot inspect shard directory {}: {error}", root.display()),
+            None,
+        )),
+    }
+}
+
 fn inspect_destinations(
     plan: &ShardFanoutMigrationPlan,
 ) -> Result<DestinationInspection, DomainError> {
@@ -581,8 +633,7 @@ fn inspect_destinations(
         return Ok(inspection);
     };
     if let Some(root) = &plan.shard_root {
-        shard::normalize_shard_root(root)
-            .map_err(|error| storage_error(format!("Unsafe shard root: {error:?}"), None))?;
+        check_shard_directory(plan, root, catalog_path)?;
     }
     let catalog = if destination_exists(catalog_path)? {
         check_migration_database(catalog_path)?;
@@ -2016,6 +2067,40 @@ mod tests {
                 repair: "set EE_SHARDS_DIR or pass --shards-dir",
             }],
         }
+    }
+
+    #[test]
+    fn shard_directory_cannot_occupy_a_database_or_sidecar_even_without_workspaces() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let root = temp.path().canonicalize().map_err(|e| e.to_string())?;
+        let source = root.join("ee.db");
+        let db = DbConnection::open_file(&source).map_err(|e| e.to_string())?;
+        apply_schema_migrations_deterministically(&db).map_err(|e| e.to_string())?;
+        db.wal_checkpoint(WalCheckpointMode::Truncate)
+            .map_err(|e| e.to_string())?;
+        drop(db);
+        let preview = |dir| plan_shard_fanout_migration_from_database(source.clone(), Some(dir));
+        let image = shard::preserved_legacy_database_path(&source);
+        for dir in [
+            root.join("new/catalog.db"),
+            root.join("new/catalog.db-wal"),
+            root.join("new/catalog.db-journal"),
+            image.clone(),
+            root.join(".pre-shard-fanout.db-shm/nested"),
+        ] {
+            let error = preview(dir.clone()).expect_err("conflicting shard directory");
+            assert!(error.to_string().contains("conflicts"), "{dir:?}: {error}");
+            assert!(!dir.exists() && !image.exists() && !root.join("new").exists());
+        }
+        let dir = root.join("catalog.db-copies");
+        let plan = preview(dir.clone()).map_err(|e| e.to_string())?;
+        assert!(plan.workspaces.is_empty() && plan.blockers.is_empty());
+        fs::write(&dir, b"unrelated").map_err(|e| e.to_string())?;
+        let error = apply_shard_fanout_migration(&plan).expect_err("late file conflict");
+        assert!(error.to_string().contains("conflicts"), "{error}");
+        assert!(!image.exists() && !root.join("catalog.db").exists());
+        assert_eq!(fs::read(dir).map_err(|e| e.to_string())?, b"unrelated");
+        Ok(())
     }
 
     #[test]
