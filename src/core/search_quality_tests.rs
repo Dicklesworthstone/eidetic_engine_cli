@@ -1702,8 +1702,8 @@ fn published_memory_filters_refill_past_the_initial_candidate_pool() {
     let fixture = Fixture::new();
     let now = Utc::now() - chrono::Duration::seconds(1);
     // Short, repeated query terms rank ahead of the longer matching memory in
-    // the real lexical index. Neither the first 100 nor the first 200 hits
-    // contains the requested kind+field pair.
+    // the real lexical index. Instant starts at 50 and doubles each round.
+    // The requested kind+field pair is outside even the first 200 hits.
     for number in 1..=240 {
         let kind = if number <= 120 { "note" } else { "failure" };
         let id =
@@ -1762,7 +1762,7 @@ fn published_memory_filters_refill_past_the_initial_candidate_pool() {
         assert_eq!(run.report.status, SearchStatus::Success);
         assert_eq!(run.report.results.len(), 1);
         assert_eq!(run.report.results[0].doc_id, matching);
-        assert_eq!(rounds(&run), 3);
+        assert_eq!(rounds(&run), 4, "50, 100, 200, then 400 candidates");
         assert_eq!(run.audit_facts.as_ref().unwrap().floor_counts.considered, 1);
         assert_eq!(run.audit_facts.as_ref().unwrap().kept, 1);
         assert!(
@@ -1775,7 +1775,7 @@ fn published_memory_filters_refill_past_the_initial_candidate_pool() {
 
     let missing = run_search_with_performance_and_filters(&options, Some("decision"), &[]).unwrap();
     assert_eq!(missing.report.status, SearchStatus::NoResults);
-    assert_eq!(rounds(&missing), 3);
+    assert_eq!(rounds(&missing), 4, "exhaust all 241 memories");
     assert!(
         missing
             .report
@@ -1852,7 +1852,7 @@ fn published_scoped_search_refills_past_assertions_for_memories_and_native_rules
             .collect::<BTreeSet<_>>(),
         BTreeSet::from([memory, rule.clone()]),
     );
-    assert_eq!(rounds(&scoped), 3, "100, 200, then 400 candidates");
+    assert_eq!(rounds(&scoped), 4, "50, 100, 200, then 400 candidates");
     assert_eq!(scoped.report.scope_stats.candidates_excluded_by_scope, 240);
     assert_eq!(
         scoped
