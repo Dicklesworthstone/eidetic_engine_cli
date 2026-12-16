@@ -45,6 +45,8 @@ mod perf_bench_envelope_contract;
 mod perf_bench_status;
 #[path = "../perf_budget_conformance.rs"]
 mod perf_budget_conformance;
+#[path = "../perf_live_metrics_e2e.rs"]
+mod perf_live_metrics_e2e;
 #[path = "../plan_cache_unit.rs"]
 mod plan_cache_unit;
 #[path = "../plan_doc_completeness.rs"]

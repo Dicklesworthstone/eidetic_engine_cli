@@ -1197,11 +1197,53 @@ fn trace_why_math_surfaces(
     );
 }
 
+fn infer_workspace_path_from_why_database(database_path: &Path) -> PathBuf {
+    if let Some(parent) = database_path.parent() {
+        if parent.file_name().and_then(|name| name.to_str()) == Some(".ee")
+            && let Some(workspace_root) = parent.parent()
+        {
+            return workspace_root.to_path_buf();
+        }
+        return parent.to_path_buf();
+    }
+    database_path.to_path_buf()
+}
+
+fn begin_why_perf_live_span(
+    workspace_path: &Path,
+) -> crate::core::perf_live_metrics::PerfLiveSpanGuard<'static> {
+    crate::core::perf_live_metrics::begin_sync_global_span(
+        workspace_path,
+        crate::core::perf_live_metrics::PerfLiveSurface::Why,
+        crate::core::perf_live_metrics::PerfLiveQosClass::ForegroundRead,
+        true,
+    )
+}
+
+fn finish_why_perf_live_span(
+    guard: crate::core::perf_live_metrics::PerfLiveSpanGuard<'static>,
+    report: &WhyReport,
+) {
+    if report.error.is_some() || !report.found {
+        guard.finish_failed();
+    } else {
+        guard.finish_ok();
+    }
+}
+
 /// Get a why explanation for a memory.
 ///
 /// Explains why a memory was stored, how it would be retrieved,
 /// and how it would be selected for context packs.
 pub fn explain_memory(options: &WhyOptions<'_>) -> WhyReport {
+    let inferred_workspace = infer_workspace_path_from_why_database(options.database_path);
+    let perf_live_guard = begin_why_perf_live_span(&inferred_workspace);
+    let report = explain_memory_inner(options);
+    finish_why_perf_live_span(perf_live_guard, &report);
+    report
+}
+
+fn explain_memory_inner(options: &WhyOptions<'_>) -> WhyReport {
     let target = resolve_why_target(options.memory_id);
     let memory_id = target.document_id;
     if !options.database_path.exists() {
@@ -1822,6 +1864,26 @@ pub fn append_explanation_budget_notices(
 }
 
 fn explain_memory_in_scope_with_budget(
+    options: &WhyOptions<'_>,
+    conn: &DbConnection,
+    workspace_path: Option<&Path>,
+    budget: &mut ExplanationWorkBudget,
+) -> WhyReport {
+    let fallback_workspace;
+    let scope_workspace = match workspace_path {
+        Some(path) => path,
+        None => {
+            fallback_workspace = infer_workspace_path_from_why_database(options.database_path);
+            &fallback_workspace
+        }
+    };
+    let perf_live_guard = begin_why_perf_live_span(scope_workspace);
+    let report = explain_memory_in_scope_with_budget_inner(options, conn, workspace_path, budget);
+    finish_why_perf_live_span(perf_live_guard, &report);
+    report
+}
+
+fn explain_memory_in_scope_with_budget_inner(
     options: &WhyOptions<'_>,
     conn: &DbConnection,
     workspace_path: Option<&Path>,

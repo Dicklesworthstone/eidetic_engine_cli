@@ -1639,6 +1639,27 @@ impl RememberIdSource<'_> {
     }
 }
 
+fn begin_remember_perf_live_span(
+    workspace_path: &Path,
+) -> crate::core::perf_live_metrics::PerfLiveSpanGuard<'static> {
+    crate::core::perf_live_metrics::begin_sync_global_span(
+        workspace_path,
+        crate::core::perf_live_metrics::PerfLiveSurface::Remember,
+        crate::core::perf_live_metrics::PerfLiveQosClass::ForegroundWrite,
+        true,
+    )
+}
+
+fn finish_remember_perf_live_span<T>(
+    guard: crate::core::perf_live_metrics::PerfLiveSpanGuard<'static>,
+    result: &Result<T, DomainError>,
+) {
+    match result {
+        Ok(_) => guard.finish_ok(),
+        Err(_) => guard.finish_failed(),
+    }
+}
+
 fn remember_memory_inner(
     options: &RememberMemoryOptions<'_>,
     id_source: &mut RememberIdSource<'_>,
@@ -1647,16 +1668,21 @@ fn remember_memory_inner(
     typed_field_assignments: &[String],
     attempt_family: Option<&RememberAttemptFamily<'_>>,
 ) -> Result<RememberMemoryReport, DomainError> {
-    validate_remember_level_kind_cross_wire(options.level, options.kind)?;
-    remember_memory_inner_with_store(
-        options,
-        id_source,
-        audit_lane,
-        defer_index_processing,
-        None,
-        typed_field_assignments,
-        attempt_family,
-    )
+    let perf_live_guard = begin_remember_perf_live_span(options.workspace_path);
+    let result = (|| {
+        validate_remember_level_kind_cross_wire(options.level, options.kind)?;
+        remember_memory_inner_with_store(
+            options,
+            id_source,
+            audit_lane,
+            defer_index_processing,
+            None,
+            typed_field_assignments,
+            attempt_family,
+        )
+    })();
+    finish_remember_perf_live_span(perf_live_guard, &result);
+    result
 }
 
 fn remember_memory_inner_with_store(
@@ -1805,6 +1831,43 @@ fn remember_memory_outcome_inner_with_store(
     reason = "explicit store and write identity stay local to this request"
 )]
 fn remember_memory_outcome_inner_with_store_and_batch_session(
+    options: &RememberMemoryOptions<'_>,
+    id_source: &mut RememberIdSource<'_>,
+    audit_lane: Option<&AuditLaneHandle>,
+    defer_index_processing: bool,
+    store_override: Option<&RememberStoreOverride>,
+    typed_field_assignments: &[String],
+    attempt_family: Option<&RememberAttemptFamily<'_>>,
+    idempotency: Option<RememberIdempotencyRequest<'_>>,
+    creation_companions: RememberCreationCompanions<'_>,
+    origin: RememberWriteOrigin,
+    batch_session: Option<&mut Option<RememberBatchStoreSession>>,
+    agent_identity: RememberAgentIdentity<'_>,
+) -> Result<RememberOutcome, DomainError> {
+    let perf_live_guard = begin_remember_perf_live_span(options.workspace_path);
+    let result = remember_memory_outcome_inner_with_store_and_batch_session_body(
+        options,
+        id_source,
+        audit_lane,
+        defer_index_processing,
+        store_override,
+        typed_field_assignments,
+        attempt_family,
+        idempotency,
+        creation_companions,
+        origin,
+        batch_session,
+        agent_identity,
+    );
+    finish_remember_perf_live_span(perf_live_guard, &result);
+    result
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit store and write identity stay local to this request"
+)]
+fn remember_memory_outcome_inner_with_store_and_batch_session_body(
     options: &RememberMemoryOptions<'_>,
     id_source: &mut RememberIdSource<'_>,
     audit_lane: Option<&AuditLaneHandle>,
@@ -9798,6 +9861,29 @@ pub(crate) fn remember_memory_with_creation_companions(
 }
 
 fn remember_memory_with_creation_companions_and_batch_session(
+    options: &RememberMemoryOptions<'_>,
+    controls: &RememberWriteControls<'_>,
+    typed_field_assignments: &[String],
+    attempt_family: Option<&RememberAttemptFamily<'_>>,
+    creation_companions: RememberCreationCompanions<'_>,
+    batch_session: Option<&mut Option<RememberBatchStoreSession>>,
+    agent_identity: RememberAgentIdentity<'_>,
+) -> Result<RememberOutcome, DomainError> {
+    let perf_live_guard = begin_remember_perf_live_span(options.workspace_path);
+    let result = remember_memory_with_creation_companions_and_batch_session_body(
+        options,
+        controls,
+        typed_field_assignments,
+        attempt_family,
+        creation_companions,
+        batch_session,
+        agent_identity,
+    );
+    finish_remember_perf_live_span(perf_live_guard, &result);
+    result
+}
+
+fn remember_memory_with_creation_companions_and_batch_session_body(
     options: &RememberMemoryOptions<'_>,
     controls: &RememberWriteControls<'_>,
     typed_field_assignments: &[String],

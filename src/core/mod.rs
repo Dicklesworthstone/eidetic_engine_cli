@@ -109,6 +109,7 @@ pub(crate) mod pack_selection_identity;
 pub mod path_safety;
 pub mod perf_forensics;
 pub mod perf_live;
+pub mod perf_live_metrics;
 pub mod plan;
 pub mod preflight;
 pub mod preflight_guard;
