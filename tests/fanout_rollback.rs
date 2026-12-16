@@ -299,11 +299,49 @@ fn blocked_shard_apply_is_distinct_from_a_successful_preview() -> TestResult {
     let root = temp.path().canonicalize().map_err(|e| e.to_string())?;
     let workspace = root.join("workspace");
     std::fs::create_dir(&workspace).map_err(|e| e.to_string())?;
+    check_blocked_migration(&root, &workspace, "shard_fanout_source_missing")
+}
+
+#[test]
+fn rollback_conflict_is_reported_before_creating_any_destinations() -> TestResult {
+    let (_temp, root, workspace) = seeded_shard_world("ee-shard-old-rollback")?;
+    let store = workspace.join(".ee");
+    let rollback = store.join(PRE_SHARD_FANOUT_FILE_NAME);
+    let source = std::fs::read(store.join("ee.db")).map_err(|e| e.to_string())?;
+    let mut old = source.clone();
+    let last = old.last_mut().ok_or("empty source")?;
+    *last ^= 1;
+    std::fs::write(&rollback, &old).map_err(|e| e.to_string())?;
+    check_blocked_migration(&root, &workspace, "shard_fanout_rollback_conflict")?;
+    assert_eq!(std::fs::read(&rollback).map_err(|e| e.to_string())?, old);
+    assert_eq!(
+        std::fs::read(store.join("ee.db")).map_err(|e| e.to_string())?,
+        source
+    );
+    Ok(())
+}
+
+#[test]
+fn orphan_rollback_sidecar_is_preserved_without_creating_its_database() -> TestResult {
+    let (_temp, root, workspace) = seeded_shard_world("ee-shard-orphan-rollback")?;
+    let store = workspace.join(".ee");
+    let sidecar = store.join(format!("{PRE_SHARD_FANOUT_FILE_NAME}-wal"));
+    std::fs::write(&sidecar, [0; 32]).map_err(|e| e.to_string())?;
+    check_blocked_migration(&root, &workspace, "shard_fanout_rollback_conflict")?;
+    assert!(!store.join(PRE_SHARD_FANOUT_FILE_NAME).exists());
+    assert_eq!(std::fs::read(sidecar).map_err(|e| e.to_string())?, [0; 32]);
+    Ok(())
+}
+
+fn check_blocked_migration(root: &Path, workspace: &Path, code: &str) -> TestResult {
     let shards = root.join("copies/shards");
+    let source = workspace.join(".ee/ee.db");
+    let rollback = workspace.join(".ee").join(PRE_SHARD_FANOUT_FILE_NAME);
+    let original = (source.exists(), rollback.exists());
     let ws = workspace.to_str().ok_or("workspace path is not UTF-8")?;
     let args = ["migrate", "shard-fanout", "--workspace", ws];
     for preview in [true, false] {
-        let mut command = isolated_ee::isolated_ee_command(&root)?;
+        let mut command = isolated_ee::isolated_ee_command(root)?;
         command
             .args(args)
             .arg("--shards-dir")
@@ -321,8 +359,8 @@ fn blocked_shard_apply_is_distinct_from_a_successful_preview() -> TestResult {
                 && report["success"] == preview
                 && data["dryRun"] == preview
                 && data["plan"]["routingModeAfterApply"] == "legacy"
-                && data["plan"]["blockers"][0]["code"] == "shard_fanout_source_missing"
-                && report["degraded"][0]["code"] == "shard_fanout_source_missing",
+                && data["plan"]["blockers"][0]["code"] == code
+                && report["degraded"][0]["code"] == code,
             format!("wrong migration status {:?}: {report}", output.status),
         )?;
         if preview {
@@ -338,15 +376,60 @@ fn blocked_shard_apply_is_distinct_from_a_successful_preview() -> TestResult {
                 format!("invalid blocked apply report: {report}"),
             )?;
         }
-        ensure(
-            !root.join("copies").exists()
-                && !workspace.join(".ee/ee.db").exists()
-                && !workspace
-                    .join(".ee")
-                    .join(PRE_SHARD_FANOUT_FILE_NAME)
-                    .exists(),
-            "blocked migration created a store or destination",
-        )?;
+        ensure(!root.join("copies").exists(), "created a destination")?;
+        assert_eq!((source.exists(), rollback.exists()), original);
+    }
+    Ok(())
+}
+
+#[test]
+fn doctor_compares_short_and_empty_shards_without_opening_them() -> TestResult {
+    let (_temp, root, workspace) = seeded_shard_world("ee-shard-truncated-copy")?;
+    let ws = workspace.to_str().ok_or("workspace path is not UTF-8")?;
+    let shards = root.join("copies/shards");
+    let env = [
+        ("EE_SHARD_FANOUT_ENABLED", Path::new("1")),
+        ("EE_SHARDS_DIR", shards.as_path()),
+    ];
+    let args = ["migrate", "shard-fanout", "--workspace", ws, "--json"];
+    let first = run_ee(&root, &args, &env)?;
+    assert_eq!(first["data"]["apply"]["outcome"], "applied");
+    let copy = Path::new(
+        first["data"]["apply"]["workspaces"][0]["shardPath"]
+            .as_str()
+            .ok_or("missing shard path")?,
+    );
+    assert_eq!(copy.parent(), Some(shards.as_path()));
+    let replay = run_ee(&root, &args, &env)?;
+    assert_eq!(replay["data"]["apply"]["outcome"], "already_applied");
+    let doctor = || {
+        run_ee(
+            &root,
+            &[
+                "doctor",
+                "--workspace",
+                ws,
+                "--only",
+                "shard_fanout",
+                "--json",
+            ],
+            &env,
+        )
+    };
+    let healthy = doctor()?;
+    assert_eq!(healthy["data"]["checks"][0]["errorCode"], "EE-E102");
+    for length in [99, 0] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(copy)
+            .and_then(|file| file.set_len(length))
+            .map_err(|e| e.to_string())?;
+        let report = doctor()?;
+        assert_eq!(report["data"]["healthy"], true);
+        let check = &report["data"]["checks"][0];
+        assert_eq!(check["errorCode"], "EE-E212", "{check}");
+        assert_eq!(check["tier"], "advisory");
+        assert_eq!(copy.metadata().map_err(|e| e.to_string())?.len(), length);
     }
     Ok(())
 }
