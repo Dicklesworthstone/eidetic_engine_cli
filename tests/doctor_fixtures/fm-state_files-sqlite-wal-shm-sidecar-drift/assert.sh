@@ -3,4 +3,45 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tests/doctor_fixtures/lib.sh
 . "$SCRIPT_DIR/../lib.sh"
-doctor_fixture_assert "fm-state_files-sqlite-wal-shm-sidecar-drift" "P0" "state_files"
+. "$SCRIPT_DIR/../../../scripts/lib/e2e_tmproot.sh"
+
+FM="fm-state_files-sqlite-wal-shm-sidecar-drift"
+target="$(doctor_fixture_target)"
+base="$target/.fixture_baseline"
+ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
+if [ "${EE_DOCTOR_FIXTURE_RUN_EE:-0}" != 1 ]; then
+    printf '%s requires EE_DOCTOR_FIXTURE_RUN_EE=1\n' "$FM" >&2
+    exit 2
+fi
+test -f "$(doctor_fixture_marker_dir "$target")/$FM.json"
+ee_isolate_data_dirs "$base"
+export EE_EMBED_DOWNLOAD=off
+
+assert_conflict() {
+    jq -es '
+        length == 1 and (.[0] |
+            .schema == "ee.response.v2" and .success == true and
+            .data.posture == "blocked" and .data.healthy == false and
+            any(.data.actionable[]; .name == "database" and .errorCode == "EE-E207") and
+            any(.data.actionable[]; .name == "search_index" and .errorCode == "EE-E207"))
+    ' "$1" >/dev/null
+}
+
+# A different error or a stale-index rebuild suggestion is a failure. Compare
+# the original pair and the complete retained index before and after --fix.
+"$ee_bin" doctor --workspace "$target" --json > "$base/guidance-before.json"
+assert_conflict "$base/guidance-before.json"
+doctor_fixture_content_digest "$target" > "$base/before-fix.sha256"
+cmp "$base/before.sha256" "$base/before-fix.sha256"
+doctor_fixture_assert_guidance_only "$FM" database_unavailable database EE-E207 \
+    ".ee/index-rebuild-request.json"
+assert_conflict "$base/doctor-after.json"
+jq -es '
+    length == 1 and (.[0].data |
+        .guidanceOnlyFixerCount == 1 and (.fixerResults | length == 1) and
+        .fixerResults[0].operation == "manual")
+' "$base/doctor-fix.json" >/dev/null
+doctor_fixture_content_digest "$target" > "$base/after-fix.sha256"
+cmp "$base/before.sha256" "$base/after-fix.sha256"
+cmp "$base/seed.db" "$target/.ee/ee.db"
+cmp "$base/first.wal" "$target/.ee/ee.db-wal"

@@ -570,6 +570,40 @@ fn doctor_fixtures_pinned_gaps_are_never_coverage() {
     );
 }
 
+/// Exercise the generation reversal through the built CLI. A manifest label
+/// alone cannot show that the newer memory disappeared or that --fix left
+/// the disputed WAL and index intact.
+#[cfg(unix)]
+#[test]
+fn doctor_fixtures_preserve_a_newer_index_beside_an_older_wal() {
+    let fixture = fixture_root().join("fm-state_files-sqlite-wal-shm-sidecar-drift");
+    let scratch = tempfile::tempdir().expect("fixture scratch");
+    let root = scratch
+        .path()
+        .canonicalize()
+        .expect("absolute fixture root");
+    for script in ["corrupt.sh", "assert.sh"] {
+        let output = std::process::Command::new("bash")
+            .arg(fixture.join(script))
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").expect("test tool path"))
+            .env("TMPDIR", &root)
+            .env("EE_DOCTOR_FIXTURE_TARGET", root.join("workspace"))
+            .env("EE_DOCTOR_FIXTURE_BINARY", env!("CARGO_BIN_EXE_ee"))
+            .env("EE_DOCTOR_FIXTURE_RUN_EE", "1")
+            .output()
+            .expect("run WAL fixture");
+        assert!(
+            output.status.success(),
+            "{script} exited {}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 #[test]
 fn doctor_fixtures_scripts_are_non_destructive_and_no_local_cargo() {
     let forbidden = [

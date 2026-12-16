@@ -17,17 +17,16 @@ fields and the scored population in `docs/doctor/failure_mode_scores.jsonl`).
 To run the shell fixtures manually:
 
 ```bash
-EE_DOCTOR_FIXTURE_TARGET=/tmp/ee-doctor-fixture \
-  tests/doctor_fixtures/fm-state_files-sqlite-wal-shm-sidecar-drift/corrupt.sh
-
-EE_DOCTOR_FIXTURE_TARGET=/tmp/ee-doctor-fixture \
-  tests/doctor_fixtures/fm-state_files-sqlite-wal-shm-sidecar-drift/assert.sh
+export EE_DOCTOR_FIXTURE_TARGET="$(mktemp -d)"
+export EE_DOCTOR_FIXTURE_BINARY=/path/to/ee
+export EE_DOCTOR_FIXTURE_RUN_EE=1
+fixture=tests/doctor_fixtures/fm-state_files-sqlite-wal-shm-sidecar-drift
+"$fixture/corrupt.sh" && "$fixture/assert.sh"
 ```
 
-Set `EE_DOCTOR_FIXTURE_RUN_EE=1` and `EE_DOCTOR_FIXTURE_BINARY=/path/to/ee`
-to exercise fix, the read-only health report, and undo. Without that flag,
-`assert.sh` checks only marker existence; it does not verify a repair.
-`scripts/verify-undo.sh` sets the flag when the safety harness runs.
+The WAL example requires the real binary and checks that Doctor preserves
+disputed state. A guidance-only result has no repair to undo. The safety
+harness sets the same flag and binary for `scripts/verify-undo.sh`.
 
 The shared helper requires one successful doctor response with `posture: ok`,
 `healthy: true`, a nonempty `coreChecks` array containing only `ok` checks, and
@@ -62,8 +61,8 @@ can only describe (the truncated-database fixture uses it). The fixtures
 labelled REPAIR, GUIDANCE-ONLY and NOT-DETECTED in `manifest.json` build their
 named corruption for real (NOT-DETECTED and PINNED-DEFECT pin a gap and are not
 coverage).
-The remaining UNCLASSIFIED fixtures (count pinned in `lib.sh`), the UNRESOLVED
-WAL/SHM fixture and the two OUT-OF-SCOPE fixtures still write markers only.
+The remaining UNCLASSIFIED fixtures (count pinned in `lib.sh`) and the two
+OUT-OF-SCOPE fixtures still write markers only.
 Also,
 `doctor --only` is currently advisory, so the after-report does not establish
 per-FM detector coverage. The helper's health check follows the doctor's core

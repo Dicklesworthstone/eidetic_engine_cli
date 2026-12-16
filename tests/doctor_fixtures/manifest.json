@@ -7,7 +7,7 @@
       "id": "fm-state_files-sqlite-wal-shm-sidecar-drift",
       "severity": "P0",
       "subsystem": "state_files",
-      "label": "UNRESOLVED",
+      "label": "GUIDANCE-ONLY",
       "spec": "docs/doctor/repair-specs/state_files.md"
     },
     {

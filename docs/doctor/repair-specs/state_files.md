@@ -6,15 +6,15 @@ Labels, fields and the coverage rule are defined in
 
 ## fm-state_files-sqlite-wal-shm-sidecar-drift
 
-- **Label:** UNRESOLVED
+- **Label:** GUIDANCE-ONLY
 - **Severity:** P0. Scored P0 as `pop-wal_shm-stale_sidecar` in `docs/doctor/failure_mode_scores.jsonl`.
 - **Detector:** Before engine open, `unreadable_database_file` checks file types, WAL header, page size and frame alignment. An invalid layout yields `database` EE-E207. A complete old WAL can pass those checks. When the published index generation exceeds the selected database generation, Doctor blocks dependent repairs and reports EE-E207. This conflict can also follow a restore or concurrent publication. Without a newer index the old WAL may remain undetected.
-- **Real trigger:** In a disposable workspace, remember a first memory and save its populated WAL before checkpointing. Checkpoint, remember a second memory and checkpoint again. Pair a fresh copy of the second main database with the first WAL. Keep the original workspace identity and select the copy and the second index explicitly with `EE_DATABASE_PATH` and `EE_INDEX_DIR`. Never replace a live sidecar.
+- **Real trigger:** In an empty workspace, `corrupt.sh` uses `EE_DATABASE_PATH` to keep a private seed database. It saves the first populated WAL, checkpoints, remembers a second memory and checkpoints again. It copies the second main database and first WAL to new files under the same workspace, leaving the second index in place.
 - **Repair:** Preserve the database, sidecars and both index generations. Retry after writers finish and verify the selected store and backups before considering a checkpoint or rebuild. Doctor provides manual guidance on a conflict.
 - **Undo:** No automatic repair of the disputed store. Even a read-only engine open can create shared memory. Inspect separate copies for each control.
-- **Oracle:** On 0.20.1, `ee memory list` lost sight of the second memory while the main database bytes stayed unchanged. `ee index status` reported database generation 1 and index generation 2. Doctor reported the database healthy and suggested rebuilding. The same discrepancy occurred with the complete older sidecar set. The shell fixture still writes only a marker and earns no coverage.
+- **Oracle:** The first memory ID must remain visible while the second disappears and the index generation exceeds the source. `assert.sh` requires EE-E207 on both core checks before and after `doctor --fix`, exit 6 and a single manual `database_unavailable` result. The main database, WAL and index must remain byte-identical.
 - **Negative control:** The same checkpointed main file exposed both memories with no WAL, a header alone, or its own WAL. The earlier main file with the newer WAL also exposed both. Each control reported matching generations.
-- **Pinned sha:** Release 0.20.1 at `31bd1e1ff5` reproduced the discrepancy with a 48-frame WAL. The layout and generation checks landed in `ce3149f23` and `4b22c3ecc` respectively.
+- **Pinned sha:** Release 0.20.1 at `31bd1e1ff5` reproduced the discrepancy with a 48-frame WAL and failed the assertion with EE-E301. The layout and generation checks landed in `ce3149f23` and `4b22c3ecc` respectively.
 
 ## fm-state_files-sqlite-integrity-page-malformed
 
