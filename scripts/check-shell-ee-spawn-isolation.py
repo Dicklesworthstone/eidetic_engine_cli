@@ -59,14 +59,17 @@ FUNCTION = re.compile(r"^(?:function\s+)?(\w+)\s*\(\s*\)\s*\{")
 CAPTURE = re.compile(
     r'^(?:(?:local|export|readonly|declare)\s+)?[A-Za-z_]\w*="?\$\(\s*(\w+)(?=[\s)])'
 )
+# Consume case patterns before treating their alternatives as pipelines.
+CASE_PATTERN = r"""(?:[\w.*?/@+-]+|'[^']*'|"(?:[^"\\]|\\.)*")"""
+CASE_LABEL = rf"""\(?\s*{CASE_PATTERN}(?:\s*\|\s*{CASE_PATTERN})*\s*\)\s*"""
+CASE_HEADER = rf"""case\s+(?:{CASE_PATTERN}|\$\w+|\$\{{[^}}]+\}})\s+in"""
 # Skip quoted words, simple substitutions, tests and descriptor redirections
 # before recognizing a command boundary. "prep 2>&1 &" still runs in a child.
 CALL_TOKEN = re.compile(
+    rf"""(?:^|(?<=;))\s*(?:(?P<header>{CASE_HEADER})\s+)?(?P<label>{CASE_LABEL})|"""
     r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.|(?<!\S)\#.*|\$\([^()]*\)|\[\[.*?\]\]|\(\(.*?\)\)|"""
-    r"""[<>]&|&>>?|(?P<operator>&&|\|\||[;&|]|$)"""
+    r"""[<>]&|&>>?|(?P<operator>&&|\|\||;;|[;&|]|$)"""
 )
-CASE_LABEL = r"^\(?[\w.*?|/-]+\)\s*"
-CASE_ARM = re.compile(CASE_LABEL + r"(.*?)\s*;;(?:\s*#.*)?$")
 # One assignment can contain quoted spaces, escaped separators or an empty
 # value. Read the whole word so NOTE="example HOME=here" never sets HOME.
 ASSIGNMENT = re.compile(r"""([A-Za-z_]\w*)=((?:[^\s'"\\;&|]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")*)""")
@@ -74,7 +77,7 @@ STANDALONE = re.compile(
     rf"(?P<export>export\s+)?(?P<assignments>{ASSIGNMENT.pattern}(?:\s+{ASSIGNMENT.pattern})*)(?:\s+#.*)?"
 )
 SPAWN = re.compile(
-    rf"""(?:(?:^|\$\(|[;&|]\s*|{CASE_LABEL})(?:(?:if|elif|then|else|while|until|do)\s+)*"""
+    r"""(?:(?:^|\$\(|[;&|]\s*)(?:(?:if|elif|then|else|while|until|do)\s+)*"""
     r"""|\b(?:exec|command|env|e2e_log_command)\s+)"""
     rf"""(?:!\s+)?(?P<assignments>(?:{ASSIGNMENT.pattern}\s+)*)"""
     r"""(?:\$\{env_(?:args|overrides)\[@\]\+\S+\s+)?"""
@@ -98,22 +101,24 @@ def strip_comments(text: str) -> str:
 def spawns_ee(text: str) -> bool:
     code = strip_comments(text)
     return any(pattern.search(code) for pattern in SPAWN_PATTERNS) or any(
-        SPAWN.search(FUNCTION.sub("", line.strip()).lstrip()) for line in code.splitlines()
+        SPAWN.search(part) for line in code.splitlines()
+        for part, _ in command_parts(FUNCTION.sub("", line.strip()).lstrip())
     )
 
 
 def command_parts(line: str) -> list[tuple[str, str]]:
     """Keep shell order and scope for simple lists. Case patterns can contain pipes."""
-    if arm := CASE_ARM.match(line):
-        return [(arm[1], "conditional")]
-    if line.endswith(";;"):
-        return [(line, "parent")]
     parts = []
     group = []
     group_start = 0
     start = 0
     previous = ""
     for match in CALL_TOKEN.finditer(line):
+        if match["label"]:
+            if match["header"]:
+                parts.append((match["header"], "parent"))
+            start = group_start = match.end()
+            continue
         operator = match["operator"]
         if operator is None:
             continue
@@ -123,13 +128,15 @@ def command_parts(line: str) -> list[tuple[str, str]]:
         elif previous in ("&&", "||"):
             scope = "conditional"
         group.append((line[start:match.start()].strip(), scope))
-        if operator in (";", "&", ""):
+        if operator in (";", ";;", "&", ""):
             # A background list shares one shell. In "unset HOME && work &"
             # the unset reaches work, but never reaches the parent.
             if operator == "&":
                 parts.append((line[group_start:match.start()].strip(), "child"))
             else:
                 parts.extend(group)
+                if operator == ";;":
+                    parts.append((";;", "parent"))
             group = []
             group_start = match.end()
         start = match.end()
@@ -177,6 +184,7 @@ def check_commands(
     exported: set[str], ancestors: tuple[str, ...], overrides: set[str],
 ) -> str:
     branches: list[tuple[set[str], set[str]]] = []
+    case_entries: list[tuple[set[str], set[str]]] = []
     dispatched = False
     # An earlier call cannot establish safety after an unset or a branch.
     # Track the current call chain only, so recursion still terminates.
@@ -197,6 +205,20 @@ def check_commands(
         word = parts[0]
         if word in ("if", "case", "for", "while", "until"):
             branches.append((loaded.copy(), exported.copy()))
+            if word == "case":
+                case_entries.append((loaded.copy(), exported.copy()))
+        if word == ";;" and case_entries and branches:
+            # Each arm starts from the same environment. Save its losses
+            # for esac, but never let its setup authorize a sibling arm.
+            branches[-1][0].intersection_update(loaded)
+            branches[-1][1].intersection_update(exported)
+            loaded.clear()
+            loaded.update(case_entries[-1][0])
+            exported.clear()
+            exported.update(case_entries[-1][1])
+            continue
+        if word == "esac" and case_entries:
+            case_entries.pop()
         if word in ("else", "elif", "fi", "esac", "done") and branches:
             # A skipped branch cannot contribute setup. A taken branch can
             # invalidate setup that preceded it.
@@ -509,6 +531,13 @@ def self_test() -> int:
         ("inline condition", source + setup + "if ! unset HOME; then true; fi\n" + spawn),
         ("inline loop", source + setup + 'for i in x; do export -n "HOME"; done\n' + spawn),
         ("inline case", source + setup + 'case x in\nx|y) unset HOME; true ;;\nesac\n' + spawn),
+        ("single-line case", source + setup + "case x in x) unset HOME ;; esac\n" + spawn),
+        ("multiline case", source + setup + 'case x in\n"x" | y) unset HOME\n;;\nesac\n' + spawn),
+        ("case setup cannot protect a sibling", prepare + "case x in\ny)\nprepare\n;;\nx) ee status ;;\nesac\n"),
+        ("case source cannot authorize a sibling",
+         "case x in\ny)\n" + source + ";;\nx)\n" + setup + spawn + ";;\nesac\n"),
+        ("nested case loses root", source + setup + "case x in\nx)\ncase y in y) unset HOME ;; esac\n;;\nesac\n" + spawn),
+        ("case loss survives later arms", source + setup + "case x in\nx) unset HOME ;; y) true ;;\nesac\n" + spawn),
         ("skipped piped condition", prepare + "if true | false; then prepare; fi\n" + spawn),
         ("shadowed root", source + setup + 'run() { local HOME=""; ee status; }\nrun\n'),
         ("unset after command", source + setup + "true; unset HOME\n" + spawn),
@@ -592,6 +621,10 @@ def self_test() -> int:
         ("foreground before pipeline", prepare + "prepare && true | cat\n" + spawn),
         ("inline launch after setup", prepare + "if true; then prepare; ee status; fi\n"),
         ("pipeline unset in condition", source + setup + "if unset HOME | true; then true; fi\n" + spawn),
+        ("case setup reaches same arm", prepare + "case x in\nx|y) prepare\nee status ;;\nesac\n"),
+        ("case pipeline stays local", source + setup + "case x in\nx|y) unset HOME | cat\n;;\nesac\n" + spawn),
+        ("case loss stays out of sibling", source + setup + "case x in y) unset HOME ;; x) ee status ;; esac\n"),
+        ("quoted case separator", prepare + 'case x in\nx) prepare; echo ";;"; ee status ;;\nesac\n'),
         ("bare export keeps value", source + setup + 'export "HOME" NOTE="XDG_DATA_HOME="\n' + spawn),
         ("same-line setup and launch", prepare + "prepare; " + spawn),
         ("quoted separator", prepare + 'prepare; echo "; unset HOME" # ; unset HOME\n' + spawn),
@@ -613,6 +646,7 @@ def self_test() -> int:
         "until ee status; do break; done",
         "for x in one; do ee status; done",
         "case one in\none|two) ee status ;;\nesac",
+        'case "$1" in "one" | two) ee status ;; esac',
         "read_pack() { ee status; }\nread_pack",
         "read_pack() { if ee status; then true; fi; }\nread_pack",
     ):
