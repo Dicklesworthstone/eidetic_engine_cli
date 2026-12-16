@@ -3460,6 +3460,16 @@ impl SearchDegradation {
 
     #[must_use]
     pub(crate) fn stale_index(db_generation: Option<u64>, index_generation: Option<u64>) -> Self {
+        if let Some(message) =
+            super::index::source_generation_conflict(db_generation, index_generation)
+        {
+            return Self {
+                code: "search_index_stale".to_owned(),
+                severity: "high".to_owned(),
+                message,
+                repair: Some(super::index::REVIEW_SOURCE_BACKUPS.to_owned()),
+            };
+        }
         let generation_detail = match (db_generation, index_generation) {
             (Some(db_generation), Some(index_generation)) => format!(
                 " Database generation is {db_generation}; index generation is {index_generation}."

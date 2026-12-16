@@ -408,7 +408,7 @@ impl DoctorReport {
         let host_calibration = gather_host_calibration_status(workspace_path);
         let flight_recorder = gather_flight_recorder_status(workspace_path);
         let (embedding_check, semantic_readiness) = check_embedding_posture(workspace_path);
-        let database = check_database(workspace_path);
+        let mut database = check_database(workspace_path);
         let binding_error = database.error_code.filter(|code| {
             *code == error_codes::WORKSPACE_IDENTITY_MISMATCH
                 || *code == error_codes::WORKSPACE_ROW_MISSING
@@ -416,11 +416,11 @@ impl DoctorReport {
         // A missing index beside a different workspace's database is not an
         // invitation to build one here. Leave the single recovery action on
         // the database check and avoid inspecting another workspace's data.
-        let bound_probe = |name, probe: fn(Option<&Path>) -> CheckResult| {
-            if let Some(code) = binding_error {
+        let bound_probe = |name, blocked, probe: fn(Option<&Path>) -> CheckResult| {
+            if let Some(code) = blocked {
                 let mut check = CheckResult::warning(
                     name,
-                    "Not inspected until the workspace binding is resolved. See the database check.",
+                    "Not inspected until the workspace and database are verified. See the database check.",
                     code,
                 );
                 check.repair = None;
@@ -429,6 +429,26 @@ impl DoctorReport {
                 probe(workspace_path)
             }
         };
+        let search_index = bound_probe("search_index", binding_error, check_search_index);
+        // A readable database can still expose an older snapshot than its
+        // published index. Route the conflict through the same manual-only
+        // store gate for the report, --fix-plan and --fix.
+        let mut blocked = binding_error;
+        if search_index.severity == CheckSeverity::Error
+            && search_index.error_code == Some(error_codes::DATABASE_UNAVAILABLE)
+        {
+            blocked = search_index.error_code;
+            if database.severity != CheckSeverity::Error {
+                let mut message = search_index.message.clone();
+                if !database.severity.is_healthy() {
+                    message.push(' ');
+                    message.push_str(&database.message);
+                }
+                database =
+                    CheckResult::error("database", message, error_codes::DATABASE_UNAVAILABLE);
+                database.repair = Some(super::index::REVIEW_SOURCE_BACKUPS);
+            }
+        }
         // CORE vs ADVISORY tiering (ADR 0081, bd-1et0v.12). CORE checks
         // (runtime / workspace / database / search index) answer the single
         // question "can ee store and retrieve memory right now?" and drive the
@@ -456,15 +476,15 @@ impl DoctorReport {
             database,
             check_shard_fanout(workspace_path).advisory(),
             check_flight_recorder(&flight_recorder).advisory(),
-            bound_probe("search_index", check_search_index),
+            search_index,
             check_lexical_ram_tier(workspace_path).advisory(),
-            bound_probe("graph_snapshot", check_graph_snapshot).advisory(),
+            bound_probe("graph_snapshot", blocked, check_graph_snapshot).advisory(),
             check_graph_numa_pin(workspace_path).advisory(),
             check_daemon_socket_reachable(workspace_path).advisory(),
             check_rch_worker_pressure(&rch_worker_pressure).advisory(),
             check_rch_verify_ledger(&verification_ledger).advisory(),
             check_cass(workspace_path).advisory(),
-            bound_probe("wal_pressure", check_wal_pressure).advisory(),
+            bound_probe("wal_pressure", blocked, check_wal_pressure).advisory(),
             check_model_staging_dirs().advisory(),
             check_state_directory_permissions(workspace_path),
             check_state_file_permissions(workspace_path),
@@ -475,7 +495,7 @@ impl DoctorReport {
         if let Some(coordination_check) = evidence::maybe_check_agent_coordination(workspace_path) {
             checks.push(coordination_check);
         }
-        if binding_error.is_none()
+        if blocked.is_none()
             && let Some(db_check) = checks
                 .iter()
                 .find(|check| check.name == "database")
@@ -4670,7 +4690,24 @@ fn check_search_index(workspace_path: Option<&Path>) -> CheckResult {
             error_codes::INDEX_NOT_FOUND,
         );
     }
-    match doctor_index_status(&options) {
+    let status = doctor_index_status(&options);
+    let conflict = match &status {
+        Ok(report) => {
+            super::index::source_generation_conflict(report.db_generation, report.index_generation)
+        }
+        Err(IndexStatusError::SourceInspectionDeferred {
+            db_generation,
+            index_generation,
+        }) => super::index::source_generation_conflict(Some(*db_generation), *index_generation),
+        Err(_) => None,
+    };
+    if let Some(reason) = conflict {
+        let mut check =
+            CheckResult::error("search_index", reason, error_codes::DATABASE_UNAVAILABLE);
+        check.repair = None;
+        return check;
+    }
+    match status {
         Ok(report) => match report.health {
             IndexHealth::Ready => CheckResult::ok(
                 "search_index",

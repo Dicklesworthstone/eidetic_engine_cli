@@ -11746,6 +11746,23 @@ fn index_vacuum_degraded_data_json(degraded: &[IndexVacuumDegradation]) -> Vec<s
     .collect()
 }
 
+pub(crate) const REVIEW_SOURCE_BACKUPS: &str = "ee backup list --workspace .";
+
+/// A restore, a mismatched WAL or a concurrent publication can put an
+/// index ahead of this snapshot. Rebuilding could erase the only evidence
+/// of a newer source. The mismatch alone cannot tell us which side is right.
+pub(crate) fn source_generation_conflict(
+    database: Option<u64>,
+    index: Option<u64>,
+) -> Option<String> {
+    let (source, index) = database.zip(index)?;
+    (index > source).then(|| {
+        format!(
+            "Search index generation {index} is newer than database generation {source}. Preserve the database, sidecars and index together. Retry after writers finish and verify the selected store and backups before rebuilding or checkpointing."
+        )
+    })
+}
+
 /// Diagnostic report for `ee index status`.
 #[derive(Clone, Debug)]
 pub struct IndexStatusReport {
@@ -11783,6 +11800,11 @@ impl IndexStatusReport {
 
         let status_line = match self.health {
             IndexHealth::Ready => "Index status: READY\n\n",
+            _ if source_generation_conflict(self.db_generation, self.index_generation)
+                .is_some() =>
+            {
+                "Index status: source generation conflict (review required)\n\n"
+            }
             IndexHealth::Stale => "Index status: STALE (rebuild recommended)\n\n",
             IndexHealth::Missing => "Index status: MISSING (rebuild required)\n\n",
             IndexHealth::Corrupt => "Index status: CORRUPT (rebuild required)\n\n",
@@ -11982,6 +12004,10 @@ impl IndexStatusError {
             Self::GenerationInspectionUnavailable(_) => {
                 Some("ee index status --workspace . --json")
             }
+            Self::SourceInspectionDeferred {
+                db_generation,
+                index_generation: Some(index),
+            } if index > db_generation => Some(REVIEW_SOURCE_BACKUPS),
             Self::SourceInspectionDeferred { .. } => Some("ee index rebuild --workspace ."),
         }
     }
@@ -11998,10 +12024,17 @@ impl std::fmt::Display for IndexStatusError {
             Self::SourceInspectionDeferred {
                 db_generation,
                 index_generation,
-            } => write!(
-                f,
-                "index_source_inspection_deferred: database generation {db_generation}, index generation {index_generation:?}; full source inspection exceeds the interactive corpus limit. Run ee index rebuild --workspace ."
-            ),
+            } => {
+                if let Some(reason) =
+                    source_generation_conflict(Some(*db_generation), *index_generation)
+                {
+                    return write!(f, "index_source_inspection_deferred: {reason}");
+                }
+                write!(
+                    f,
+                    "index_source_inspection_deferred: database generation {db_generation}, index generation {index_generation:?}; full source inspection exceeds the interactive corpus limit. Run ee index rebuild --workspace ."
+                )
+            }
         }
     }
 }
@@ -12208,16 +12241,17 @@ fn get_index_status_with_connection_mode(
     } else {
         read_index_metadata_with_identity(&index_dir, Ok(None))
     };
-    let last_check_error = metadata_status
-        .corruption_error
-        .clone()
-        .or_else(|| metadata_status.compatibility_error.clone())
-        .or_else(|| match (db_generation, metadata_status.generation) {
-            (Some(source), Some(index)) if index > source => Some(format!(
-                "Search index generation {index} is newer than database generation {source}; the index cannot describe the current source snapshot. Run ee index rebuild --workspace ."
-            )),
-            _ => None,
-        });
+    let conflict = source_generation_conflict(db_generation, metadata_status.generation);
+    let last_check_error = match (
+        conflict.as_ref(),
+        metadata_status
+            .corruption_error
+            .as_ref()
+            .or(metadata_status.compatibility_error.as_ref()),
+    ) {
+        (Some(reason), Some(detail)) => Some(format!("{reason} {detail}")),
+        (reason, detail) => reason.or(detail).cloned(),
+    };
 
     // Determine health
     let health = determine_health(
@@ -12232,6 +12266,7 @@ fn get_index_status_with_connection_mode(
 
     let repair_hint = match health {
         IndexHealth::Ready => None,
+        _ if conflict.is_some() => Some(REVIEW_SOURCE_BACKUPS),
         IndexHealth::Stale | IndexHealth::Missing | IndexHealth::Corrupt => {
             Some("ee index rebuild --workspace .")
         }
@@ -18640,7 +18675,25 @@ mod tests {
             reason.contains("newer than database generation"),
             "{reason}"
         );
-        assert_eq!(stale.repair_hint, Some("ee index rebuild --workspace ."));
+        assert_eq!(stale.repair_hint, Some(REVIEW_SOURCE_BACKUPS));
+        assert!(!stale.human_summary().contains("ee index rebuild"));
+        assert!(!stale.human_summary().contains("rebuild recommended"));
+        assert_eq!(
+            stale.data_json()["degraded"][0]["repair"],
+            REVIEW_SOURCE_BACKUPS
+        );
+        let deferred = IndexStatusError::SourceInspectionDeferred {
+            db_generation: snapshot.generation,
+            index_generation: Some(future_generation),
+        };
+        assert_eq!(deferred.repair_hint(), Some(REVIEW_SOURCE_BACKUPS));
+        assert!(deferred.to_string().contains(reason));
+        let warning = crate::core::search::SearchDegradation::stale_index(
+            stale.db_generation,
+            stale.index_generation,
+        );
+        assert_eq!(warning.repair.as_deref(), Some(REVIEW_SOURCE_BACKUPS));
+        assert_eq!(warning.message, reason);
         assert_eq!(stale.data_json()["degradationCode"], "index_stale");
         assert_eq!(
             crate::core::status::DerivedAssetReport::from_index_status(&stale).status,
@@ -18657,12 +18710,30 @@ mod tests {
             .iter()
             .find(|check| check.name == "search_index")
             .ok_or("doctor omitted the search index check")?;
-        assert_eq!(check.severity, crate::core::doctor::CheckSeverity::Warning);
+        assert_eq!(check.severity, crate::core::doctor::CheckSeverity::Error);
         assert!(check.message.contains(reason), "{}", check.message);
+        assert!(check.repair.is_none());
+        let database = doctor
+            .checks
+            .iter()
+            .find(|check| check.name == "database")
+            .ok_or("doctor omitted the database check")?;
         assert_eq!(
-            check.repair,
-            crate::models::error_codes::INDEX_STALE.default_repair,
+            database.error_code,
+            Some(crate::models::error_codes::DATABASE_UNAVAILABLE)
         );
+        let plan = doctor.to_fix_plan();
+        assert!(plan.steps.iter().any(|step| {
+            step.subsystem == "database"
+                && step.fix_finding == Some("database_unavailable")
+                && step.command == REVIEW_SOURCE_BACKUPS
+        }));
+        assert!(!plan.steps.iter().any(|step| {
+            matches!(
+                step.subsystem,
+                "search_index" | "wal_pressure" | "graph_snapshot"
+            )
+        }));
 
         #[cfg(unix)]
         {
