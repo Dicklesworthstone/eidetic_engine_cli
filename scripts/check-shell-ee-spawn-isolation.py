@@ -214,6 +214,12 @@ def check_commands(
             # for esac, but never let its setup authorize a sibling arm.
             branches[-1][0].intersection_update(loaded)
             branches[-1][1].intersection_update(exported)
+            # With ;;& Bash resumes pattern matching. It can skip any
+            # number of arms, including their ;; terminators, so losses
+            # must also reach every later direct entry in this case.
+            if word == ";;&":
+                case_entries[-1][0].intersection_update(loaded)
+                case_entries[-1][1].intersection_update(exported)
             # Bash fallthrough may carry a loss into the next arm, which
             # might also be entered directly without any earlier setup.
             if word == ";;":
@@ -548,6 +554,8 @@ def self_test() -> int:
         ("case loss survives later arms", source + setup + "case x in\nx) unset HOME ;; y) true ;;\nesac\n" + spawn),
         ("case fallthrough carries unset", source + setup + "case x in x) unset HOME ;& y) ee status ;; esac"),
         ("case retest carries unset", source + setup + "case x in x) unset HOME ;;& [xy]) ee status ;; esac"),
+        ("case retest skips an arm", source + setup + "case x in x) unset HOME ;;& y) : ;; [xy]) ee status ;; esac"),
+        ("case retest skips setup", prepare + "prepare\ncase x in x) unset HOME ;;& y) prepare ;; z) : ;; x) ee status ;; esac"),
         ("skipped fallthrough setup", prepare + "case x in y) prepare ;& x) ee status ;; esac"),
         ("skipped piped condition", prepare + "if true | false; then prepare; fi\n" + spawn),
         ("shadowed root", source + setup + 'run() { local HOME=""; ee status; }\nrun\n'),
@@ -637,6 +645,8 @@ def self_test() -> int:
         ("isolated subshell", source + setup + "(ee)"),
         ("case pipeline stays local", source + setup + "case x in\nx|y) unset HOME | cat\n;;\nesac\n" + spawn),
         ("case loss stays out of sibling", source + setup + "case x in y) unset HOME ;; x) ee status ;; esac\n"),
+        ("unconditional fallthrough ends at next terminator",
+         source + setup + "case x in y) unset HOME ;& z) : ;; x) ee status ;; esac"),
         ("quoted case separator", prepare + 'case x in\nx) prepare; echo ";;"; ee status ;;\nesac\n'),
         ("bare export keeps value", source + setup + 'export "HOME" NOTE="XDG_DATA_HOME="\n' + spawn),
         ("same-line setup and launch", prepare + "prepare; " + spawn),
