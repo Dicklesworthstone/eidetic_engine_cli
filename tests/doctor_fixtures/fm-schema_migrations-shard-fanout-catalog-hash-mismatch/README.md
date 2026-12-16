@@ -15,9 +15,9 @@
    `.fixture_baseline`. It then changes one memory in the copy using Python's
    SQLite module.
 2. With `EE_DOCTOR_FIXTURE_RUN_EE=1` and `EE_DOCTOR_FIXTURE_BINARY` set,
-   `assert.sh` checks that Doctor gives the same routing warning before and
-   after the edit. It runs the suggested migration preview and requires
-   `shard_fanout_target_hash_mismatch` for the affected workspace.
+   `assert.sh` checks that Doctor reports a matching receipt before the edit
+   and advisory `EE-E212` afterwards. It runs the suggested migration preview
+   and requires `shard_fanout_target_hash_mismatch` for the affected workspace.
 3. The default Doctor report must still show healthy core checks. An
    unscoped `ee doctor --fix` must take zero actions. The fixture verifies
    that both the damaged shard and the catalog retain their original bytes
@@ -25,11 +25,11 @@
 
 ## Wiring status
 
-Label: **NOT-DETECTED**
+Label: **GUIDANCE-ONLY**
 
-The routing advisory also appears on an intact copy. Only the migration
-planner distinguishes the damaged copy. When Doctor detects the difference
-directly, update the fixture and label together.
+The legacy database remains authoritative. Use `ee doctor --only shard_fanout
+--json` for the selected copy. Doctor skips the comparison when it cannot
+obtain a stable standalone catalog and shard within its byte limits.
 
 The CLI rejects `ee doctor --fix --only <id>` because `--fix` conflicts
 with `--only`. The integration contract uses Cargo's test binary.

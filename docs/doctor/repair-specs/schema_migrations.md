@@ -30,12 +30,12 @@ Labels, fields and the coverage rule are defined in
 
 ## fm-schema_migrations-shard-fanout-catalog-hash-mismatch
 
-- **Label:** NOT-DETECTED (pinned gap; NOT coverage)
+- **Label:** GUIDANCE-ONLY (report only)
 - **Severity:** P0. Scored P0 as `pop-shard-content_drift`.
-- **Detector:** Doctor gives the same advisory warning for intact and altered shard copies because routing remains disabled. Its suggested `ee migrate shard-fanout --workspace . --dry-run --json` compares the copy to the catalog and reports `shard_fanout_target_hash_mismatch` on drift.
+- **Detector:** With fan-out requested, `ee doctor --only shard_fanout --json` or `--full` reports advisory `EE-E212` and `shard_fanout_target_hash_mismatch` when the selected copy differs from its completed receipt. Unreadable, unstable or oversized files (catalog over 8 MiB or shard over 64 MiB) leave the comparison inconclusive. Legacy routing stays in effect.
 - **Real trigger:** Checkpoint a synthetic source, copy it with `ee migrate shard-fanout` under a private `EE_SHARDS_DIR`, then append text to exactly one memory in the shard.
 - **Repair:** Preserve both copies and inspect the difference. Doctor leaves the shard alone.
 - **Undo:** No repair runs. The fixture compares the shard and catalog digests after inspection and `--fix`.
-- **Oracle:** `doctor_fixture_assert_pinned_gap` verifies healthy core checks and zero fixes. Only the migration preview identifies the hash mismatch, both on the plan and on the affected workspace.
-- **Negative control:** Before the edit the preview has zero blockers. The fixture requires a changed shard digest and an unchanged catalog digest.
+- **Oracle:** `doctor_fixture_assert_report_only` requires `EE-E212` before and after zero fixes. The core checks stay healthy. The migration preview identifies the hash mismatch in both the plan and the affected workspace.
+- **Negative control:** Before the edit Doctor confirms a matching receipt alongside the routing warning and the preview has zero blockers. The fixture requires a changed shard digest and an unchanged catalog digest.
 - **Pinned sha:** c8a99109e for the migration contract. The original observation at 9188a0661 used the older routing check.

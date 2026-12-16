@@ -24,13 +24,26 @@ shard="$target/$(cat "$base/shard-path")"
 test "$(doctor_fixture_sha256 "$shard")" != "$(doctor_fixture_sha256 "$base/shard.migrated.db")"
 before="$(doctor_fixture_sha256 "$shard")"
 test "$(doctor_fixture_sha256 "$base/shard-root/catalog.db")" = "$(cat "$base/catalog.before")"
-"$ee_bin" doctor --workspace "$target" --full --json > "$base/doctor-full-assert.json"
+doctor_fixture_assert_report_only "$FM" shard_fanout EE-E212 full "$(cat "$base/shard-path")"
+"$ee_bin" doctor --workspace "$target" --only EE-E212 --json > "$base/doctor-selected.json"
 jq -es '
-    map([.data.checks[] | select(.name == "shard_fanout")]) |
-    length == 2 and .[0] == .[1] and (.[0] | length == 1) and
-    (.[0][0] | .tier == "advisory" and .severity == "warning" and
-        .repair == "ee migrate shard-fanout --workspace . --dry-run --json")
-' "$base/doctor-before.json" "$base/doctor-full-assert.json" >/dev/null
+    length == 4 and all(.[]; .success == true) and
+    (.[3].data | .healthy == true and .posture == "ok" and (.checks | length == 1)) and
+    (map([.data.checks[] | select(.name == "shard_fanout")]) |
+        all(.[]; length == 1 and (.[0] |
+            .tier == "advisory" and .severity == "warning" and
+            .repair == "ee migrate shard-fanout --workspace . --dry-run --json" and
+            (.message | contains("legacy database")))) and
+        (.[0][0] | .errorCode == "EE-E102" and
+            (.message | contains("matches its catalog receipt"))) and
+        all(.[1:][]; .[0].errorCode == "EE-E212" and
+            (.[0].message | contains("shard_fanout_target_hash_mismatch"))))
+' "$base/doctor-before.json" "$base/report-before.json" "$base/report-after.json" \
+    "$base/doctor-selected.json" >/dev/null
+"$ee_bin" doctor --workspace "$target" --json > "$base/doctor-concise.json"
+jq -e '.success and .data.healthy and .data.posture == "ok" and .data.actionable == []' \
+    "$base/doctor-concise.json" >/dev/null
+test "$(doctor_fixture_sha256 "$base/shard-root/catalog.db")" = "$(cat "$base/catalog.before")"
 # Exercise the suggested preview without executing text from the response.
 "$ee_bin" migrate shard-fanout --workspace "$target" --dry-run --json > "$base/plan-after.json"
 jq -e --arg shard "$shard" '
@@ -40,6 +53,5 @@ jq -e --arg shard "$shard" '
         any(.workspaces[]; .shardPath == $shard and
             [.blockers[].code] == ["shard_fanout_target_hash_mismatch"]))
 ' "$base/plan-after.json" >/dev/null
-doctor_fixture_assert_pinned_gap "$FM" "$(cat "$base/shard-path")"
 test "$(doctor_fixture_sha256 "$shard")" = "$before"
 test "$(doctor_fixture_sha256 "$base/shard-root/catalog.db")" = "$(cat "$base/catalog.before")"

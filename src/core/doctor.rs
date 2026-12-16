@@ -466,6 +466,16 @@ impl DoctorReport {
         //           check_graph_snapshot, check_graph_numa_pin, check_daemon_socket_reachable,
         //           check_rch_worker_pressure, check_rch_verify_ledger, check_cass,
         //           check_wal_pressure, check_model_staging_dirs
+        let fanout = if shard_fanout_enabled_from_env_value(
+            read_env_var(EnvVar::ShardFanoutEnabled).as_deref(),
+        ) {
+            bound_probe("shard_fanout", blocked, check_shard_fanout)
+        } else {
+            CheckResult::ok(
+                "shard_fanout",
+                "Shard fan-out is disabled; legacy workspace database routing remains authoritative.",
+            )
+        };
         let mut checks = vec![
             check_runtime(),
             check_ee_install_path(),
@@ -474,7 +484,7 @@ impl DoctorReport {
             check_reranker_posture(workspace_path),
             check_workspace(workspace_path),
             database,
-            check_shard_fanout(workspace_path).advisory(),
+            fanout.advisory(),
             check_flight_recorder(&flight_recorder).advisory(),
             search_index,
             check_lexical_ram_tier(workspace_path).advisory(),
@@ -4561,23 +4571,50 @@ fn check_reranker_posture(workspace_path: Option<&Path>) -> CheckResult {
 }
 
 fn check_shard_fanout(workspace_path: Option<&Path>) -> CheckResult {
-    let enabled =
-        shard_fanout_enabled_from_env_value(read_env_var(EnvVar::ShardFanoutEnabled).as_deref());
     let workspace_root = workspace_path.map(Path::to_path_buf);
     // bd-xa6ud / bd-wswg0: resolving the bound workspace id opens the store,
     // and even a read-only open writes its namespace-use sidecar. Leave an
     // empty or damaged store alone.
+    let source = workspace_path.and_then(|path| probe_database_path(path).ok());
     let workspace_id = workspace_path
-        .filter(|path| database_unreadable(path).is_none())
+        .filter(|_| source.is_some())
         .map(crate::core::workspace::bound_workspace_id_from_path);
     let report = resolve_shard_fanout_status(ShardFanoutResolverInput {
-        enabled,
+        enabled: true,
         workspace_id,
         workspace_root,
         shards_dir_override: read_env_var_os(EnvVar::ShardsDir).map(PathBuf::from),
     });
 
-    shard_fanout_check_result(&report)
+    let mut check = shard_fanout_check_result(&report);
+    if report.degraded.first().is_some_and(|reason| {
+        reason.code == crate::db::shard::SHARD_FANOUT_ROUTING_UNSUPPORTED_CODE
+    }) {
+        let matches = source.as_deref().and_then(|source| {
+            let target = report.shard_path.as_deref()?;
+            if unreadable_database_file(&report.catalog_path).is_some()
+                || unreadable_database_file(target).is_some()
+            {
+                return None;
+            }
+            crate::db::migrate::shard_copy_matches_receipt(&report, source)
+        });
+        match matches {
+            Some(false) => {
+                check.error_code = Some(error_codes::SHARD_COPY_DRIFT);
+                check.message = format!(
+                    "{} The selected shard copy differs from its completed catalog receipt ({}). Preserve both stores and inspect the changes.",
+                    check.message,
+                    crate::db::migrate::SHARD_FANOUT_TARGET_HASH_MISMATCH_CODE,
+                );
+            }
+            Some(true) => check.message.push_str(" The selected shard matches its catalog receipt."),
+            None => check.message.push_str(
+                " The bounded check could not verify the shard copy. Preserve both stores and inspect the migration preview.",
+            ),
+        }
+    }
+    check
 }
 
 fn shard_fanout_check_result(report: &crate::db::shard::ShardFanoutStatusReport) -> CheckResult {

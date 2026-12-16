@@ -77,7 +77,7 @@
       "id": "fm-schema_migrations-shard-fanout-catalog-hash-mismatch",
       "severity": "P0",
       "subsystem": "schema_migrations",
-      "label": "NOT-DETECTED",
+      "label": "GUIDANCE-ONLY",
       "spec": "docs/doctor/repair-specs/schema_migrations.md"
     },
     {

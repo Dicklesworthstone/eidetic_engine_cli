@@ -975,12 +975,46 @@ fn catalog_target_hash(
     workspace: &ShardFanoutMigrationWorkspacePlan,
     shard_path: &Path,
 ) -> Result<Option<String>, DomainError> {
+    let Some((source, target)) = completed_shard_hashes(
+        catalog,
+        &workspace.workspace_id,
+        &workspace.workspace_root,
+        workspace.shard_id.as_deref(),
+        shard_path,
+        &workspace.source_database_path,
+    )?
+    else {
+        return Ok(None);
+    };
+    if workspace.source_hash.as_deref() != Some(source.as_str()) {
+        return Err(storage_error(
+            format!(
+                "Source hash differs from the shard receipt for workspace {}.",
+                workspace.workspace_id
+            ),
+            Some("Preserve both stores and inspect the source before retrying.".to_owned()),
+        ));
+    }
+    Ok(Some(target))
+}
+
+// A copy receipt binds the original source and target together. Migration
+// additionally requires today's source to match. Doctor can check the copy
+// even after legitimate writes to the still-authoritative legacy database.
+fn completed_shard_hashes(
+    catalog: &DbConnection,
+    workspace_id: &str,
+    workspace_root: &Path,
+    shard_id: Option<&str>,
+    shard_path: &Path,
+    source_path: &Path,
+) -> Result<Option<(String, String)>, DomainError> {
     let sql = format!(
         "SELECT target_database_hash, migration_state, shard_path, source_database_path, source_database_hash, shard_id, catalog_schema_version, rollback_available, last_verified_hashes, preserved_source_path, workspace_registry_mirror, shard_generation FROM {} WHERE workspace_id = ?1",
         sqlite_identifier(CATALOG_TABLE)
     );
     let rows = catalog
-        .query(&sql, &[Value::Text(workspace.workspace_id.clone())])
+        .query(&sql, &[Value::Text(workspace_id.to_owned())])
         .map_err(|error| {
             storage_error(format!("Failed to inspect shard catalog: {error}"), None)
         })?;
@@ -988,18 +1022,25 @@ fn catalog_target_hash(
         return Ok(None);
     };
     let field = |index| row.get(index).and_then(|value| value.as_str());
-    let rollback_path = shard::preserved_legacy_database_path(&workspace.source_database_path);
+    let rollback_path = shard::preserved_legacy_database_path(source_path);
+    let digest = |index| {
+        field(index).filter(|hash| {
+            hash.strip_prefix("blake3:").is_some_and(|hex| {
+                hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+        })
+    };
     if rows.len() == 1
         && field(1) == Some("completed")
         && field(2) == Some(path_string(shard_path)?.as_str())
-        && field(3) == Some(path_string(&workspace.source_database_path)?.as_str())
-        && field(4).is_some()
-        && field(4) == workspace.source_hash.as_deref()
-        && field(5) == workspace.shard_id.as_deref()
+        && field(3) == Some(path_string(source_path)?.as_str())
+        && let Some(source) = digest(4)
+        && shard_id.is_some()
+        && field(5) == shard_id
         && row.get(6).and_then(sql_count_value_to_u64)
             == Some(u64::from(SHARD_FANOUT_CATALOG_SCHEMA_VERSION))
         && row.get(7).and_then(sql_count_value_to_u64) == Some(1)
-        && let Some(hash) = field(0).filter(|hash| !hash.is_empty())
+        && let Some(hash) = digest(0)
         && let Some(hashes) =
             field(8).and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
         && hashes["targetDatabaseHash"].as_str() == Some(hash)
@@ -1008,17 +1049,101 @@ fn catalog_target_hash(
         && field(9) == Some(path_string(&rollback_path)?.as_str())
         && let Some(mirror) =
             field(10).and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-        && mirror["workspaceId"].as_str() == Some(workspace.workspace_id.as_str())
-        && mirror["workspaceRoot"].as_str()
-            == Some(path_string(&workspace.workspace_root)?.as_str())
+        && mirror["workspaceId"].as_str() == Some(workspace_id)
+        && mirror["workspaceRoot"].as_str() == Some(path_string(workspace_root)?.as_str())
         && row.get(11).and_then(sql_count_value_to_u64) == Some(1)
     {
-        return Ok(Some(hash.to_owned()));
+        return Ok(Some((source.to_owned(), hash.to_owned())));
     }
     Err(storage_error(
-        format!("Incomplete or mismatched shard receipt for workspace {}.", workspace.workspace_id),
+        format!("Incomplete or mismatched shard receipt for workspace {workspace_id}."),
         Some("Preserve the catalog and shards. Check the source and destination paths and the source hash.".to_owned()),
     ))
+}
+
+/// Inspect only the resolver-selected destination. Never open a path read
+/// from the catalog. Even a read-only engine open can write namespace
+/// sidecars, so query a private bounded copy and stream the shard as bytes.
+/// None means the comparison was inconclusive, never a mismatch.
+pub(crate) fn shard_copy_matches_receipt(
+    report: &shard::ShardFanoutStatusReport,
+    source_path: &Path,
+) -> Option<bool> {
+    const CATALOG_LIMIT: u64 = 8 * 1024 * 1024;
+    const SHARD_LIMIT: u64 = 64 * 1024 * 1024;
+
+    let shard_path = report.shard_path.as_deref()?;
+    let catalog_path = &report.catalog_path;
+    let (catalog, catalog_meta) = open_copy_probe(catalog_path, CATALOG_LIMIT)?;
+    let (target, target_meta) = open_copy_probe(shard_path, SHARD_LIMIT)?;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let temp = builder.prefix("ee-shard-check-").tempdir().ok()?;
+    let snapshot = temp.path().join("catalog.db");
+    let mut output = File::create_new(&snapshot).ok()?;
+    if io::copy(&mut catalog.take(catalog_meta.len() + 1), &mut output).ok()? != catalog_meta.len()
+    {
+        return None;
+    }
+    drop(output);
+    let db = DbConnection::open_file_read_only(snapshot).ok()?;
+    let (_, expected) = completed_shard_hashes(
+        &db,
+        report.workspace_id.as_deref()?,
+        report.workspace_root.as_deref()?,
+        report.shard_id.as_deref(),
+        shard_path,
+        source_path,
+    )
+    .ok()??;
+    let (actual, bytes) = blake3_reader_hash(target.take(target_meta.len() + 1)).ok()?;
+    if bytes != target_meta.len()
+        || !copy_probe_unchanged(shard_path, &target_meta)
+        || !copy_probe_unchanged(catalog_path, &catalog_meta)
+    {
+        return None;
+    }
+    Some(actual == expected)
+}
+
+fn open_copy_probe(path: &Path, limit: u64) -> Option<(File, fs::Metadata)> {
+    if !destination_exists(path).ok()? {
+        return None;
+    }
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    (meta.is_file() && (1..=limit).contains(&meta.len())).then_some((file, meta))
+}
+
+fn copy_probe_unchanged(path: &Path, before: &fs::Metadata) -> bool {
+    let Ok(after) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != after.dev() || before.ino() != after.ino() {
+            return false;
+        }
+    }
+    after.is_file()
+        && before.len() == after.len()
+        && before
+            .modified()
+            .is_ok_and(|time| after.modified().ok() == Some(time))
+        && shard::ensure_standalone_database(path).is_ok()
 }
 
 fn attach_source_database(target: &DbConnection, source_path: &Path) -> Result<(), DomainError> {
@@ -1681,7 +1806,10 @@ fn create_dir_all(path: &Path) -> Result<(), DomainError> {
 }
 
 fn blake3_file_hash(path: &Path) -> io::Result<(String, u64)> {
-    let mut file = File::open(path)?;
+    blake3_reader_hash(File::open(path)?)
+}
+
+fn blake3_reader_hash(mut file: impl Read) -> io::Result<(String, u64)> {
     let mut hasher = blake3::Hasher::new();
     let mut buffer = [0_u8; 64 * 1024];
     let mut bytes = 0_u64;
@@ -2029,6 +2157,31 @@ mod tests {
     }
 
     #[test]
+    fn shard_copy_probe_refuses_unstable_or_non_standalone_files() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("shard.db");
+        assert!(open_copy_probe(&path, 16).is_none());
+        assert!(open_copy_probe(temp.path(), 16).is_none());
+        fs::write(&path, b"copy")?;
+        assert!(open_copy_probe(&path, 3).is_none());
+        let (_, meta) = open_copy_probe(&path, 4).expect("exact byte limit");
+        assert!(copy_probe_unchanged(&path, &meta));
+        fs::write(&path, b"larger copy")?;
+        assert!(!copy_probe_unchanged(&path, &meta));
+        let (_, meta) = open_copy_probe(&path, 16).expect("stable file");
+        fs::write(temp.path().join("shard.db-wal"), [0; 33])?;
+        assert!(open_copy_probe(&path, 16).is_none());
+        assert!(!copy_probe_unchanged(&path, &meta));
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("alias.db");
+            std::os::unix::fs::symlink(&path, &link)?;
+            assert!(open_copy_probe(&link, 16).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn apply_partitions_workspace_rows_and_is_idempotent() -> TestResult {
         let temp = tempfile::Builder::new()
             .prefix("ee-shard-fanout-apply")
@@ -2124,7 +2277,7 @@ mod tests {
         let status = shard::resolve_shard_fanout_status(shard::ShardFanoutResolverInput {
             enabled: true,
             workspace_id: Some(WSP_A.to_owned()),
-            workspace_root: Some(temp.path().join("workspace")),
+            workspace_root: Some(workspace_a.workspace_root.clone()),
             shards_dir_override: Some(shard_root.clone()),
         });
         assert!(status.catalog_exists && status.shard_exists);
@@ -2134,6 +2287,11 @@ mod tests {
             shard::SHARD_FANOUT_ROUTING_UNSUPPORTED_CODE
         );
         assert_eq!(first.catalog_rows_written, 2);
+        assert_eq!(
+            shard_copy_matches_receipt(&status, &source_path),
+            Some(true)
+        );
+        assert_eq!(shard_copy_matches_receipt(&status, temp.path()), None);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -2305,6 +2463,17 @@ mod tests {
             .map_err(|error| error.to_string())?;
         drop(shard_a_tampered);
 
+        assert_eq!(
+            shard_copy_matches_receipt(&status, &source_path),
+            Some(false)
+        );
+        let other = shard::resolve_shard_fanout_status(shard::ShardFanoutResolverInput {
+            enabled: true,
+            workspace_id: Some(WSP_B.to_owned()),
+            workspace_root: Some(PathBuf::from("/tmp/workspace-b")),
+            shards_dir_override: Some(shard_root.clone()),
+        });
+        assert_eq!(shard_copy_matches_receipt(&other, &source_path), Some(true));
         let drifted_plan = plan_shard_fanout_migration_from_database(
             source_path.clone(),
             Some(shard_root.clone()),
@@ -2349,6 +2518,11 @@ mod tests {
                     .as_deref(),
                 Some(HASH_A)
             );
+            let mut changed = workspace_a.clone();
+            changed.source_hash = Some(HASH_B.to_owned());
+            assert!(catalog_target_hash(&isolated, &changed, path).is_err());
+            changed.source_hash = None;
+            assert!(catalog_target_hash(&isolated, &changed, path).is_err());
             isolated
                 .execute_raw(&format!("UPDATE shard_fanout_catalog SET {assignment}"))
                 .map_err(|error| error.to_string())?;
@@ -2366,6 +2540,7 @@ mod tests {
             .wal_checkpoint(WalCheckpointMode::Truncate)
             .map_err(|error| error.to_string())?;
         drop(catalog);
+        assert_eq!(shard_copy_matches_receipt(&other, &source_path), None);
         let error = apply_shard_fanout_migration(&plan).expect_err("inconsistent receipt");
         assert!(error.to_string().contains("mismatched shard receipt"));
         Ok(())

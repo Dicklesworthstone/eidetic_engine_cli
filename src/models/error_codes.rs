@@ -247,6 +247,13 @@ pub const SNAPSHOT_BACKUP_OWED: ErrorCode = ErrorCode {
     default_repair: Some("ee backup create --workspace . --json"),
 };
 
+pub const SHARD_COPY_DRIFT: ErrorCode = ErrorCode {
+    id: "EE-E212",
+    category: ErrorCategory::Storage,
+    description: "The workspace shard copy differs from its completed catalog receipt",
+    default_repair: Some("ee migrate shard-fanout --workspace . --dry-run --json"),
+};
+
 // Search index errors (EE-E300 - EE-E399)
 pub const INDEX_NOT_FOUND: ErrorCode = ErrorCode {
     id: "EE-E300",
@@ -460,6 +467,7 @@ pub const ALL_ERROR_CODES: &[ErrorCode] = &[
     STATE_PERMISSIONS_UNAVAILABLE,
     BEADS_JSONL_DRIFT,
     SNAPSHOT_BACKUP_OWED,
+    SHARD_COPY_DRIFT,
     // Search index
     INDEX_NOT_FOUND,
     INDEX_STALE,

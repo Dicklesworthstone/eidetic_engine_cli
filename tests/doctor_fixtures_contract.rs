@@ -581,7 +581,7 @@ fn doctor_fixtures_preserve_a_newer_index_beside_an_older_wal() {
 
 #[cfg(unix)]
 #[test]
-fn doctor_fixtures_shard_preview_distinguishes_content_drift_from_routing() {
+fn doctor_fixtures_doctor_and_preview_distinguish_shard_drift_from_routing() {
     run_cli_fixture("fm-schema_migrations-shard-fanout-catalog-hash-mismatch");
 }
 

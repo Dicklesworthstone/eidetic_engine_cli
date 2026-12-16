@@ -6,8 +6,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/../lib.sh"
 . "$SCRIPT_DIR/../../../scripts/lib/e2e_tmproot.sh"
 
-# Pin the difference between Doctor's routing warning and the migration
-# planner's content check. Compare the same copy before and after one edit.
+# Compare Doctor and the migration preview on the same copy before and
+# after one edit. The routing warning alone cannot establish content drift.
 FM="fm-schema_migrations-shard-fanout-catalog-hash-mismatch"
 trap 'printf "%s setup failed at line %s\n" "$FM" "$LINENO" >&2' ERR
 target="$(doctor_fixture_target)"
@@ -38,9 +38,11 @@ test -f "$catalog"
 printf '%s\n' "${shard#"$target/"}" > "$base/shard-path"
 "$ee_bin" migrate shard-fanout --workspace "$target" --dry-run --json > "$base/plan-before.json"
 jq -e '.success and .data.dryRun and .data.plan.blockers == []' "$base/plan-before.json" >/dev/null
-"$ee_bin" doctor --workspace "$target" --full --json > "$base/doctor-before.json"
 doctor_fixture_sha256 "$catalog" > "$base/catalog.before"
 cp -p "$shard" "$base/shard.migrated.db"
+"$ee_bin" doctor --workspace "$target" --full --json > "$base/doctor-before.json"
+test "$(doctor_fixture_sha256 "$catalog")" = "$(cat "$base/catalog.before")"
+test "$(doctor_fixture_sha256 "$shard")" = "$(doctor_fixture_sha256 "$base/shard.migrated.db")"
 python3 -BI - "$shard" <<'PY'
 import sqlite3
 import sys
