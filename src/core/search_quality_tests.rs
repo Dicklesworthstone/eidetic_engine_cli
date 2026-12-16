@@ -4142,6 +4142,11 @@ fn feedback_handoff_is_bound_to_pinned_snapshot_during_concurrent_edits() {
     );
 }
 
+// This framing word participates in lexical retrieval but is deliberately
+// excluded from the pack's query-subject exemption. A subject match would
+// protect the low-confidence rule even without calibration.
+const HANDOFF_FRAMING_TERM: &str = "workspace";
+
 fn native_handoff_entities(fixture: &Fixture) -> (Vec<String>, String) {
     let rules = [1.0, 0.9, 0.1]
         .into_iter()
@@ -4155,7 +4160,7 @@ fn native_handoff_entities(fixture: &Fixture) -> (Vec<String>, String) {
                     &id,
                     &CreateProceduralRuleInput {
                         workspace_id: fixture.workspace.clone(),
-                        content: format!("qualityquasar release checklist item {index}."),
+                        content: format!("{HANDOFF_FRAMING_TERM} release checklist item {index}."),
                         confidence,
                         utility: 1.0,
                         importance: 0.5,
@@ -4193,7 +4198,7 @@ fn native_handoff_entities(fixture: &Fixture) -> (Vec<String>, String) {
         )
         .unwrap();
     let evidence = crate::models::EvidenceId::from_uuid(uuid::Uuid::from_u128(205)).to_string();
-    let excerpt = "The qualityquasar release checklist review completed successfully.";
+    let excerpt = "The workspace release checklist review completed successfully.";
     fixture
         .db
         .insert_evidence_span(
@@ -4271,8 +4276,10 @@ fn handoff_native_rehydration_preserves_calibration_and_exact_pack_selection() {
     let (rules, evidence) = native_handoff_entities(&fixture);
     let _embedder = fixture.publish_index();
     let reference_time = Utc::now() + chrono::Duration::minutes(1);
-    let pack_options = native_handoff_pack_options(&fixture, reference_time);
+    let mut pack_options = native_handoff_pack_options(&fixture, reference_time);
+    pack_options.query = HANDOFF_FRAMING_TERM.to_owned();
     let mut search_options = fixture.options();
+    search_options.query.clone_from(&pack_options.query);
     search_options.as_of = Some(reference_time);
     search_options.explain = false;
     search_options.strict_source_mode = true;
