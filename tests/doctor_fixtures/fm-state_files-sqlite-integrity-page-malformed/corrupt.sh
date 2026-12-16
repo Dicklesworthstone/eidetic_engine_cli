@@ -1,31 +1,32 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tests/doctor_fixtures/lib.sh
 . "$SCRIPT_DIR/../lib.sh"
+. "$SCRIPT_DIR/../../../scripts/lib/e2e_tmproot.sh"
 
-# NOT-DETECTED, PINNED GAP (bd-2oh15 c9863): the real database is MOVED into
-# the baseline and replaced by a NEW copy with one mid-file 4096-byte page of
-# random bytes. SQLite's own integrity check fails; ee reports nothing.
+# Preserve the entire healthy image. No live WAL frames may mask the damage.
 FM="fm-state_files-sqlite-integrity-page-malformed"
 target="$(doctor_fixture_target)"
 ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
 command -v "$ee_bin" >/dev/null
-command -v sqlite3 >/dev/null
-export EE_EMBED_DOWNLOAD="${EE_EMBED_DOWNLOAD:-off}"
+command -v python3 >/dev/null
 doctor_fixture_prepare_target "$target"
-doctor_fixture_healthy_store "$FM" "$target" "$ee_bin"
 base="$target/.fixture_baseline"
+ee_isolate_data_dirs "$base"
+export EE_DATABASE_PATH="$base/ee.db.original"
+doctor_fixture_healthy_store "$FM" "$target" "$ee_bin"
+"$ee_bin" maintenance wal-checkpoint --workspace "$target" --database "$EE_DATABASE_PATH" \
+    --mode truncate --json > "$base/checkpoint.json"
+jq -e '.success == true' "$base/checkpoint.json" >/dev/null
 
-mv "$target/.ee/ee.db" "$base/ee.db.original"
-pages=$(( $(wc -c < "$base/ee.db.original" | tr -d ' ') / 4096 ))
-test "$pages" -ge 4
-doctor_fixture_damaged_copy "$base/ee.db.original" "$target/.ee/ee.db" $(( pages / 2 ))
-
-doctor_fixture_corrupt "$FM" "P0" "state_files"
-sqlite3 "$target/.ee/ee.db" 'PRAGMA integrity_check;' > "$base/integrity-corrupt.txt" 2>&1 || true
-if [ "$(head -n 1 "$base/integrity-corrupt.txt")" = "ok" ]; then
-    printf 'page-malformed fixture: integrity_check still ok; the damaged page was not a live page\n' >&2
+db="$target/.ee/ee.db"
+if [ -s "$EE_DATABASE_PATH-wal" ] && [ "$(wc -c < "$EE_DATABASE_PATH-wal")" -gt 32 ]; then
+    printf 'page fixture requires a checkpointed store\n' >&2
     exit 1
 fi
-printf 'real corruption confirmed: page %s of %s malformed (integrity_check fails)\n' $(( pages / 2 )) "$pages" >&2
+doctor_fixture_damaged_copy "$EE_DATABASE_PATH" "$db" > "$base/page.txt"
+doctor_fixture_verify_damaged_page "$db" "$(cat "$base/page.txt")" > "$base/integrity-corrupt.txt"
+
+doctor_fixture_corrupt "$FM" "P0" "state_files"

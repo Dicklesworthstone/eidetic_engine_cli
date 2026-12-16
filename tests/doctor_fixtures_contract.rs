@@ -586,6 +586,12 @@ fn doctor_fixtures_doctor_and_preview_distinguish_shard_drift_from_routing() {
 }
 
 #[cfg(unix)]
+#[test]
+fn doctor_fixtures_detect_malformed_index_page_without_repairing_the_store() {
+    run_cli_fixture("fm-state_files-sqlite-integrity-page-malformed");
+}
+
+#[cfg(unix)]
 fn run_cli_fixture(id: &str) {
     let fixture = fixture_root().join(id);
     let scratch = tempfile::tempdir().expect("fixture scratch");

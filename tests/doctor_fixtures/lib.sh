@@ -417,18 +417,55 @@ doctor_fixture_healthy_store() {
     doctor_fixture_assert_health_report "$fm_id" "$base/doctor-healthy.json"
 }
 
-# Write <dst> as a NEW file: <src> with one 4096-byte page replaced by random
-# bytes. <src> is read, never modified.
+# Invalidate one live secondary index page in a new copy. The registry,
+# database header and all memory records remain readable.
 doctor_fixture_damaged_copy() {
-    local src="${1:?source required}"
-    local dst="${2:?destination required}"
-    local page="${3:?page index required}"
-    local off=$(( page * 4096 ))
-    {
-        head -c "$off" "$src"
-        head -c 4096 /dev/urandom
-        tail -c +"$(( off + 4096 + 1 ))" "$src"
-    } > "$dst"
+    python3 -I - "${1:?source required}" "${2:?destination required}" <<'PY'
+import sqlite3
+import sys
+from pathlib import Path
+
+source, target = map(Path, sys.argv[1:])
+db = sqlite3.connect(source.resolve().as_uri() + "?immutable=1&mode=ro", uri=True)
+if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+    raise SystemExit("the original database failed integrity_check")
+page, = db.execute("SELECT rootpage FROM sqlite_master WHERE type='index' AND name='idx_memories_kind'").fetchone()
+size, = db.execute("PRAGMA page_size").fetchone()
+db.close()
+offset = (page - 1) * size
+image = bytearray(source.read_bytes())
+if page <= 1 or offset >= len(image) or image[offset] not in (2, 10):
+    raise SystemExit("the fixture needs a live SQLite index page")
+image[offset] = 0xff
+with target.open("xb") as out:
+    out.write(image)
+print(page)
+PY
+}
+
+# An absent tool, an empty result or an unrelated I/O error proves nothing.
+doctor_fixture_verify_damaged_page() {
+    python3 -I - "${1:?database required}" "${2:?page required}" <<'PY'
+import re
+import sqlite3
+import sys
+from pathlib import Path
+
+db = sqlite3.connect(Path(sys.argv[1]).resolve().as_uri() + "?immutable=1&mode=ro", uri=True)
+page = int(sys.argv[2])
+try:
+    report = "\n".join(row[0] for row in db.execute("PRAGMA integrity_check"))
+except sqlite3.DatabaseError as error:
+    # Python before 3.11 does not expose SQLite result codes.
+    code = getattr(error, "sqlite_errorname", None)
+    if code != "SQLITE_CORRUPT" and not (code is None and str(error) == "database disk image is malformed"):
+        raise
+    report = str(error)
+else:
+    if not re.search(rf"\bpage\s+{page}\b", report, re.IGNORECASE):
+        raise SystemExit(f"expected corruption on page {page}, got {report!r}")
+print(report)
+PY
 }
 
 doctor_fixture_sha256() {

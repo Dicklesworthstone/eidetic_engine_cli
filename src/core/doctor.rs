@@ -410,13 +410,14 @@ impl DoctorReport {
         let flight_recorder = gather_flight_recorder_status(workspace_path);
         let (embedding_check, semantic_readiness) = check_embedding_posture(workspace_path);
         let mut database = check_database(workspace_path);
-        let binding_error = database.error_code.filter(|code| {
+        let probe_blocker = database.error_code.filter(|code| {
             *code == error_codes::WORKSPACE_IDENTITY_MISMATCH
                 || *code == error_codes::WORKSPACE_ROW_MISSING
+                || (*code == error_codes::DATABASE_CORRUPTED
+                    && database.severity == CheckSeverity::Error)
         });
-        // A missing index beside a different workspace's database is not an
-        // invitation to build one here. Leave the single recovery action on
-        // the database check and avoid inspecting another workspace's data.
+        // Never propose derived-state repairs against a different workspace
+        // or a structurally damaged store. Keep recovery on the database check.
         let bound_probe = |name, blocked, probe: fn(Option<&Path>) -> CheckResult| {
             if let Some(code) = blocked {
                 let mut check = CheckResult::warning(
@@ -430,11 +431,11 @@ impl DoctorReport {
                 probe(workspace_path)
             }
         };
-        let search_index = bound_probe("search_index", binding_error, check_search_index);
+        let search_index = bound_probe("search_index", probe_blocker, check_search_index);
         // A readable database can still expose an older snapshot than its
         // published index. Route the conflict through the same manual-only
         // store gate for the report, --fix-plan and --fix.
-        let mut blocked = binding_error;
+        let mut blocked = probe_blocker;
         if search_index.severity == CheckSeverity::Error
             && search_index.error_code == Some(error_codes::DATABASE_UNAVAILABLE)
         {
@@ -3595,37 +3596,7 @@ fn check_database(workspace_path: Option<&Path>) -> CheckResult {
                     workspace_path,
                     &database_path,
                 ) {
-                    Ok(Some(_)) => match connection.check_sqlite_master_row_order() {
-                        Ok(SqliteMasterRowOrderCheckResult {
-                            passed: false,
-                            issues,
-                        }) => {
-                            let preview = issues
-                                .iter()
-                                .take(3)
-                                .map(crate::db::SqliteMasterRowOrderIssue::summary)
-                                .collect::<Vec<_>>()
-                                .join("; ");
-                            let mut check = CheckResult::warning(
-                                "database",
-                                format!(
-                                    "Database opened and schema is current at {}, but sqlite_master has {} stock-SQLite row-order compatibility issue(s): {preview}. Create a backup before rebuilding.",
-                                    database_path.display(),
-                                    issues.len()
-                                ),
-                                error_codes::DATABASE_CORRUPTED,
-                            );
-                            check.repair = Some("ee backup create --workspace .");
-                            check
-                        }
-                        _ => CheckResult::ok(
-                            "database",
-                            format!(
-                                "Database opened and schema is current at {}.",
-                                database_path.display()
-                            ),
-                        ),
-                    },
+                    Ok(Some(_)) => check_current_database(&connection, &database_path),
                     Ok(None) => CheckResult::warning(
                         "database",
                         format!(
@@ -3651,6 +3622,62 @@ fn check_database(workspace_path: Option<&Path>) -> CheckResult {
             }
         }
         Err(error) => database_failure::check(&error),
+    }
+}
+
+fn check_current_database(connection: &DbConnection, database_path: &Path) -> CheckResult {
+    // A ping, the registry and the schema can all be readable while a
+    // secondary B-tree is damaged. Reuse the read-only `ee db check` probe.
+    // Issue text can contain stored values, so report only the count.
+    match connection.quick_check() {
+        Ok(IntegrityCheckResult {
+            passed: false,
+            issues,
+        }) => {
+            return CheckResult::error(
+                "database",
+                format!(
+                    "SQLite quick_check reported {} integrity issue(s). Preserve the database and its sidecars and inspect backups before recovery.",
+                    issues.len()
+                ),
+                error_codes::DATABASE_CORRUPTED,
+            );
+        }
+        Err(error) => return database_failure::check(&error),
+        Ok(_) => {}
+    }
+
+    match connection.check_sqlite_master_row_order() {
+        Ok(SqliteMasterRowOrderCheckResult {
+            passed: false,
+            issues,
+        }) => {
+            let preview = issues
+                .iter()
+                .take(3)
+                .map(crate::db::SqliteMasterRowOrderIssue::summary)
+                .collect::<Vec<_>>()
+                .join("; ");
+            let mut check = CheckResult::warning(
+                "database",
+                format!(
+                    "Database opened and schema is current at {}, but sqlite_master has {} stock-SQLite row-order compatibility issue(s): {preview}. Create a backup before rebuilding.",
+                    database_path.display(),
+                    issues.len()
+                ),
+                error_codes::DATABASE_CORRUPTED,
+            );
+            check.repair = Some("ee backup create --workspace .");
+            check
+        }
+        Err(error) => database_failure::check(&error),
+        Ok(_) => CheckResult::ok(
+            "database",
+            format!(
+                "Database opened and schema is current at {}.",
+                database_path.display()
+            ),
+        ),
     }
 }
 

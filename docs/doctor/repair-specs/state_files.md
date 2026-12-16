@@ -18,15 +18,15 @@ Labels, fields and the coverage rule are defined in
 
 ## fm-state_files-sqlite-integrity-page-malformed
 
-- **Label:** GUIDANCE-ONLY (was a pinned gap until a detector landed; relabelled in `manifest.json` and `assert.sh`, and this section had not caught up)
+- **Label:** GUIDANCE-ONLY
 - **Severity:** P0. Scored P0 as `pop-ee_db-corrupt_page`.
-- **Detector:** `database` reports EE-E207 (error) and posture `blocked`, so the malformed interior page is now seen rather than passing as healthy. `search_index` reports EE-E300 (warning) in the same run and deliberately receives NO fixer: `fix_finding_for_check` returns `None` for `search_index` while the store is unreadable, because rebuilding an index over a malformed database would be the wrong repair.
-- **Real trigger:** The real `.ee/ee.db` is moved into `.fixture_baseline/` and replaced by a new copy in which the middle 4096-byte page is random bytes. `corrupt.sh` fails unless `sqlite3 PRAGMA integrity_check` stops returning `ok`.
-- **Repair:** Guidance only, never an applied change. `--fix` exits 6 with `status` `completed_partial`, `fixerDispatchPending` true, `unresolvedCoreCheckCount` 2 and `guidanceOnlyFixerCount` 1, dispatching a single `database_unavailable` fixer whose `operation` is `manual` and whose `outcome` is `guidance_recorded`. A malformed page is not something doctor may rewrite.
-- **Undo:** Not applicable, and asserted so rather than assumed: `--fix` writes nothing, the content digest is byte-identical across it, and `.ee/index-rebuild-request.json` stays ABSENT. A real repair would request that rebuild; guidance must not.
-- **Oracle:** `doctor_fixture_assert_guidance_only "$FM" "database_unavailable" "database" "EE-E207" ".ee/index-rebuild-request.json"`, preceded by a jq check that the pre-fix report carries `posture` `blocked`, `healthy` false, and both `database`/EE-E207 and `search_index`/EE-E300 in `actionable`. The independent witness is `PRAGMA integrity_check` != `ok`.
+- **Detector:** `database` reports EE-E202 and posture `blocked` when the read-only `quick_check` finds damage. Doctor skips the dependent search index check and offers no index repair. Failure to run the probe follows the database inspection error path.
+- **Real trigger:** Preserve a checkpointed source in `.fixture_baseline/`. Derive the page size and root page of `idx_memories_kind` from that source. Set its page type to `0xff` in a new copy at `.ee/ee.db`.
+- **Repair:** `--fix` exits 6 with `completed_partial` and a single manual `database_corrupted` result with outcome `guidance_recorded`. Preserve the store and its sidecars and inspect backups before recovery.
+- **Undo:** No undo is needed. Compare the workspace content digest across diagnosis and guidance and require `.ee/index-rebuild-request.json` to stay absent.
+- **Oracle:** `doctor_fixture_assert_guidance_only` checks the error and fixer result. Stock SQLite must independently report corruption before and after guidance. Empty output and unrelated inspection failures cannot satisfy the assertion.
 - **Negative control:** `doctor_fixture_healthy_store` asserts the undamaged store is healthy before the damage.
-- **Pinned sha:** STALE -- 9188a0661 was measured on the ab83e3f23 release binary against the pre-detector behaviour described above, so it attests a report this fixture no longer produces. Needs re-measurement against a current binary; not restated here because it has not been measured.
+- **Pinned sha:** The integration test `doctor_fixtures_detect_malformed_index_page_without_repairing_the_store` uses the binary built from the revision under test. Older pins used a random page and do not apply.
 
 ## fm-state_files-empty-or-truncated-database
 
