@@ -3949,8 +3949,8 @@ fn unreadable_database_file(database_path: &Path) -> Option<(ErrorCode, String)>
         ));
     }
     let page_size = match u16::from_be_bytes([header[16], header[17]]) {
-        1 => 65_536_u64,
-        size if size >= 512 && size.is_power_of_two() => u64::from(size),
+        1 => 65_536_u32,
+        size if size >= 512 && size.is_power_of_two() => u32::from(size),
         size => {
             return Some((
                 error_codes::DATABASE_CORRUPTED,
@@ -3962,7 +3962,7 @@ fn unreadable_database_file(database_path: &Path) -> Option<(ErrorCode, String)>
         u32::from_be_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
     };
     let (change_counter, header_pages, valid_for) = (word(24), word(28), word(92));
-    if valid_for == change_counter && u64::from(header_pages) * page_size > len {
+    if valid_for == change_counter && u64::from(header_pages) * u64::from(page_size) > len {
         return Some((
             error_codes::DATABASE_CORRUPTED,
             format!(
@@ -3970,8 +3970,8 @@ fn unreadable_database_file(database_path: &Path) -> Option<(ErrorCode, String)>
             ),
         ));
     }
-    // Reject redirects and incomplete headers before an engine open can
-    // create or recover a sidecar. A short WAL may be transient, so leave
+    // Reject redirects and inconsistent WALs before an engine open can
+    // create or recover a sidecar. A partial write may be transient, so leave
     // the store intact and do not infer corruption or recommend a reset.
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut path = database_path.as_os_str().to_owned();
@@ -3985,6 +3985,22 @@ fn unreadable_database_file(database_path: &Path) -> Option<(ErrorCode, String)>
                     "the WAL sidecar has an incomplete header ({} bytes). Preserve the store and retry after writers finish",
                     meta.len()
                 ));
+            }
+            Ok(meta) if suffix == "-wal" && meta.len() >= 32 => {
+                let mut wal_header = [0_u8; 32];
+                if let Err(error) = options
+                    .open(&path)
+                    .and_then(|mut file| file.read_exact(&mut wal_header))
+                {
+                    return unavailable(format!("cannot read the WAL header: {error}"));
+                }
+                if let Err(reason) =
+                    crate::db::validate_wal_layout(&wal_header, meta.len(), page_size)
+                {
+                    return unavailable(format!(
+                        "{reason}. Preserve the store and retry after writers finish"
+                    ));
+                }
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -7706,6 +7722,67 @@ mod tests {
             std::fs::read(orphan).map_err(|error| error.to_string())?,
             wal
         );
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_preserves_wals_with_damaged_headers_or_torn_frames() -> TestResult {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let seed_path = root.path().join("seed.db");
+        let seed = DbConnection::open_file(&seed_path).map_err(|error| error.to_string())?;
+        seed.migrate().map_err(|error| error.to_string())?;
+        seed.insert_workspace(
+            TEST_WORKSPACE_ID,
+            &crate::db::CreateWorkspaceInput {
+                path: root.path().display().to_string(),
+                name: Some("WAL test".to_owned()),
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        let wal = std::fs::read(root.path().join("seed.db-wal")).map_err(|e| e.to_string())?;
+        assert!(wal.len() > 32, "workspace insert must produce real frames");
+        seed.wal_checkpoint(crate::db::WalCheckpointMode::Truncate)
+            .map_err(|error| error.to_string())?;
+        let original = std::fs::read(seed_path).map_err(|error| error.to_string())?;
+        let mut magic = wal[..32].to_vec();
+        magic[0] ^= 1;
+        let mut checksum = wal.clone();
+        checksum[28] ^= 1;
+        for (name, bytes, reason) in [
+            ("magic", magic, "invalid WAL header"),
+            ("checksum", checksum, "checksum"),
+            ("tail", wal[..33].to_vec(), "incomplete WAL frame"),
+        ] {
+            let workspace = root.path().join(name);
+            let store = workspace.join(".ee");
+            std::fs::create_dir_all(&store).map_err(|e| e.to_string())?;
+            let database = store.join("ee.db");
+            let sidecar = store.join("ee.db-wal");
+            std::fs::write(&database, &original).map_err(|e| e.to_string())?;
+            std::fs::write(&sidecar, &bytes).map_err(|e| e.to_string())?;
+            let check = check_database(Some(&workspace));
+            assert_eq!(check.error_code, Some(error_codes::DATABASE_UNAVAILABLE));
+            assert!(check.message.contains(reason), "{check:?}");
+            let pressure = check_wal_pressure(Some(&workspace));
+            assert!(pressure.message.contains("not inspected"));
+            let report = IntegrityDiagnosticsReport::gather(&IntegrityDiagnosticsOptions {
+                workspace_path: workspace,
+                database_path: Some(database.clone()),
+                workspace_id: TEST_WORKSPACE_ID.to_owned(),
+                sample_size: 1,
+                create_canary: true,
+                dry_run: false,
+            });
+            assert_eq!(report.canary.status, IntegrityCanaryStatus::Skipped);
+            assert!(report.checks.iter().any(|c| c.message.contains(reason)));
+            assert_eq!(std::fs::read(sidecar).map_err(|e| e.to_string())?, bytes);
+            assert_eq!(
+                std::fs::read(database).map_err(|e| e.to_string())?,
+                original
+            );
+            assert!(!store.join("ee.db-shm").exists());
+            assert!(!store.join("ee.write.lock").exists());
+        }
         Ok(())
     }
 

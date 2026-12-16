@@ -2601,15 +2601,32 @@ fn wal_path_for_database(database_path: &Path) -> PathBuf {
     PathBuf::from(path)
 }
 
+fn wal_frame_size(page_size: u32) -> u64 {
+    u64::from(page_size) + 24
+}
+
+/// Check a nonempty WAL before opening the engine. Only validate the header
+/// bytes with the native parser. Never use the returned witness to infer
+/// that the file is frame-free or to authorize recovery. Checking alignment
+/// separately catches torn tails without reading or replaying the frames.
+pub(crate) fn validate_wal_layout(
+    header: &[u8; 32],
+    bytes: u64,
+    page_size: u32,
+) -> std::result::Result<(), String> {
+    fsqlite::wal_recovery::inspect_frame_free_wal(Some(header), page_size)
+        .map_err(|error| error.to_string())?;
+    if bytes < 32 || !(bytes - 32).is_multiple_of(wal_frame_size(page_size)) {
+        return Err("incomplete WAL frame".to_owned());
+    }
+    Ok(())
+}
+
 fn wal_frame_count(bytes: u64, page_size: u32) -> u64 {
     if bytes < 32 || page_size == 0 {
         return 0;
     }
-    let frame_size = u64::from(page_size).saturating_add(24);
-    if frame_size == 0 {
-        return 0;
-    }
-    bytes.saturating_sub(32) / frame_size
+    (bytes - 32) / wal_frame_size(page_size)
 }
 
 fn sqlite_i64_column(
@@ -58103,6 +58120,28 @@ UPDATE memories
                 "INSERT INTO items (value) VALUES ('item-{index}')"
             ))?;
         }
+
+        let wal = std::fs::read(super::wal_path_for_database(&database_path))
+            .map_err(|error| TestFailure::new(error.to_string()))?;
+        let status = connection.wal_status()?;
+        ensure(status.frames > 0, "expected a populated WAL")?;
+        let header: &[u8; 32] = wal
+            .first_chunk()
+            .ok_or_else(|| TestFailure::new("short WAL"))?;
+        let validate = |bytes, size| super::validate_wal_layout(header, bytes, size);
+        ensure(validate(32, status.page_size).is_ok(), "valid WAL header")?;
+        ensure(
+            validate(status.bytes, status.page_size).is_ok(),
+            "valid WAL frames",
+        )?;
+        for bytes in [31, 33, status.bytes - 1, status.bytes + 1] {
+            ensure(validate(bytes, status.page_size).is_err(), "torn WAL")?;
+        }
+        let other_size = if status.page_size == 4096 { 8192 } else { 4096 };
+        ensure(
+            validate(32, other_size).is_err(),
+            "wrong database page size",
+        )?;
 
         let report = connection.wal_checkpoint(WalCheckpointMode::Truncate)?;
         ensure_equal(
