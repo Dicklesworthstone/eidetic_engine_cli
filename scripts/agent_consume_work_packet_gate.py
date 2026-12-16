@@ -1138,7 +1138,7 @@ def malformed_packet_command_action_reasons(packet):
     def check_action(action, prefix, recommendation_index=None):
         nonlocal claim_seen
         reasons.extend(malformed_command_action_reasons(action, prefix, "packet"))
-        if not (action.get("mutatesState") is True or action_looks_like_beads_mutation(action)):
+        if not action_looks_like_beads_mutation(action):
             return
         # A recommendation cannot authorize a second update, a different
         # target, or a mutation tucked into a verification or fallback step.
@@ -1575,11 +1575,8 @@ def classify_action(action, safe_to_claim, action_kind):
 
     copy_safety = redact_text(action.get("copySafety") or "display_only", 48)
     shell_required = action.get("shellRequired") is True
-    mutates_state = (
-        action.get("mutatesState") is True
-        or action_looks_like_beads_mutation(action)
-        or action_kind == "claim"
-    )
+    beads_mutation = action_kind == "claim" or action_looks_like_beads_mutation(action)
+    mutates_state = action.get("mutatesState") is True or beads_mutation
     has_safe_argv = (
         copy_safety == SAFE_COPY
         and not shell_required
@@ -1613,7 +1610,7 @@ def classify_action(action, safe_to_claim, action_kind):
     return {
         "commandId": redact_text(action.get("commandId") or "unknown", 96),
         "actionKind": action_kind,
-        "argv": argv if runnable else [],
+        "argv": argv if has_safe_argv and (not beads_mutation or safe_to_claim) else [],
         "runnable": runnable,
         "reviewRequired": not runnable,
         "mutatesState": mutates_state,
@@ -1694,7 +1691,9 @@ def claim_action_is_safe_structured_argv(action):
 def action_looks_like_beads_mutation(action):
     if not isinstance(action, dict):
         return False
-    if action.get("commandId") == "bead_claim_candidate":
+    if action.get("commandId") == "bead_claim_candidate" or (
+        action.get("requiredSubstrate") == "beads" and action.get("mutatesState") is True
+    ):
         return True
     argv = action.get("argv")
     if not isinstance(argv, list) or len(argv) < 2:

@@ -1804,6 +1804,21 @@ class ClaimGateConsumer(unittest.TestCase):
         decision = consumer.consume(packet)
         self.assertTrue(decision["safeToClaim"])
         self.assertTrue(decision["argvActions"][0]["runnable"])
+        # Real packets also describe a remote verifier that writes build
+        # artifacts. This is independent of the Beads claim.
+        with_verifier = copy.deepcopy(packet)
+        verifier = safe_action(
+            "cargo_check_all_targets",
+            ["env", "RCH_REQUIRE_REMOTE=1", "scripts/rch_verify.sh", "--", "cargo", "check", "--all-targets"],
+            mutates=True,
+        )
+        verifier["requiredSubstrate"] = "rch"
+        with_verifier["data"]["verification"] = {"requiredCommands": [{"commandAction": verifier}]}
+        decision = consumer.consume(with_verifier)
+        self.assertTrue(decision["safeToClaim"], decision["whyNotSafe"])
+        self.assertTrue(decision["argvActions"][0]["runnable"])
+        self.assertNotIn("malformed_packet_claim_action", decision["whyNotSafe"])
+
         for replacement in (
             dict(action, argv=[*argv, "bd-second"]),
             dict(action, argv=["br", "update", "bd-other", *argv[3:]]),
