@@ -1609,6 +1609,7 @@ fn native_rule_kind_refill_rejects_stale_and_unadmitted_index_candidates() {
         let candidate_filter = SearchCandidateFilter::Workspace {
             connection: &reader,
             filters,
+            pinned_evidence: None,
         };
         for id in [evidence.as_str(), "rule_not-a-canonical-id"] {
             let forged = SearchHit {
@@ -1641,6 +1642,7 @@ fn native_rule_kind_refill_rejects_stale_and_unadmitted_index_candidates() {
                 SearchCandidateFilter::Workspace {
                     connection: &reader,
                     filters,
+                    pinned_evidence: None,
                 },
                 &mut trace,
             )
@@ -1913,6 +1915,7 @@ fn live_admission_refills_past_tombstones_and_preserves_inclusion_flags() {
                 SearchCandidateFilter::Workspace {
                     connection: &reader,
                     filters: SearchMemoryFilters::default(),
+                    pinned_evidence: None,
                 },
                 &mut trace,
             )
@@ -1995,6 +1998,7 @@ fn filtered_collection_preserves_exclusion_admission_after_runtime_recovery() {
                 Some((&options, &reader)),
                 SearchCandidateFilter::Workspace {
                     connection: &reader,
+                    pinned_evidence: None,
                     filters: SearchMemoryFilters {
                         kind: Some("failure"),
                         fields: &[],
@@ -2084,6 +2088,7 @@ fn filtered_semantic_negations_refill_a_native_post_filter_shortage() {
                 Some((&options, &reader)),
                 SearchCandidateFilter::Workspace {
                     connection: &reader,
+                    pinned_evidence: None,
                     filters: SearchMemoryFilters {
                         kind: Some("failure"),
                         fields: &[],

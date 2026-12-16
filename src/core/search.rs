@@ -3073,6 +3073,7 @@ enum SearchCandidateFilter<'a> {
     Workspace {
         connection: &'a DbConnection,
         filters: SearchMemoryFilters<'a>,
+        pinned_evidence: Option<&'a mut BTreeMap<String, crate::db::StoredEvidenceSpan>>,
     },
     Orientation(&'a DbConnection),
     Global(&'a BTreeSet<String>),
@@ -3102,6 +3103,7 @@ impl SearchCandidateFilter<'_> {
             Self::Workspace {
                 connection,
                 filters,
+                ..
             } => {
                 if filters.is_empty() {
                     Ok(true)
@@ -3117,12 +3119,17 @@ impl SearchCandidateFilter<'_> {
     /// Keep the original hits untouched: the final gates own diagnostics,
     /// canonical metadata, and strict scope's all-results-withheld decision.
     fn live_admitted_ids(
-        &self,
+        &mut self,
         options: &SearchOptions,
         hits: &[SearchHit],
     ) -> Option<BTreeSet<String>> {
-        let connection = match self {
-            Self::Workspace { connection, .. } | Self::Orientation(connection) => *connection,
+        let (connection, pinned_evidence) = match self {
+            Self::Workspace {
+                connection,
+                pinned_evidence,
+                ..
+            } => (*connection, pinned_evidence.as_deref_mut()),
+            Self::Orientation(connection) => (*connection, None),
             Self::Unfiltered | Self::Global(_) => return None,
         };
         // Strict scope is applied after the relevance floor. This probe only
@@ -3133,11 +3140,12 @@ impl SearchCandidateFilter<'_> {
             ..options.clone()
         };
         let mut probe_degraded = Vec::new();
-        let hits = apply_live_evidence_visibility(
+        let hits = apply_evidence_visibility_with_pinned_rows(
             &admission_options,
             hits.to_vec(),
             &mut probe_degraded,
             Some(connection),
+            pinned_evidence,
         );
         let hits = rule_admission::admit_hits(
             &admission_options,
@@ -12484,6 +12492,9 @@ async fn run_search_inner_with_performance(
         (indexed_retrieval && source_mode.applied.uses_embeddings())
             .then(|| crate::core::index::default_search_embedder_stack().fast_arc())
     });
+    // Only this request's pinned source can supply rows to both the widening
+    // probe and final visibility. Writable callers must read afresh at each gate.
+    let mut pinned_evidence = source_snapshot.as_ref().map(|_| BTreeMap::new());
     let search_result = if let Some(error) = producer_selection_error {
         Err(error)
     } else if let Some(retrieval) = live_snapshot_retrieval {
@@ -12505,6 +12516,7 @@ async fn run_search_inner_with_performance(
             Some(connection) => SearchCandidateFilter::Workspace {
                 connection,
                 filters: memory_filters,
+                pinned_evidence: pinned_evidence.as_mut(),
             },
             None if memory_filters.is_empty() => SearchCandidateFilter::Unfiltered,
             None => {
@@ -12705,8 +12717,14 @@ async fn run_search_inner_with_performance(
             let (raw_hits, duplicates_collapsed) = dedupe_hits_on_doc_id(raw_hits);
             trace.record_elapsed("search::dedupeDocId", dedupe_doc_id_start);
             let evidence_visibility_start = Instant::now();
-            let raw_hits =
-                apply_live_evidence_visibility(options, raw_hits, &mut degraded, read_connection);
+            let raw_hits = apply_evidence_visibility_with_pinned_rows(
+                options,
+                raw_hits,
+                &mut degraded,
+                read_connection,
+                pinned_evidence.as_mut(),
+            );
+            drop(pinned_evidence);
             let raw_hits = rule_admission::admit_hits(
                 &SearchOptions {
                     as_of: Some(scoring_reference_time),
@@ -17926,7 +17944,7 @@ async fn search_filtered_sync_with_performance(
     fusion_weights: SearchFusionWeights,
     fast_embedder_override: Option<Arc<dyn crate::search::Embedder>>,
     exclusion_source: Option<(&SearchOptions, &DbConnection)>,
-    candidate_filter: SearchCandidateFilter<'_>,
+    mut candidate_filter: SearchCandidateFilter<'_>,
     trace: &mut SearchPerformanceTrace,
 ) -> Result<runtime_fallback::Retrieval, SearchError> {
     if matches!(candidate_filter, SearchCandidateFilter::Unfiltered) {
@@ -18512,20 +18530,43 @@ fn push_search_performance_timing(
 /// posture changed after indexing cannot survive through a below-floor hint.
 fn apply_live_evidence_visibility(
     options: &SearchOptions,
-    mut hits: Vec<SearchHit>,
+    hits: Vec<SearchHit>,
     degraded: &mut Vec<SearchDegradation>,
     read_connection: Option<&DbConnection>,
 ) -> Vec<SearchHit> {
-    let evidence_ids = hits
+    apply_evidence_visibility_with_pinned_rows(options, hits, degraded, read_connection, None)
+}
+
+fn apply_evidence_visibility_with_pinned_rows(
+    options: &SearchOptions,
+    mut hits: Vec<SearchHit>,
+    degraded: &mut Vec<SearchDegradation>,
+    read_connection: Option<&DbConnection>,
+    pinned_rows: Option<&mut BTreeMap<String, crate::db::StoredEvidenceSpan>>,
+) -> Vec<SearchHit> {
+    let mut evidence_ids = hits
         .iter()
         .filter(|hit| hit.doc_id.starts_with("ev_"))
         .map(|hit| hit.doc_id.clone())
         .collect::<BTreeSet<_>>();
+    // Bound reuse to the current window. A miss or a failed read never
+    // becomes an admission decision. Recheck the retrieved metadata below
+    // even when an earlier candidate had the same document ID.
+    let mut scratch = BTreeMap::new();
+    let admitted = pinned_rows.unwrap_or(&mut scratch);
     if evidence_ids.is_empty() {
+        admitted.clear();
         return hits;
     }
-
-    let admitted = live_admitted_evidence_spans(options, &evidence_ids, read_connection);
+    admitted.retain(|id, _| evidence_ids.contains(id));
+    evidence_ids.retain(|id| !admitted.contains_key(id));
+    if !evidence_ids.is_empty() {
+        admitted.extend(live_admitted_evidence_spans(
+            options,
+            &evidence_ids,
+            read_connection,
+        ));
+    }
     let mut filtered = 0usize;
     let visible = hits
         .drain(..)
@@ -30646,7 +30687,7 @@ mod tests {
         )
         .map_err(|error| error.to_string())?;
 
-        let initially_admitted = run_search(&SearchOptions {
+        let initial_options = SearchOptions {
             workspace_path: workspace.clone(),
             database_path: Some(database_path.clone()),
             index_dir: Some(index_dir.clone()),
@@ -30666,8 +30707,9 @@ mod tests {
             memory_scope: MemoryScope::Swarm,
             no_global: false,
             strict_scope: false,
-        })
-        .map_err(|error| format!("initial admitted-evidence search failed: {error}"))?;
+        };
+        let initially_admitted = run_search(&initial_options)
+            .map_err(|error| format!("initial admitted-evidence search failed: {error}"))?;
         assert!(
             initially_admitted
                 .results
@@ -30675,6 +30717,58 @@ mod tests {
                 .any(|hit| hit.doc_id == evidence_id),
             "live admission must resolve the actual canonical workspace row rather than synthesize its id: {initially_admitted:?}"
         );
+
+        // Count the actual batch reads across the widening probe and final
+        // visibility pass. A second hit with a stale witness must still fail.
+        {
+            let reader = DbConnection::open_file_read_only(&database_path)
+                .map_err(|error| error.to_string())?;
+            let snapshot = rule_admission::memory_revisions::RevisionReadSnapshot::begin(&reader)
+                .map_err(|error| error.to_string())?;
+            let mut hit = initially_admitted
+                .results
+                .iter()
+                .find(|hit| hit.doc_id == evidence_id)
+                .ok_or("missing admitted evidence")?
+                .clone();
+            hit.metadata = None;
+            for reuse in [false, true] {
+                let mut rows = reuse.then(BTreeMap::new);
+                let (visible, queries) = crate::db::capture_query_sql_for_test(|| {
+                    let mut filter = SearchCandidateFilter::Workspace {
+                        connection: &reader,
+                        filters: SearchMemoryFilters::default(),
+                        pinned_evidence: rows.as_mut(),
+                    };
+                    let ids = filter
+                        .live_admitted_ids(&initial_options, std::slice::from_ref(&hit))
+                        .expect("workspace admission");
+                    assert!(ids.contains(&evidence_id));
+                    let mut stale = hit.clone();
+                    stale.metadata = Some(serde_json::json!({"content_hash": "stale"}));
+                    let mut degraded = Vec::new();
+                    let visible = apply_evidence_visibility_with_pinned_rows(
+                        &initial_options,
+                        vec![hit.clone(), stale],
+                        &mut degraded,
+                        Some(&reader),
+                        rows.as_mut(),
+                    );
+                    assert_eq!(degraded.len(), 1);
+                    assert_eq!(degraded[0].code, "evidence_live_admission_filtered");
+                    visible
+                });
+                assert_eq!(visible.len(), 1);
+                assert_eq!(visible[0].doc_id, evidence_id);
+                assert!(visible[0].metadata.is_some());
+                let reads = queries
+                    .iter()
+                    .filter(|sql| sql.contains("FROM evidence_spans e WHERE e.id IN"))
+                    .count();
+                assert_eq!(reads, if reuse { 1 } else { 2 });
+            }
+            snapshot.finish().map_err(|error| error.to_string())?;
+        }
 
         let mutation_connection =
             DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
