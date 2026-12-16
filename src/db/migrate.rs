@@ -2847,21 +2847,47 @@ mod tests {
 
     fn assert_unverified_shard_is_rolled_back(plan: &ShardFanoutMigrationPlan) -> TestResult {
         let mut inconsistent = plan.clone();
-        let workspace = inconsistent
+        inconsistent
             .workspaces
             .first_mut()
-            .ok_or("missing planned workspace")?;
-        let shard_path = workspace.shard_path.clone().ok_or("missing shard path")?;
-        workspace
+            .ok_or("missing planned workspace")?
             .row_counts_by_table
             .insert("memories".to_owned(), 2);
         let error = apply_shard_fanout_migration(&inconsistent)
             .expect_err("the source contains only one memory per workspace");
         assert!(
+            error.to_string().contains("current source inventory"),
+            "{error}"
+        );
+        let root = plan.shard_root.as_ref().ok_or("missing shard root")?;
+        let catalog_path = plan.catalog_path.as_ref().ok_or("missing catalog")?;
+        assert!(!plan.preserved_source_database_path.exists());
+        assert!(!root.exists() && !catalog_path.exists());
+
+        // Apply now catches a bad count before creating any files. Exercise
+        // the independent in-transaction check with the same mismatch.
+        let image = shard::preserve_shard_fanout_source_database(plan)
+            .map_err(|error| error.to_string())?;
+        let preserved = DbConnection::open_file_read_only(&image.preserved_path)
+            .map_err(|error| error.to_string())?;
+        let tables = source_user_tables(&preserved).map_err(|error| error.to_string())?;
+        drop(preserved);
+        let catalog = DbConnection::open_memory().map_err(|error| error.to_string())?;
+        ensure_catalog_schema(&catalog).map_err(|error| error.to_string())?;
+        let workspace = &inconsistent.workspaces[0];
+        let error = copy_workspace_to_shard(plan, workspace, &image, &tables, &catalog)
+            .expect_err("copy must verify the actual row count before committing");
+        assert!(
             error
                 .to_string()
-                .contains("Shard row-count verification failed")
+                .contains("Shard row-count verification failed"),
+            "{error}"
         );
+        assert_eq!(
+            scalar_count(&catalog, "SELECT COUNT(*) FROM shard_fanout_catalog")?,
+            0
+        );
+        let shard_path = workspace.shard_path.as_ref().ok_or("missing shard path")?;
         let shard =
             DbConnection::open_file_read_only(shard_path).map_err(|error| error.to_string())?;
         for table in ["workspaces", "memories", "pack_items", "audit_log"] {
