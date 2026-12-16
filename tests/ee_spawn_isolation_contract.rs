@@ -354,6 +354,8 @@ fn isolated_helper_points_every_data_dir_under_its_root() {
     let temp = tempfile::tempdir().expect("tempdir");
     let root = temp.path().join("isolated");
     let command = isolated_ee::isolated_ee_command(&root).expect("isolated command");
+    #[cfg(target_os = "macos")]
+    let root = root.canonicalize().expect("created fixture root");
     let envs = envs_of(&command);
     for key in [
         "HOME",
@@ -434,6 +436,20 @@ fn isolated_helper_refuses_redirects_before_creating_directories() {
     let temp = tempfile::tempdir().expect("tempdir");
     let outside = temp.path().join("outside");
     fs::create_dir(&outside).expect("control directory");
+    let alias = temp.path().join("alias");
+    symlink(&outside, &alias).expect("redirect ancestor");
+    for path in [
+        alias.join("missing/child"),
+        alias.join("./nested//child"),
+        temp.path().join("missing/../outside"),
+    ] {
+        isolated_ee::isolated_ee_command(&path).expect_err("unsafe fixture root");
+        assert!(!temp.path().join("missing").exists());
+        assert_eq!(
+            fs::read_dir(&outside).expect("untouched directory").count(),
+            0
+        );
+    }
     for (i, child) in ["", "xdg-runtime", "tmp", "xdg-config/ee"]
         .iter()
         .enumerate()

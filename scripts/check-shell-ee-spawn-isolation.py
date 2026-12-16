@@ -81,21 +81,17 @@ CALL_TOKEN = re.compile(
 # One assignment can contain quoted spaces, escaped separators or an empty
 # value. Read the whole word so NOTE="example HOME=here" never sets HOME.
 ASSIGNMENT = re.compile(r"""([A-Za-z_]\w*)(\+?)=((?:[^\s'"\\;&|]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")*)""")
-# env receives whole argv words after shell quote removal. A quoted
-# "NAME=value" is an assignment here even though it cannot prefix a shell command.
-ENV_ASSIGNMENT = rf"""(?:{ASSIGNMENT.pattern}|'[A-Za-z_]\w*=[^']*'|"[A-Za-z_]\w*=(?:[^"\\]|\\.)*")"""
+# Match complete words here. Only env interprets them as options or
+# assignments, after shell quote removal (even in the middle of a name).
+ENV_WORD = r"""(?:[^\s'"\\;&|]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+"""
 STANDALONE = re.compile(
     rf"(?P<export>export\s+)?(?P<assignments>{ASSIGNMENT.pattern}(?:\s+{ASSIGNMENT.pattern})*)(?:\s+#.*)?"
-)
-ENV_OPTIONS = (
-    r"""(?P<options>(?:(?:-i|--ignore-environment|-|"""
-    r"""(?:-u\s*|--unset[=\s])(?:\w+|'\w+'|"\w+"))\s+)*(?:--\s+)?)"""
 )
 SPAWN = re.compile(
     r"""(?:^(?:\(\s*)?|\$\(\s*|[;&|]\s*)(?:(?:if|elif|then|else|while|until|do)\s+)*"""
     rf"""(?:!\s+)?(?:time\s+)?(?P<assignments>(?:{ASSIGNMENT.pattern}\s+)*)"""
     r"""(?:(?:exec|command|e2e_log_command)\s+(?:--\s+)?)?"""
-    rf"""(?:env\s+{ENV_OPTIONS}(?P<env_assignments>(?:{ENV_ASSIGNMENT}\s+)*))?"""
+    rf"""(?:env\s+(?P<env_args>(?:{ENV_WORD}\s+)*?))?"""
     r"""(?:\$\{env_(?:args|overrides)\[@\]\+\S+\s+)?"""
     r"""["']?(?:\$\{?(?:REAL_EE|LIVE_EE_BIN|EE_BIN(?:ARY|_RESOLVED|_ABS)?)\}?|ee|"""
     r"""harness_ee(?:_with_env|_expect_error|_timed)?|run_ee(?:_json)?(?:_env)?|ee_json|ee_workspace|"""
@@ -129,10 +125,41 @@ def shell_lines(text: str) -> Iterator[str]:
         yield line
 
 
+def launches(line: str) -> Iterator[tuple[set[str], set[str], set[str], bool]]:
+    """Yield prefix assignments, env assignments, unsets and the clear flag."""
+    for spawn in SPAWN.finditer(line):
+        assigned = {name for name, _, _ in ASSIGNMENT.findall(spawn["assignments"])}
+        restored: set[str] = set()
+        removed: set[str] = set()
+        clear = False
+        options = True
+        args = iter(shlex.split(spawn["env_args"] or ""))
+        for arg in args:
+            if options and arg == "--":
+                options = False
+            elif options and arg in ("-i", "--ignore-environment", "-"):
+                clear = True
+            elif options and arg in ("-u", "--unset"):
+                name = next(args, None)
+                if name is None:
+                    break
+                removed.add(name)
+            elif options and arg.startswith(("-u", "--unset=")):
+                removed.add(arg[2:] if arg.startswith("-u") else arg.removeprefix("--unset="))
+            elif "=" in arg and not arg.startswith("-"):
+                options = False
+                restored.add(arg.partition("=")[0])
+            else:
+                # "env echo ee" runs echo, not ee.
+                break
+        else:
+            yield assigned, restored, removed, clear
+
+
 def spawns_ee(text: str) -> bool:
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
     return any(pattern.search(code) for pattern in SPAWN_PATTERNS) or any(
-        SPAWN.search(part) for line in shell_lines(text)
+        any(launches(part)) for line in shell_lines(text)
         for part, _ in command_parts(FUNCTION.sub("", line).lstrip())
     )
 
@@ -297,7 +324,7 @@ def check_commands(
                 return child
             dispatched |= child == "isolated"
         # Substitutions in a setup argument execute before the helper.
-        spawns = list(SPAWN.finditer(line))
+        spawns = list(launches(line))
         if spawns and "$(" in line and not ROOTS <= trusted:
             return "unisolated"
         if source := SOURCE.fullmatch(line):
@@ -348,32 +375,20 @@ def check_commands(
                     trusted.add(name)
                 elif word != "export" or unexport or "=" in arg or name in REDIRECTS:
                     trusted.discard(name)
-        for spawn in spawns:
+        for assigned, restored, removed, clear in spawns:
             dispatched = True
-            if not ROOTS <= trusted:
+            if not ROOTS <= trusted or (clear and not ROOTS <= restored):
                 return "unisolated"
-            redirects = REDIRECTS - trusted
+            if (removed & ROOTS) - restored:
+                return "unisolated"
+            # env unsets names after shell prefix assignments, then applies
+            # its own assignments before the child starts.
+            redirects = REDIRECTS - trusted - removed
+            if "XDG_RUNTIME_DIR" in removed:
+                redirects.add("XDG_RUNTIME_DIR")
             # Per-command roots may be intentional fixtures, but prior
             # exports alone cannot establish where the child reads.
-            assigned = {name for name, _, _ in ASSIGNMENT.findall(spawn["assignments"])}
-            if spawn["options"] is not None:
-                # env unsets names after shell prefix assignments, then
-                # applies its own assignments before the child starts.
-                restored = {
-                    arg.partition("=")[0] for arg in shlex.split(spawn["env_assignments"])
-                }
-                for option in shlex.split(spawn["options"]):
-                    if option in ("-i", "--ignore-environment", "-") and not ROOTS <= restored:
-                        return "unisolated"
-                    key = option.removeprefix("--unset=").removeprefix("-u")
-                    if key in ROOTS and key not in restored:
-                        return "unisolated"
-                    if key == "XDG_RUNTIME_DIR":
-                        redirects.add(key)
-                    else:
-                        redirects.discard(key)
-                assigned.update(restored)
-            overrides.update(redirects, assigned & (ROOTS | REDIRECTS))
+            overrides.update(redirects, ((assigned - removed) | restored) & (ROOTS | REDIRECTS))
     return "isolated" if dispatched else "unresolved"
 
 
@@ -737,6 +752,10 @@ def self_test() -> int:
     arm("a log description alone is not a launch", not spawns_ee('command="resolve ee binary"'))
     for command in (
         "env -u HOME ee status",
+        'env "-u" HOME ee status',
+        "env -u'HOM'E ee status",
+        'env "--unset=XDG_STATE_HOME" ee status',
+        "env '-'i ee status",
         'env -u HOME "NOTE=text with spaces" ee status',
         "env -i ee status",
         "command env --ignore-environment ee status",
@@ -754,6 +773,9 @@ def self_test() -> int:
     for command in (
         "env -u HOME HOME=/other ee status",
         "env -u EE_AGENT_NAME EE_DATABASE_PATH=/other ee status",
+        'env "EE_DATABASE_PATH"=/other ee status',
+        'env EE_"DATABASE_PATH"=/other ee status',
+        'env "--" EE_INDEX_DIR"=/other index" ee status',
         "env HOME=/other \\\n  ee status",
         "EE_INDEX_DIR=/other \\\n  command env -- ee status",
     ):
@@ -762,6 +784,10 @@ def self_test() -> int:
     arm("unrelated env option preserves roots",
         isolation_status(source + setup + "env -u EE_AGENT_NAME \\\n  ee status") == "isolated")
     arm("env prose is inert", not spawns_ee('echo "env -i ee status"'))
+    arm("env command arguments are inert", not spawns_ee('env NOTE=a echo ee status'))
+    arm("env unsets a temporary storage override",
+        isolation_status(source + setup + 'EE_DATABASE_PATH=/other env "-u" EE_DATABASE_PATH ' + spawn)
+        == "isolated")
     arm("a comment cannot continue over an unset",
         isolation_status(source + setup + "echo ok # \\\nunset HOME\n" + spawn) == "unisolated")
     arm("escaped backslash cannot continue over an unset",

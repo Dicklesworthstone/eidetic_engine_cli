@@ -79,9 +79,36 @@ pub fn driver_environment() -> impl Iterator<Item = (&'static str, OsString)> {
 /// dirs live under `root` (created if absent). Callers add `--workspace` and
 /// arguments as usual.
 pub fn isolated_ee_command(root: &Path) -> Result<Command, String> {
+    if root.as_os_str().is_empty()
+        || root
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(format!("invalid isolated ee root: {}", root.display()));
+    }
     // A caller may change the child's cwd after constructing the command.
     // Resolve relative roots now, before creating the directories.
     let root = std::path::absolute(root).map_err(|error| error.to_string())?;
+    if root.parent().is_none() {
+        return Err("cannot isolate ee at the filesystem root".to_owned());
+    }
+    // Match ee_storage_root for macOS temporary directories. Never resolve
+    // the full fixture path, which could hide a link supplied by the test.
+    #[cfg(target_os = "macos")]
+    let root = {
+        let mut path = root;
+        for (alias, target) in [("/tmp", "/private/tmp"), ("/var", "/private/var")] {
+            let alias = Path::new(alias);
+            if let Ok(rest) = path.strip_prefix(alias)
+                && alias.is_symlink()
+                && alias.canonicalize().is_ok_and(|p| p == Path::new(target))
+            {
+                path = Path::new(target).join(rest);
+                break;
+            }
+        }
+        path
+    };
     let home = root.join("home");
     let data = root.join("xdg-data");
     let config = root.join("xdg-config");
@@ -93,7 +120,13 @@ pub fn isolated_ee_command(root: &Path) -> Result<Command, String> {
     // As in ee_isolate_data_dirs, reject links in reused fixture directories
     // before creating anything. mkdir -p alone succeeds on directory links.
     let stores = [&data, &config, &cache, &state, &runtime].map(|dir| dir.join("ee"));
-    for dir in std::iter::once(&root).chain(roots).chain(&stores) {
+    let prefixes = root.ancestors().collect::<Vec<_>>();
+    for dir in prefixes
+        .into_iter()
+        .rev()
+        .chain(roots.map(PathBuf::as_path))
+        .chain(stores.iter().map(PathBuf::as_path))
+    {
         match std::fs::symlink_metadata(dir) {
             Ok(meta) if meta.is_dir() => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
