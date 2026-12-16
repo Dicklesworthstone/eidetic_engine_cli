@@ -2438,6 +2438,58 @@ def _verify_concept_floors(totals: dict, checks: list) -> None:
             raise ValueError(f"insufficient or inconsistent {stage} concept coverage")
 
 
+def _verify_search_scores(rows: list, queries: list, metrics: dict) -> None:
+    """Score the verified source labels, keeping seeded copies out of original-only recall."""
+    from real_shape_corpus import probe
+
+    n = len(queries)
+    if not n:
+        raise ValueError("empty search roster")
+    original_distractors = equivalent_distractors = hits = 0
+    for row, query in zip(rows, queries, strict=True):
+        relevant = set(query["relevant"])
+        if not relevant:
+            raise ValueError("missing positive judgment for search scoring")
+        distractors = set(query["distractors"])
+        ranks = row["search_top_10_labels"]
+        rr, gain = probe.rank_quality_at_10(ranks, relevant)
+        original = set().union(*row["search_top_original_labels"])
+        equivalent = set().union(*ranks[:5])
+        recall = len(original & relevant) / len(relevant)
+        equivalent_recall = len(equivalent & relevant) / len(relevant)
+        expected = dict(recall_at_5=recall, equivalent_recall_at_5=equivalent_recall,
+                        reciprocal_rank_at_10=rr, ndcg_at_10=gain)
+        if _judgment_digest({k: row[k] for k in expected}) != _judgment_digest(expected):
+            raise ValueError(f"incorrect search scores for {query['id']}")
+        hits += bool(equivalent & relevant)
+        original_distractors += len(original & distractors)
+        equivalent_distractors += len(equivalent & (distractors | {"distract_lunch", "distract_espresso"}))
+
+    # Use the producer's sum over the verified scores in roster order.
+    def mean(field):
+        return sum(row[field] for row in rows) / n
+
+    for name, expected in (
+        ("recall_at_5", dict(mean=round(mean("recall_at_5"), 4), queries=n,
+                             distractors_in_top5=original_distractors, label_scope="original_records_only")),
+        ("equivalent_recall_at_5", dict(mean=round(mean("equivalent_recall_at_5"), 4), queries=n,
+                                        distractors_in_top5=equivalent_distractors)),
+        ("equivalent_hit_at_5", dict(value=round(hits / n, 4))),
+        ("mrr_at_10", dict(mean=mean("reciprocal_rank_at_10"), queries=n, split="all")),
+        ("ndcg_at_10", dict(mean=mean("ndcg_at_10"), queries=n, split="all")),
+    ):
+        if _judgment_digest({k: metrics[name][k] for k in expected}) != _judgment_digest(expected):
+            raise ValueError(f"incorrect aggregate {name}")
+
+
+def _verify_pack_times(latency: dict, times: list) -> None:
+    if not times or any(type(t) not in (int, float) or not 0 < t < math.inf for t in times):
+        raise ValueError("missing or invalid per-query pack latency")
+    expected = dict(pack_p50_seconds=sorted(times)[len(times) // 2], pack_max_seconds=round(max(times), 3))
+    if _judgment_digest({k: latency[k] for k in expected}) != _judgment_digest(expected):
+        raise ValueError("pack latency differs from query timings")
+
+
 def verify_measurements(report: dict, observations: dict, bindings: dict | None = None) -> None:
     """Replay private CLI observations. The summary is a claim, never the input to scoring."""
     from real_shape_corpus import probe
@@ -2460,6 +2512,7 @@ def verify_measurements(report: dict, observations: dict, bindings: dict | None 
         sources = report["grading"]["session_sources"]
         counts = {row["path"]: row["message_count"] for row in manifest["sessions"]}
         labels = probe.label_index(manifest["label_instances"])
+        originals = probe.label_index({label: [loc] for label, loc in manifest["labels"].items()})
         maximum = report["grading"]["pack_tokens"]
         if not _is_strict_int(maximum) or maximum <= 0:
             raise ValueError("invalid pack budget")
@@ -2474,11 +2527,12 @@ def verify_measurements(report: dict, observations: dict, bindings: dict | None 
             same(data["pack"]["query"], query, "packed query")
             same(data["request"]["maxTokens"], maximum, "requested token budget")
             useful, used = probe.pack_token_counts(data, items, maximum)
-            return items, seconds, useful, used, data
+            return items, seconds, useful, used, payload
 
         scenarios = {row["path"]: row["scenario"] for row in manifest["sessions"]}
         credited = packed = scenario_hits = answered = relevant_answers = 0
-        search_times = []
+        pack_count = on_topic = on_scenario = 0
+        search_times, pack_times = [], []
         for row, query in zip(rows, queries, strict=True):
             code, payload, elapsed = measure("search." + query["id"], ["search", query["query"], "--limit", "10"])
             hits = probe.measured_rows("search", code, payload, "")
@@ -2489,19 +2543,37 @@ def verify_measurements(report: dict, observations: dict, bindings: dict | None 
             same(row["search_seconds"], elapsed, "search time")
             search_times.append(elapsed)
             same(row["search_top_locators"], locations[:5], "search locations")
+            same(row["search_top_original_labels"],
+                 [sorted(probe.labels_hit(loc, originals)) for loc in locations[:5]], "original search labels")
             same(row["search_top_10_labels"], [sorted(probe.labels_hit(loc, labels)) for loc in locations],
                  "search rankings")
-            if "search_top_ids" in row:
+            if bindings is not None or "search_top_ids" in row:
                 same(row["search_top_ids"], [hit["docId"] for hit in hits[:5]], "search identities")
-            items, seconds, useful, used, _ = pack("pack." + query["id"], query["query"])
+            items, seconds, useful, used, response = pack("pack." + query["id"], query["query"])
+            pack_times.append(seconds)
             same(row["pack_seconds"], seconds, "pack time")
-            same([item["estimatedTokens"] for item in items],
-                 [item["tokens"] for item in row["pack_items"]], "item token costs")
-            same([probe.locate(item, sources, counts) for item in items],
-                 [item["locator"] for item in row["pack_items"]], "item locations")
-            if "pack_evidence_ids" in row:
-                same([item.get("evidenceSpanId") for item in items], row["pack_evidence_ids"], "evidence")
+            same(row["pack_degraded"], sorted(probe.degraded_codes(response.get("degraded"))), "pack degradation")
             relevant = {manifest["labels"][k]["slug"] for k in query["relevant"]}
+            paths = {manifest["labels"][k]["path"] for k in query["relevant"]}
+            if bindings is not None or "pack_evidence_ids" in row:
+                same([item.get("evidenceSpanId") for item in items], row["pack_evidence_ids"], "evidence")
+            if bindings is not None:
+                held_out = relevant & probe.REPLICATION_INCIDENTS
+                if held_out and held_out != relevant:
+                    raise ValueError("query mixes incident partitions")
+                same(row["concepts"]["incident_split"], "replication" if held_out else "development",
+                     "incident partition")
+            for item, reported in zip(items, row["pack_items"], strict=True):
+                loc = probe.locate(item, sources, counts)
+                content = item["content"]
+                expected = dict(locator=loc, tokens=item["estimatedTokens"], preview=content[:120],
+                                chars=len(content), scaffold=round(probe.scaffold_ratio(content), 3),
+                                original_labels=sorted(probe.labels_hit(loc, originals)),
+                                labels=sorted(probe.labels_hit(loc, labels)))
+                same({k: reported[k] for k in expected}, expected, "packed item")
+                pack_count += 1
+                on_topic += loc is not None and loc[0] in paths
+                on_scenario += loc is not None and scenarios[loc[0]] in relevant
             scenario_hits += any(loc is not None and scenarios[loc[0]] in relevant for loc in locations[:5])
             credited += useful
             packed += used
@@ -2518,8 +2590,13 @@ def verify_measurements(report: dict, observations: dict, bindings: dict | None 
                 answered += 1
                 relevant_answers += any(probe.labels_hit(loc, labels) & set(query["relevant"]) for loc in cited)
         negatives = judgments["negative_queries"]
-        if not queries or not negatives:
-            raise ValueError("missing positive or negative queries")
+        if not queries or not negatives or not pack_count:
+            raise ValueError("missing positive queries, negative queries or packed items")
+        _verify_search_scores(rows, queries, metrics)
+        same(metrics["pack_precision"]["value"], round(on_topic / pack_count, 4), "pack session precision")
+        same(metrics["pack_precision"]["items_per_pack"], round(pack_count / len(queries), 2), "items per pack")
+        same(metrics["pack_scenario_precision"]["value"], round(on_scenario / pack_count, 4), "pack scenarios")
+        _verify_pack_times(metrics["TTFUC"], pack_times)
         abstentions = flagged = 0
         for index, question in enumerate(negatives):
             _, response, _ = measure(f"negative.ask.{index}", ["ask", question])
@@ -2559,15 +2636,17 @@ def verify_measurements(report: dict, observations: dict, bindings: dict | None 
             first = queries[0]
             latency = metrics["TTFUC"]
             for state in ("cold_seconds", "warm_seconds"):
-                items, seconds, _, _, data = pack("first_pack." + state, first["query"])
+                items, seconds, _, _, response = pack("first_pack." + state, first["query"])
                 same(latency[state], seconds, "first-use wall time")
-                same(latency[state.removesuffix("_seconds") + "_path"], probe.first_pack_path(data),
+                same(latency[state.removesuffix("_seconds") + "_path"], probe.first_pack_path(response["data"]),
                      "first-use retrieval path")
                 if not any(probe.labels_hit(probe.locate(item, sources, counts), labels)
                            & set(first["relevant"]) for item in items):
                     raise ValueError("first-use pack lacks relevant evidence")
             if latency.get("useful") is not True:
                 raise ValueError("missing first-use evidence")
+            same(metrics["post_workload_profiles"], probe.read_profiles(measure, first["query"], maximum),
+                 "post-workload read profiles")
         if "real_corpus_hook_budget" in observations:
             hooks = metrics["hooks"]
             same(hooks, observations["real_corpus_hook_budget"], "hook observation")
@@ -2597,6 +2676,29 @@ def verify_write_cost(report: dict, policy: dict, repo_root: pathlib.Path) -> No
             verify_concept_coverage(other)
     except (probe.Harness, OSError, KeyError, TypeError, AttributeError) as exc:
         raise ValueError("missing or inconsistent write-cost measurements") from exc
+
+
+def _verify_pack_latency(latency: dict, observed: dict, spans: int) -> None:
+    """Apply the wall-clock limits independently of the producer's verdict."""
+    if (not _is_strict_int(spans) or not 5000 <= spans < 5100
+            or latency.get("useful") is not True or latency.get("units") != "seconds"
+            or latency.get("process") != "fresh_cli_per_call"
+            or latency.get("cache") != "first_then_repeat_no_eviction"
+            or _judgment_digest(latency) != _judgment_digest(observed)):
+        raise ValueError("inconsistent first-use timing cohort")
+    for field, limit in (("pack_p50_seconds", 2), ("cold_seconds", 2), ("warm_seconds", 0.4)):
+        elapsed = latency.get(field)
+        if type(elapsed) not in (int, float) or not 0 < elapsed <= limit:
+            raise ValueError(f"missing or over-budget pack timing for {field}")
+
+
+def _verify_proposal_quality(pap: dict, observed: dict) -> None:
+    if (not all(type(pap[key]) in (float, int) and 0.7 <= pap[key] <= 1 for key in ("precision", "recall"))
+            or not _is_strict_int(pap["polluted"]) or pap["polluted"] != 0
+            or _judgment_digest(observed) != _judgment_digest({
+                key: pap[key] for key in ("precision", "recall", "polluted")
+            })):
+        raise ValueError("invalid or inconsistent proposal quality")
 
 
 def verify_corpus_receipt(
@@ -2655,16 +2757,16 @@ def verify_corpus_receipt(
         raise ValueError("corpus receipt did not pass every required enforce check")
     observations = {row["check"]: row["observed"] for row in checks}
     verify_hook_and_recovery(observations, import_summary)
-    if ({"real_corpus_pack_usefulness_utr", "real_corpus_hook_budget", "real_corpus_wcs_slope",
-         "real_corpus_retention"} & ids
-            or {"real_corpus_learn_quality", "real_corpus_latency"} & set(required)):
+    if "real_corpus_latency" in observations:
+        _verify_pack_latency(report["metrics"]["TTFUC"], observations["real_corpus_latency"], spans)
+    if "real_corpus_learn_quality" in observations:
+        _verify_proposal_quality(report["metrics"]["PAP"], observations["real_corpus_learn_quality"])
+    # An extra enforced claim needs the same witnesses as a mandatory one.
+    if bindings is not None or {
+        "real_corpus_pack_usefulness_utr", "real_corpus_hook_budget", "real_corpus_wcs_slope",
+        "real_corpus_retention", "real_corpus_learn_quality", "real_corpus_latency",
+    } & ids:
         verify_measurements(report, observations, bindings)
-        if "real_corpus_latency" in observations:
-            from real_shape_corpus.probe import timing_pair_ok
-
-            if (not 5000 <= spans < 5100
-                    or not timing_pair_ok(report["metrics"]["TTFUC"], 2, 0.4)):
-                raise ValueError("missing or over-budget first or repeated context")
     if "real_corpus_wcs_slope" in observations:
         verify_write_cost(report, policy, repo_root)
     if "recovery" in report:
@@ -2698,41 +2800,18 @@ def verify_corpus_receipt(
                 or observed != {"pack_exact_precision": precision, "queries": coverage["queries"],
                                 "relevant_queries": coverage["relevant_queries"]}):
             raise ValueError("pack relevance differs from its item counts or misses the precision floor")
-    if "real_corpus_latency" in observations:
-        times = [row.get("pack_seconds") for row in report["per_query"]]
-        if any(type(t) not in (int, float) or not 0 < t < math.inf for t in times):
-            raise ValueError("missing or invalid per-query pack latency")
-        times.sort()
-        median = times[len(times) // 2]
-        latency = metrics["TTFUC"]
-        if (median > 2 or latency["pack_p50_seconds"] != median
-                or type(latency.get("pack_max_seconds")) not in (int, float)
-                or latency["pack_max_seconds"] != round(times[-1], 3)):
-            raise ValueError("pack latency differs from query timings or exceeds the median budget")
     for name, metric, field, lower, upper in (
         ("real_corpus_pack_usefulness_utr", "UTR", "value", 0.95, 1),
         ("real_corpus_admission_far", "FAR", "value", 0, 0.05),
         ("real_corpus_scenario_hit_at_5", "scenario_hit_at_5", "value", 0.85, 1),
-        ("real_corpus_latency", "TTFUC", "pack_p50_seconds", 0, 2),
         ("real_corpus_wcs_slope", "WCS", "slope", -math.inf, 0.15),
     ):
         if name in observations:
             value = metrics[metric][field]
             if (type(value) not in (float, int) or not math.isfinite(value)
                     or not lower <= value <= upper or type(observations[name]) not in (int, float)
-                    or observations[name] != value or (metric == "TTFUC" and value == 0)):
+                    or observations[name] != value):
                 raise ValueError(f"invalid or inconsistent corpus observation {name}")
-    if "real_corpus_learn_quality" in observations:
-        pap = metrics["PAP"]
-        observed = observations["real_corpus_learn_quality"]
-        if (not all(type(pap[key]) in (float, int) and 0.7 <= pap[key] <= 1 for key in ("precision", "recall"))
-                or not _is_strict_int(pap["polluted"]) or pap["polluted"] != 0
-                or not isinstance(observed, dict) or not _is_strict_int(observed.get("polluted"))
-                or not all(type(observed.get(k)) in (int, float) for k in ("precision", "recall"))
-                or observed != {
-                    key: pap[key] for key in ("precision", "recall", "polluted")
-                }):
-            raise ValueError("invalid or inconsistent proposal quality")
     if "real_corpus_top5_no_distractors" in observations and (
         any(not _is_strict_int(n) or n != 0 for n in (
             observations["real_corpus_top5_no_distractors"],
@@ -3216,6 +3295,36 @@ def self_test() -> int:
                         multi=dict(tasks=1, complete=1), single=dict(tasks=1, complete=1))
         check("independent zero, one and two-concept controls", totals == dict(
             search=expected, pack=expected, citation=expected))
+        # The copy at rank two earns reciprocal rank but no original recall.
+        # Rank three repeats it. The second query misses all ten positions.
+        ranked = [
+            dict(search_top_original_labels=[[], [], []], search_top_10_labels=[[], ["a"], ["a"]],
+                 recall_at_5=0.0, equivalent_recall_at_5=1.0, reciprocal_rank_at_10=0.5, ndcg_at_10=1 / math.log2(3)),
+            dict(search_top_original_labels=[], search_top_10_labels=[], recall_at_5=0.0,
+                 equivalent_recall_at_5=0.0, reciprocal_rank_at_10=0.0, ndcg_at_10=0.0),
+        ]
+        roster = [dict(id=k, relevant=[k], distractors=[]) for k in ("a", "b")]
+        scores = dict(recall_at_5=dict(mean=0.0, queries=2, distractors_in_top5=0, label_scope="original_records_only"),
+                      equivalent_recall_at_5=dict(mean=0.5, queries=2, distractors_in_top5=0),
+                      equivalent_hit_at_5=dict(value=0.5), mrr_at_10=dict(mean=0.25, queries=2, split="all"),
+                      ndcg_at_10=dict(mean=0.5 / math.log2(3), queries=2, split="all"))
+        _verify_search_scores(ranked, roster, scores)
+        check("ranking credits an equivalent once and includes the empty query", True)
+        for key, field, value in (
+            (0, "search_top_original_labels", [[], ["a"], []]), (0, "equivalent_recall_at_5", True),
+            (0, "reciprocal_rank_at_10", 1.0), (0, "ndcg_at_10", 1.0), (1, "recall_at_5", 1.0),
+            ("recall_at_5", "mean", 0.5), ("equivalent_recall_at_5", "distractors_in_top5", False),
+            ("equivalent_hit_at_5", "value", 1.0), ("mrr_at_10", "queries", 1),
+            ("ndcg_at_10", "split", "evaluation"), ("ndcg_at_10", "mean", 1.0),
+        ):
+            altered_rows, altered_scores = copy.deepcopy((ranked, scores))
+            (altered_rows if isinstance(key, int) else altered_scores)[key][field] = value
+            try:
+                _verify_search_scores(altered_rows, roster, altered_scores)
+            except ValueError:
+                check(f"reject altered score {key}.{field}", True)
+            else:
+                check(f"reject altered score {key}.{field}", False)
         checks = [dict(check=f"real_corpus_{stage}_concept_completeness", observed=expected)
                   for stage in ("search", "pack")]
         _verify_concept_floors(totals, checks)
@@ -3426,8 +3535,44 @@ def self_test() -> int:
         for row, elapsed in zip(measured["per_query"], (0.1, 2.0)):
             row.update(pack_seconds=elapsed, search_top_10_labels=copy.deepcopy(row["search_top_labels"]))
         pap = {"precision": 1.0, "recall": 0.75, "polluted": 0}
-        measured["metrics"]["PAP"] = pap
-        measured["metrics"]["TTFUC"] = {"pack_p50_seconds": 2.0, "pack_max_seconds": 2.0}
+        latency = dict(pack_p50_seconds=2.0, pack_max_seconds=2.0, cold_seconds=2.0, warm_seconds=0.4,
+                       useful=True, process="fresh_cli_per_call", cache="first_then_repeat_no_eviction", units="seconds")
+        times = [row["pack_seconds"] for row in measured["per_query"]]
+        _verify_pack_times(latency, times)
+        _verify_pack_latency(latency, dict(latency), 5000)
+        _verify_proposal_quality(pap, dict(pap))
+        check("reconciled per-query timing at the exact budget passes", True)
+        for name, outcome in (("learn_quality", pap), ("latency", latency)):
+            unsupported = copy.deepcopy(corpus)
+            unsupported["metrics"]["PAP" if name == "learn_quality" else "TTFUC"] = outcome
+            unsupported["enforced_checks"]["checks"].append(
+                dict(check="real_corpus_" + name, state="enforce", passed=True, observed=outcome))
+            unsupported["enforced_checks"]["enforced_count"] += 1
+            corpus_refused(f"optional {name} cannot qualify from a summary alone", unsupported)
+        for label, invalid in (
+            ("missing timing", lambda: _verify_pack_times(latency, [None, 2.0])),
+            ("wrong median", lambda: _verify_pack_times(latency, [0.1, 1.8])),
+            ("wrong maximum", lambda: _verify_pack_times(dict(latency, pack_max_seconds=3), times)),
+            ("different reported timing", lambda: _verify_pack_latency(latency, dict(latency, warm_seconds=0.1), 5000)),
+            ("wrong scale", lambda: _verify_pack_latency(latency, latency, 4999)),
+            ("boolean pollution", lambda: _verify_proposal_quality(pap, dict(pap, polluted=False))),
+        ):
+            try:
+                invalid()
+            except ValueError:
+                check("release refuses " + label, True)
+            else:
+                check("release refuses " + label, False)
+        for key, value in (("pack_p50_seconds", 2.00001), ("cold_seconds", 2.00001), ("warm_seconds", 0.40001),
+                           ("warm_seconds", True), ("useful", False), ("units", "ms"), ("cache", "unknown"),
+                           ("process", "daemon")):
+            wrong = dict(latency, **{key: value})
+            try:
+                _verify_pack_latency(wrong, dict(wrong), 5000)
+            except ValueError:
+                check(f"release refuses {key}={value}", True)
+            else:
+                check(f"release refuses {key}={value}", False)
         measured["metrics"]["equivalent_recall_at_5"]["distractors_in_top5"] = 0
         digests = {name: _sha256_bytes(name.encode()) for name in (
             "ranked", "citations", "versions", "scores", "omissions", "candidates"
@@ -3489,14 +3634,14 @@ def self_test() -> int:
         }
         for name, value in (
             ("pack_relevance_survival", {"pack_exact_precision": 1.0, "queries": 2, "relevant_queries": 2}),
-            ("learn_quality", dict(pap)), ("top5_no_distractors", 0), ("latency", 2.0),
+            ("top5_no_distractors", 0),
         ):
             measured["enforced_checks"]["checks"].append({
                 "check": "real_corpus_" + name, "state": "enforce", "passed": True, "observed": value,
             })
             measured["enforced_checks"]["enforced_count"] += 1
         verify_corpus_receipt(measured, populated, auxiliary, cand_repo)
-        check("reconciled per-query timing at the exact budget passes", True)
+        check("recovery and distractor witnesses agree", True)
         negative = copy.deepcopy(measured)
         recovery = negative["recovery"]
         for command in recovery["commands"]:
@@ -3589,13 +3734,8 @@ def self_test() -> int:
             ("inconsistent versions", ("recovery", "comparisons", 0, "version_multiset_changed"), True),
             ("hidden score delta", ("recovery", "comparisons", 0, "search", "changed_scores", "score"), 1),
             ("error code without prose", ("harness_error_code",), "recovery_selection_drift"),
-            ("missing timing", ("per_query", 0, "pack_seconds"), None),
-            ("rounded latency just over budget", ("per_query", 1, "pack_seconds"), 2.00001),
-            ("wrong median", ("per_query", 1, "pack_seconds"), 1.8),
-            ("wrong maximum", ("metrics", "TTFUC", "pack_max_seconds"), 3),
             ("contradictory search ranks", ("per_query", 1, "search_top_10_labels"), [["distractor"]]),
-            ("boolean pollution", ("enforced_checks", "checks", 2, "observed", "polluted"), False),
-            ("boolean distractors", ("enforced_checks", "checks", 3, "observed"), False),
+            ("boolean distractors", ("enforced_checks", "checks", 2, "observed"), False),
             ("wrong precision", ("enforced_checks", "checks", 1, "observed", "pack_exact_precision"), 0),
             ("wrong coverage", ("enforced_checks", "checks", 1, "observed", "relevant_queries"), 1),
         ):

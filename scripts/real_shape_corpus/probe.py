@@ -843,9 +843,13 @@ def pack_token_counts(data, items, maximum):
     budget = pack.get("budget") or {}
     costs = [item.get("estimatedTokens") for item in items]
     used = budget.get("usedTokens")
-    if (any(type(cost) is not int or cost <= 0 for cost in costs)
+    if (any(type(cost) is not int or cost <= 0 or type(item.get("tokenCost")) is not int
+            or item["tokenCost"] != cost or item.get("feasible") is not True
+            for item, cost in zip(items, costs, strict=True))
             or type(used) is not int or not 0 <= used <= maximum or sum(costs) != used
             or type(budget.get("maxTokens")) is not int or budget["maxTokens"] != maximum
+            or type(pack["selectionAudit"].get("budgetLimit")) is not int
+            or pack["selectionAudit"]["budgetLimit"] != maximum
             or type(pack["selectionAudit"].get("budgetUsed")) is not int
             or pack["selectionAudit"]["budgetUsed"] != used):
         raise Harness("pack item token costs disagree with the observed budget")
@@ -964,11 +968,54 @@ def first_pack_path(data):
             or not all(isinstance(data.get(k), str) and data[k].strip()
                 for k in ("servingPath", "retrievalPath", "embed_backend"))
             or not all(type(actuals.get(k)) is int and actuals[k] >= 0
-                       for k in ("candidateCount", "scannedCount"))):
+                       for k in ("candidateCount", "scannedCount", "elapsedMs"))):
         raise Harness("missing first-use retrieval diagnostics")
     return dict(serving=data["servingPath"], retrieval=data["retrievalPath"],
                 embed_backend=data["embed_backend"], candidates=actuals["candidateCount"],
-                scanned=actuals["scannedCount"])
+                scanned=actuals["scannedCount"], pack_elapsed_ms=actuals["elapsedMs"])
+
+
+def read_profiles(measure, query, maximum):
+    """Explain separate, post-workload calls. These never replace delivery timings."""
+    profiles = {}
+    for command, option, limit, field, prepare in (
+        ("pack", "--max-tokens", maximum, "maxTokens", "embedderPrepare"),
+        ("search", "--limit", 10, "requestedLimit", "search::embedderPrepare"),
+    ):
+        argv = [command, query, option, str(limit), "--explain-performance"]
+        code, payload, seconds = measure("profile." + command, argv)
+        data = measured_data(command, code, payload, "")
+        task, plan = data.get("query"), data.get("queryPlan")
+        reads, timings = data.get("dbReads"), data.get("timings")
+        if (payload.get("schema") != "ee.explain.performance.v1" or data.get("command") != command
+                or not isinstance(task, dict) or task.get("textIncluded") is not False
+                or task.get("fingerprint") != excerpt_hash(query)
+                or type(task.get("lengthBytes")) is not int or task["lengthBytes"] != len(query.encode())
+                or not isinstance(plan, dict) or type(plan.get(field)) is not int or plan[field] != limit
+                or not isinstance(reads, dict) or not isinstance(timings, list) or not timings):
+            raise Harness(f"inconsistent {command} performance explanation")
+        # Search currently reports fixed operation counts. Keep them separate
+        # from measured timings and never infer SQL or screening counts.
+        keys = (("memoryBatchReads", "tagBatchReads", "focusStateReads", "dbOpenCount", "packRecordWrites")
+                if command == "pack" else ("memoryReads", "tagReads"))
+        counters = {key: reads.get(key) for key in (*keys, "indexStatusChecks", "artifactLinkReads")}
+        if any(type(count) is not int or count < 0 for count in counters.values()):
+            raise Harness(f"invalid {command} database counters")
+        spans = {}
+        for timing in timings:
+            name = timing.get("name") if isinstance(timing, dict) else None
+            elapsed = timing.get("elapsedMs") if isinstance(timing, dict) else None
+            if (not isinstance(name, str) or not name or name in spans
+                    or type(elapsed) not in (int, float) or not 0 <= elapsed < math.inf):
+                raise Harness(f"invalid or duplicate {command} timing")
+            spans[name] = elapsed
+        # Cached and model-free paths may have no preparation span. An
+        # absent measurement must stay distinct from a measured zero.
+        profiles[command] = dict(wall_seconds=seconds, reported_db_reads=counters,
+                                 embedder_prepare_ms=spans.get(prepare),
+                                 candidate_admission_ms=spans.get("search::candidateAdmission"),
+                                 evidence_visibility_ms=spans.get("search::evidenceLiveAdmissionVisibility"))
+    return profiles
 
 
 def hook_delivery(payload, command, workspace, memory):
@@ -2577,9 +2624,13 @@ def evaluate_enforced_metrics(metrics, total_records, query_count, enforce_laten
     latency = metrics.get("TTFUC") or {}
     ttfuc_p50 = latency.get("pack_p50_seconds")
     latency_state = "enforce" if enforce_latency else "report"
-    record("real_corpus_latency", latency_state, ttfuc_p50, "p50 and first <= 2 s, repeat <= 0.4 s at 5k",
+    # A healthy median can hide an expensive second invocation. Report the
+    # actual failing observation, including the CLI wall and pack stage clocks.
+    record("real_corpus_latency", latency_state, latency, "p50 and first <= 2 s, repeat <= 0.4 s at 5k",
            type(ttfuc_p50) in (int, float) and 0 < ttfuc_p50 <= 2.0
-           and 5000 <= total_records < 5100 and latency.get("useful") is True
+           and type(total_records) is int and 5000 <= total_records < 5100 and latency.get("useful") is True
+           and latency.get("process") == "fresh_cli_per_call"
+           and latency.get("cache") == "first_then_repeat_no_eviction" and latency.get("units") == "seconds"
            and timing_pair_ok(latency, 2, 0.4))
     if "hooks" in metrics or enforce_latency:
         hooks = metrics.get("hooks") or {}
@@ -2911,6 +2962,7 @@ def main():
         summary["grading"]["pack_tokens"] = args.pack_tokens
         first_use = {}
         if args.enforce_latency and not args.negative_control:
+            first_use.update(process="fresh_cli_per_call", cache="first_then_repeat_no_eviction", units="seconds")
             first = queries[0]
             task = first["query"]
             useful = []
@@ -3172,6 +3224,11 @@ def main():
             m["retention"] = measure_retention(measure, snapshot)
             event("retention", writes=len(m["retention"]),
                   peak=max(row["retained"] for row in m["retention"]))
+        if args.enforce_latency and not args.negative_control:
+            # --explain-performance returns a trace in place of the delivered
+            # result. Keep those extra calls out of all measured workloads.
+            m["post_workload_profiles"] = read_profiles(measure, queries[0]["query"], args.pack_tokens)
+            event("post_workload_profiles", **m["post_workload_profiles"])
         retain_measurements()
         if args.wcs_runs:
             m["WCS"].update(cross_scale_cost(summary, args.wcs_runs))
@@ -4270,9 +4327,10 @@ def self_test(ee=None, keep=False):
             mutated_contract != golden_contract)
 
         print("ENFORCE-GATE arms -- .50 per-metric enforce checks and plausible-irrelevant control:")
-        plain = dict(content="意味のある説明", estimatedTokens=19)
-        noisy = dict(content='{"msg_id":"scaffolding"}', estimatedTokens=1)
-        budget = dict(pack=dict(budget=dict(maxTokens=40, usedTokens=20), selectionAudit=dict(budgetUsed=20)))
+        plain = dict(content="意味のある説明", estimatedTokens=19, tokenCost=19, feasible=True)
+        noisy = dict(content='{"msg_id":"scaffolding"}', estimatedTokens=1, tokenCost=1, feasible=True)
+        budget = dict(pack=dict(budget=dict(maxTokens=40, usedTokens=20),
+                                selectionAudit=dict(budgetUsed=20, budgetLimit=40)))
         arm("token costs, not character lengths, set the useful-content lower bound",
             pack_token_counts(budget, [plain, noisy], 40) == (19, 20))
         review = dict(sessionId="s", proposeMode=True, candidateCount=1,
@@ -4315,6 +4373,12 @@ def self_test(ee=None, keep=False):
         for label, invalid in (
             ("missing token costs", lambda: pack_token_counts(budget, [plain, {}], 40)),
             ("boolean token costs", lambda: pack_token_counts(budget, [plain, dict(noisy, estimatedTokens=True)], 40)),
+            ("conflicting token costs", lambda: pack_token_counts(budget, [plain, dict(noisy, tokenCost=2)], 40)),
+            ("boolean token alias", lambda: pack_token_counts(budget, [plain, dict(noisy, tokenCost=True)], 40)),
+            ("infeasible selection", lambda: pack_token_counts(budget, [plain, dict(noisy, feasible=False)], 40)),
+            ("different selection limit", lambda: pack_token_counts(
+                dict(pack=dict(budget["pack"], selectionAudit=dict(budgetUsed=20, budgetLimit=41))),
+                [plain, noisy], 40)),
             ("inflated token budget", lambda: pack_token_counts(budget, [plain], 40)),
             ("foreign review", lambda: proposal_texts(review, "other")),
             ("truncated proposal population", lambda: proposal_texts(dict(review, candidateCount=2), "s")),
@@ -4371,9 +4435,52 @@ def self_test(ee=None, keep=False):
                 arm("reject " + label, True)
             else:
                 arm("reject " + label, False)
+        def profile_control(*, fingerprint=None, index_checks=1, spans=None, budget=40):
+            task = "release café"
+
+            def measure(name, argv):
+                command = argv[0]
+                pack = command == "pack"
+                expected = ["pack", task, "--max-tokens", "40"] if pack else ["search", task, "--limit", "10"]
+                if name != "profile." + command or argv != [*expected, "--explain-performance"]:
+                    raise AssertionError("unexpected performance workload")
+                query = dict(textIncluded=False, lengthBytes=len(task.encode()),
+                             fingerprint=fingerprint if fingerprint is not None else excerpt_hash(task))
+                reads = (dict(dbOpenCount=2, packRecordWrites=1, memoryBatchReads=2, tagBatchReads=3, focusStateReads=1)
+                         if pack else dict(memoryReads=0, tagReads=0))
+                reads.update(indexStatusChecks=index_checks, artifactLinkReads=0)
+                timings = [dict(name="total", elapsedMs=5.5)]
+                if pack:
+                    timings.append(dict(name="embedderPrepare", elapsedMs=3.5))
+                data = dict(command=command, query=query, queryPlan=dict(maxTokens=budget) if pack else dict(requestedLimit=10),
+                            timings=timings if spans is None else spans, dbReads=reads)
+                return 0, dict(schema="ee.explain.performance.v1", success=True, data=data), 0.01
+
+            return read_profiles(measure, task, 40)
+
+        profiles = profile_control()
+        arm("profile separates clocks and preserves unobserved spans",
+            profiles["pack"]["wall_seconds"] == 0.01 and profiles["pack"]["embedder_prepare_ms"] == 3.5
+            and profiles["pack"]["reported_db_reads"]["tagBatchReads"] == 3
+            and profiles["search"]["embedder_prepare_ms"] is None)
+        for label, changes in (
+            ("wrong query", dict(fingerprint=excerpt_hash("other"))),
+            ("different budget", dict(budget=41)),
+            ("boolean index check", dict(index_checks=True)),
+            ("missing spans", dict(spans=[])),
+            ("duplicate spans", dict(spans=[dict(name="total", elapsedMs=2)] * 2)),
+            ("nonfinite elapsed", dict(spans=[dict(name="total", elapsedMs=math.inf)])),
+        ):
+            try:
+                profile_control(**changes)
+            except Harness:
+                arm("reject profile " + label, True)
+            else:
+                arm("reject profile " + label, False)
         sample_metrics = {
             "UTR": token_ratio(19, 20),
             "TTFUC": {"pack_p50_seconds": 1.637, "pack_max_seconds": 2.469,
+                      "process": "fresh_cli_per_call", "cache": "first_then_repeat_no_eviction", "units": "seconds",
                       "cold_seconds": 2.0, "warm_seconds": 0.4, "useful": True},
             "hooks": {"spans": 5000, **{k: dict(cold_seconds=1, warm_seconds=0.3,
                                                   cold=dict(delivered=True), warm=dict(delivered=True))
@@ -4396,6 +4503,9 @@ def self_test(ee=None, keep=False):
             ("TTFUC", "pack_p50_seconds", 0, "latency"),
             ("TTFUC", "cold_seconds", 2.00001, "latency"),
             ("TTFUC", "warm_seconds", 0.40001, "latency"),
+            ("TTFUC", "units", "milliseconds", "latency"),
+            ("TTFUC", "process", "daemon", "latency"),
+            ("TTFUC", "cache", None, "latency"),
             ("TTFUC", "useful", False, "latency"),
             ("hooks", "spans", 4999, "hook_budget"),
             ("hooks", "pre_edit_recall", dict(sample_metrics["hooks"]["pre_edit_recall"], warm_seconds=0.301),
@@ -4627,11 +4737,12 @@ def self_test(ee=None, keep=False):
         arm("TWIN: v0.16.0-class PAP (0/10 proposals) is rejected by enforce gate",
             any(f["check"] == "real_corpus_learn_quality" for f in bad_pap["failures"]))
         bad_lat = evaluate_enforced_metrics(
-            dict(sample_metrics, TTFUC=dict(sample_metrics["TTFUC"], pack_p50_seconds=8.7)),
+            dict(sample_metrics, TTFUC=dict(sample_metrics["TTFUC"], cold_seconds=8.7)),
             5000, 40, enforce_latency=True
         )
         arm("TWIN: v0.16.0-class cold latency (8.7s > 2.0s) is rejected when latency enforced",
-            any(f["check"] == "real_corpus_latency" for f in bad_lat["failures"]))
+            any(f["check"] == "real_corpus_latency" and f["observed"]["cold_seconds"] == 8.7
+                for f in bad_lat["failures"]))
         plausible_irrelevant = apply_plausible_irrelevant_control(sample_metrics)
         pi_eval = evaluate_enforced_metrics(plausible_irrelevant, 123, 40)
         arm("PLAUSIBLE-IRRELEVANT CONTROL: UTR and named-distractor FAR still pass their individual checks",
