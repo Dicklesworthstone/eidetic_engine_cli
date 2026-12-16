@@ -2732,7 +2732,11 @@ pub enum MigrateCommand {
     Status(MigrateStatusArgs),
     /// Apply any pending workspace database migrations.
     Run(MigrateRunArgs),
-    /// Plan the per-workspace fsqlite shard fan-out migration. Dry-run only in this slice.
+    /// Copy workspaces to shards without switching routing. Use --dry-run to preview.
+    ///
+    /// By default, preserve the source, copy workspace data and record the
+    /// migration in the catalog. The legacy database remains authoritative.
+    /// A blocked apply exits 6. Inspect the blockers before retrying.
     ShardFanout(MigrateShardFanoutArgs),
 }
 
@@ -48928,7 +48932,8 @@ where
     E: Write,
 {
     use crate::db::migrate::{
-        apply_shard_fanout_migration, plan_shard_fanout_migration_from_database,
+        ShardFanoutMigrationOutcome, apply_shard_fanout_migration,
+        plan_shard_fanout_migration_from_database,
     };
 
     let workspace_path =
@@ -48960,17 +48965,16 @@ where
             Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
         }
     };
-    let degraded_value = apply_report
+    // A plan can successfully explain why a copy is impossible. An apply
+    // that returns the same blockers did not complete the requested work.
+    let blocked = apply_report
         .as_ref()
-        .map(|report| {
-            serde_json::to_value(&report.degraded).unwrap_or_else(|_| serde_json::json!([]))
-        })
-        .unwrap_or_else(|| serde_json::json!([]));
+        .is_some_and(|report| report.outcome == ShardFanoutMigrationOutcome::Blocked);
     let response = if let Some(report) = &apply_report {
         let report_value = serde_json::to_value(report).unwrap_or_else(|_| serde_json::json!({}));
         serde_json::json!({
             "schema": "ee.response.v2",
-            "success": true,
+            "success": !blocked,
             "data": {
                 "command": "migrate shard-fanout",
                 "databasePath": database_path.display().to_string(),
@@ -48978,7 +48982,7 @@ where
                 "plan": plan_value,
                 "apply": report_value,
             },
-            "degraded": degraded_value,
+            "degraded": report.degraded,
         })
     } else {
         serde_json::json!({
@@ -48990,11 +48994,11 @@ where
                 "dryRun": true,
                 "plan": plan_value,
             },
-            "degraded": degraded_value,
+            "degraded": plan.blockers,
         })
     };
 
-    match cli.renderer() {
+    let written = match cli.renderer() {
         output::Renderer::Json
         | output::Renderer::Jsonl
         | output::Renderer::Compact
@@ -49002,7 +49006,7 @@ where
             // `response` is an in-memory `serde_json::Value`; its Display
             // impl is the same infallible encoder, so the envelope can
             // never silently collapse to an empty stdout line.
-            let _ = write_stdout(stdout, &(response.to_string() + "\n"));
+            write_stdout(stdout, &(response.to_string() + "\n"))
         }
         _ => {
             let mut out = String::new();
@@ -49016,6 +49020,13 @@ where
             }
             out.push_str(&format!("Planned workspaces: {}\n", plan.workspaces.len()));
             out.push_str(&format!("Top-level blockers: {}\n", plan.blockers.len()));
+            for blocker in &plan.blockers {
+                out.push_str(&format!(
+                    "{} — {} {}\n",
+                    blocker.code, blocker.message, blocker.repair
+                ));
+            }
+            out.push_str("The legacy database remains authoritative.\n");
             if let Some(report) = &apply_report {
                 out.push_str(&format!("Outcome: {}\n", report.outcome.as_str()));
                 out.push_str(&format!(
@@ -49029,14 +49040,19 @@ where
                         .as_ref()
                         .is_some_and(|preserved| preserved.rollback_ready)
                 ));
+            } else if plan.blockers.is_empty() {
+                out.push_str("\nDry run only. Re-run without --dry-run to copy workspace data.\n");
             } else {
-                out.push_str("\nThis is a dry-run plan only. Re-run without --dry-run to apply.\n");
+                out.push_str("\nDry run only. Resolve the blockers and repeat the preview.\n");
             }
-            let _ = write_stdout(stdout, &out);
+            write_stdout(stdout, &out)
         }
+    };
+    if blocked && written == ProcessExitCode::Success {
+        ProcessExitCode::UnsatisfiedDegradedMode
+    } else {
+        written
     }
-
-    ProcessExitCode::Success
 }
 
 fn compiled_pending_summaries() -> Vec<DbPendingMigration> {

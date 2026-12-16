@@ -259,6 +259,21 @@ fn seeded_shard_world(label: &str) -> Result<(tempfile::TempDir, PathBuf, PathBu
         ],
         &[],
     )?;
+    // The migration binds its copy to a standalone database digest. Leave
+    // no committed pages exclusively in the WAL.
+    run_ee(
+        &root,
+        &[
+            "maintenance",
+            "wal-checkpoint",
+            "--mode",
+            "truncate",
+            "--workspace",
+            ws,
+            "--json",
+        ],
+        &[],
+    )?;
     Ok((temp, root, workspace))
 }
 
@@ -276,6 +291,64 @@ fn applied_shard_root(report: &serde_json::Value) -> String {
         .as_str()
         .unwrap_or("<missing>")
         .to_owned()
+}
+
+#[test]
+fn blocked_shard_apply_is_distinct_from_a_successful_preview() -> TestResult {
+    let temp = temp_root("ee-shard-missing-source")?;
+    let root = temp.path().canonicalize().map_err(|e| e.to_string())?;
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).map_err(|e| e.to_string())?;
+    let shards = root.join("copies/shards");
+    let ws = workspace.to_str().ok_or("workspace path is not UTF-8")?;
+    let args = ["migrate", "shard-fanout", "--workspace", ws];
+    for preview in [true, false] {
+        let mut command = isolated_ee::isolated_ee_command(&root)?;
+        command
+            .args(args)
+            .arg("--shards-dir")
+            .arg(&shards)
+            .arg("--json");
+        if preview {
+            command.arg("--dry-run");
+        }
+        let output = command.output().map_err(|e| e.to_string())?;
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+        let data = &report["data"];
+        ensure(
+            output.status.code() == Some(if preview { 0 } else { 6 })
+                && report["success"] == preview
+                && data["dryRun"] == preview
+                && data["plan"]["routingModeAfterApply"] == "legacy"
+                && data["plan"]["blockers"][0]["code"] == "shard_fanout_source_missing"
+                && report["degraded"][0]["code"] == "shard_fanout_source_missing",
+            format!("wrong migration status {:?}: {report}", output.status),
+        )?;
+        if preview {
+            ensure(
+                data.get("apply").is_none(),
+                "preview returned an apply report",
+            )?;
+        } else {
+            ensure(
+                data["apply"]["outcome"] == "blocked"
+                    && data["apply"]["catalogRowsWritten"] == 0
+                    && data["apply"].get("preservedSource") == Some(&serde_json::Value::Null),
+                format!("invalid blocked apply report: {report}"),
+            )?;
+        }
+        ensure(
+            !root.join("copies").exists()
+                && !workspace.join(".ee/ee.db").exists()
+                && !workspace
+                    .join(".ee")
+                    .join(PRE_SHARD_FANOUT_FILE_NAME)
+                    .exists(),
+            "blocked migration created a store or destination",
+        )?;
+    }
+    Ok(())
 }
 
 /// bd-qxc0b: without `--shards-dir`, `migrate shard-fanout` must resolve the
@@ -296,6 +369,13 @@ fn migrate_shard_fanout_honours_exported_ee_shards_dir() -> TestResult {
         ],
     )?;
     let shard_root = applied_shard_root(&report);
+    ensure(
+        report["success"] == true
+            && report["data"]["apply"]["outcome"] == "applied"
+            && report["data"]["apply"]["routingMode"] == "legacy"
+            && report["data"]["apply"]["catalogRowsWritten"] == 1,
+        format!("expected a verified copy with legacy routing: {report}"),
+    )?;
     ensure(
         shard_root == env_dir.display().to_string(),
         format!(
