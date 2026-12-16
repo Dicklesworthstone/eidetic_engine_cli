@@ -8,13 +8,13 @@ Labels, fields and the coverage rule are defined in
 
 - **Label:** UNRESOLVED
 - **Severity:** P0. Scored P0 as `pop-wal_shm-stale_sidecar` in `docs/doctor/failure_mode_scores.jsonl`.
-- **Detector:** None known. No doctor check reads `.ee/ee.db-wal` contents or `.ee/ee.db-shm`; `wal_pressure` (EE-E205) compares WAL size only.
-- **Real trigger:** Not yet built. Random sidecar bytes produce no failure: fsqlite-wal rejects frames whose salts or checksum chain disagree with the WAL's OWN header (fsqlite-wal-0.4.0 `checksum.rs`). It does not compare the WAL with the database header, and ee reads only the WAL's size (`wal_status`, `wal_pressure`) and never the `-shm`. So the recipe to measure is an internally consistent WAL captured with an older `ee.db`, placed beside a newer `ee.db`: it would pass validation and replay. This is a code reading from the bd-2oh15 survey, not a measurement; the fsqlite-pager open path was not traced, so a database-binding check there is not ruled out.
-- **Repair:** None. No fixer is dispatched for sidecar state.
-- **Undo:** Not applicable until a trigger exists.
-- **Oracle:** None yet. The fixture is marker-only and does not run ee.
-- **Negative control:** None yet.
-- **Pinned sha:** None. Marker-only; no binary measured.
+- **Detector:** Before engine open, `unreadable_database_file` checks file types, WAL header, page size and frame alignment. An invalid layout yields `database` EE-E207. A complete old WAL can pass those checks. When the published index generation exceeds the selected database generation, Doctor blocks dependent repairs and reports EE-E207. This conflict can also follow a restore or concurrent publication. Without a newer index the old WAL may remain undetected.
+- **Real trigger:** In a disposable workspace, remember a first memory and save its populated WAL before checkpointing. Checkpoint, remember a second memory and checkpoint again. Pair a fresh copy of the second main database with the first WAL. Keep the original workspace identity and select the copy and the second index explicitly with `EE_DATABASE_PATH` and `EE_INDEX_DIR`. Never replace a live sidecar.
+- **Repair:** Preserve the database, sidecars and both index generations. Retry after writers finish and verify the selected store and backups before considering a checkpoint or rebuild. Doctor provides manual guidance on a conflict.
+- **Undo:** No automatic repair of the disputed store. Even a read-only engine open can create shared memory. Inspect separate copies for each control.
+- **Oracle:** On 0.20.1, `ee memory list` lost sight of the second memory while the main database bytes stayed unchanged. `ee index status` reported database generation 1 and index generation 2. Doctor reported the database healthy and suggested rebuilding. The same discrepancy occurred with the complete older sidecar set. The shell fixture still writes only a marker and earns no coverage.
+- **Negative control:** The same checkpointed main file exposed both memories with no WAL, a header alone, or its own WAL. The earlier main file with the newer WAL also exposed both. Each control reported matching generations.
+- **Pinned sha:** Release 0.20.1 at `31bd1e1ff5` reproduced the discrepancy with a 48-frame WAL. The layout and generation checks landed in `ce3149f23` and `4b22c3ecc` respectively.
 
 ## fm-state_files-sqlite-integrity-page-malformed
 
