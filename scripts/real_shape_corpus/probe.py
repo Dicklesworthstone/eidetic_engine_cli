@@ -1049,9 +1049,9 @@ def model_receipt_advisory(code, payload, workspace):
 def read_profiles(measure, query, maximum):
     """Explain separate, post-workload calls. These never replace delivery timings."""
     profiles = {}
-    for command, option, limit, field, prepare in (
-        ("pack", "--max-tokens", maximum, "maxTokens", "embedderPrepare"),
-        ("search", "--limit", 10, "requestedLimit", "search::embedderPrepare"),
+    for command, option, limit, field, prepare, total in (
+        ("pack", "--max-tokens", maximum, "maxTokens", "embedderPrepare", "total"),
+        ("search", "--limit", 10, "requestedLimit", "search::embedderPrepare", "search::requestTotal"),
     ):
         argv = [command, query, option, str(limit), "--explain-performance"]
         code, payload, seconds = measure("profile." + command, argv)
@@ -1063,6 +1063,8 @@ def read_profiles(measure, query, maximum):
                 or task.get("fingerprint") != excerpt_hash(query)
                 or type(task.get("lengthBytes")) is not int or task["lengthBytes"] != len(query.encode())
                 or not isinstance(plan, dict) or type(plan.get(field)) is not int or plan[field] != limit
+                or plan.get("sourceModeRequested") != "hybrid"
+                or type(seconds) not in (int, float) or not 0 < seconds < math.inf
                 or not isinstance(reads, dict) or not isinstance(timings, list) or not timings):
             raise Harness(f"inconsistent {command} performance explanation")
         # Search currently reports fixed operation counts. Keep them separate
@@ -1080,6 +1082,13 @@ def read_profiles(measure, query, maximum):
                     or type(elapsed) not in (int, float) or not 0 <= elapsed < math.inf):
                 raise Harness(f"invalid or duplicate {command} timing")
             spans[name] = elapsed
+        # Each profile is a fresh CLI process. Its request and the phases
+        # we report must each fit its wall clock. Nested spans can overlap.
+        if total not in spans or any(
+                spans[name] > seconds * 1000
+                for name in (total, prepare, "search::candidateAdmission", "search::evidenceLiveAdmissionVisibility")
+                if name in spans):
+            raise Harness(f"missing {command} total or impossible profile wall time")
         # Cached and model-free paths may have no preparation span. An
         # absent measurement must stay distinct from a measured zero.
         profiles[command] = dict(wall_seconds=seconds, reported_db_reads=counters,
@@ -4575,7 +4584,8 @@ def self_test(ee=None, keep=False):
                 arm("reject " + label, True)
             else:
                 arm("reject " + label, False)
-        def profile_control(*, fingerprint=None, index_checks=1, spans=None, budget=40):
+        def profile_control(*, fingerprint=None, index_checks=1, spans=None, budget=40,
+                            target="pack", seconds=0.01, mode="hybrid"):
             task = "release café"
 
             def measure(name, argv):
@@ -4589,12 +4599,17 @@ def self_test(ee=None, keep=False):
                 reads = (dict(dbOpenCount=2, packRecordWrites=1, memoryBatchReads=2, tagBatchReads=3, focusStateReads=1)
                          if pack else dict(memoryReads=0, tagReads=0))
                 reads.update(indexStatusChecks=index_checks, artifactLinkReads=0)
-                timings = [dict(name="total", elapsedMs=5.5)]
+                timings = [dict(name="total" if pack else "search::requestTotal", elapsedMs=10)]
                 if pack:
                     timings.append(dict(name="embedderPrepare", elapsedMs=3.5))
-                data = dict(command=command, query=query, queryPlan=dict(maxTokens=budget) if pack else dict(requestedLimit=10),
-                            timings=timings if spans is None else spans, dbReads=reads)
-                return 0, dict(schema="ee.explain.performance.v1", success=True, data=data), 0.01
+                plan = dict(maxTokens=budget) if pack else dict(requestedLimit=10)
+                plan.update(sourceModeRequested=mode if command == target else "hybrid",
+                            sourceModeApplied="lexical-only", fallbackApplied=True)
+                if command == target and spans is not None:
+                    timings = spans
+                data = dict(command=command, query=query, queryPlan=plan, timings=timings, dbReads=reads)
+                wall = seconds if command == target else 0.01
+                return 0, dict(schema="ee.explain.performance.v1", success=True, data=data), wall
 
             return read_profiles(measure, task, 40)
 
@@ -4624,6 +4639,20 @@ def self_test(ee=None, keep=False):
             ("different budget", dict(budget=41)),
             ("boolean index check", dict(index_checks=True)),
             ("missing spans", dict(spans=[])),
+            ("wrong pack source request", dict(mode="lexical-only")),
+            ("wrong search source request", dict(target="search", mode="lexical-only")),
+            ("missing pack total", dict(spans=[dict(name="search::requestTotal", elapsedMs=5)])),
+            ("missing search total", dict(target="search", spans=[dict(name="total", elapsedMs=5)])),
+            ("boolean wall time", dict(seconds=True)),
+            ("nonfinite wall time", dict(seconds=math.nan)),
+            ("short pack wall time", dict(seconds=0.009)),
+            ("short search wall time", dict(target="search", seconds=0.009)),
+            ("impossible preparation", dict(spans=[dict(name="total", elapsedMs=8),
+                                                   dict(name="embedderPrepare", elapsedMs=11)])),
+            ("impossible admission", dict(target="search", spans=[
+                dict(name="search::requestTotal", elapsedMs=8), dict(name="search::candidateAdmission", elapsedMs=11)])),
+            ("impossible visibility", dict(spans=[dict(name="total", elapsedMs=8),
+                                                  dict(name="search::evidenceLiveAdmissionVisibility", elapsedMs=11)])),
             ("duplicate spans", dict(spans=[dict(name="total", elapsedMs=2)] * 2)),
             ("nonfinite elapsed", dict(spans=[dict(name="total", elapsedMs=math.inf)])),
         ):
