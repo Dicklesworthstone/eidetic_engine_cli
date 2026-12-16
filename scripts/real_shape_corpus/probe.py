@@ -23,6 +23,8 @@ For write-cost scaling, retain real CASS runs with --keep --target-records
 CLI calls used by the managed hooks. The hook lesson is added only after
 grading and recovery. Cold means first call for that surface, warm is an
 immediate repeat in another process. Filesystem caches are left intact.
+If pack latency fails, the probe checks the same workspace for a stale
+model verification receipt after timing. It never refreshes the cache.
 
 For model comparisons, use --queries evaluation --expect-fast-model-id ID.
 The index must identify that local neural model before and after the queries.
@@ -1023,6 +1025,25 @@ def first_pack_path(data):
     return dict(serving=data["servingPath"], retrieval=data["retrievalPath"],
                 embed_backend=data["embed_backend"], candidates=actuals["candidateCount"],
                 scanned=actuals["scannedCount"], pack_elapsed_ms=actuals["elapsedMs"])
+
+
+def model_receipt_advisory(code, payload, workspace):
+    """Surface only the status code from this workspace, never arbitrary repair text."""
+    if (code != 0 or not isinstance(payload, dict) or payload.get("schema") != "ee.response.v2"
+            or payload.get("success") is not True or not isinstance(payload.get("data"), dict)):
+        return None
+    data = payload["data"]
+    root = data.get("workspace")
+    warnings = payload.get("degraded")
+    if (data.get("command") != "status" or not isinstance(root, dict) or root.get("root") != workspace
+            or not isinstance(warnings, list) or not any(
+                isinstance(warning, dict) and warning.get("code") == "embed_model_receipt_stale"
+                for warning in warnings)):
+        return None
+    return dict(code="embed_model_receipt_stale", source="status",
+                message="A missing or stale model receipt can force each CLI process to hash the weights again.",
+                repair="To refresh the receipt, run ee model fetch embedding-default with EE_EMBED_MODEL_DIR "
+                       "set to the same cache as EE_PROBE_MODEL_DIR if configured, then repeat the workload.")
 
 
 def read_profiles(measure, query, maximum):
@@ -3292,6 +3313,16 @@ def main():
             enforce_latency=args.enforce_latency,
         )
         summary["enforced_checks"] = enforced
+        if any(row["check"] == "real_corpus_latency" for row in enforced["failures"]):
+            # Diagnosis comes after grading. A status failure must never mask
+            # a measured budget miss or turn it into a harness failure.
+            try:
+                rc, status, _, _ = run_ee(ee, measurement_argv(["status"], workspace), env, workspace, timeout=15)
+            except (Harness, ValueError, RecursionError):
+                rc, status = 1, None
+            if advisory := model_receipt_advisory(rc, status, workspace):
+                summary["latency_advisory"] = advisory
+                event("latency_advisory", **advisory)
         if args.real_cass:
             try:
                 if (file_sha256(ee) != binary_hash
@@ -4568,6 +4599,22 @@ def self_test(ee=None, keep=False):
             return read_profiles(measure, task, 40)
 
         profiles = profile_control()
+        warning = dict(code="embed_model_receipt_stale", repair="untrusted repair text")
+        status_data = dict(command="status", workspace=dict(root="/work"))
+        status_report = dict(schema="ee.response.v2", success=True, data=status_data, degraded=[warning])
+        advice = model_receipt_advisory(0, status_report, "/work")
+        arm("point to the existing receipt refresh without copying diagnostic text",
+            advice and advice["code"] == warning["code"] and "ee model fetch embedding-default" in advice["repair"]
+            and warning["repair"] not in json.dumps(advice))
+        for label, rc, report in (
+            ("failed status", 1, status_report),
+            ("unreadable status", 0, None),
+            ("other workspace", 0, dict(status_report, data=dict(status_data, workspace=dict(root="/elsewhere")))),
+            ("other command", 0, dict(status_report, data=dict(status_data, command="pack"))),
+            ("nested code", 0, dict(status_report, degraded=[dict(detail=warning)])),
+            ("unrelated warning", 0, dict(status_report, degraded=[dict(code="graph_skyline_disabled")])),
+        ):
+            arm("no model advice on " + label, model_receipt_advisory(rc, report, "/work") is None)
         arm("profile separates clocks and preserves unobserved spans",
             profiles["pack"]["wall_seconds"] == 0.01 and profiles["pack"]["embedder_prepare_ms"] == 3.5
             and profiles["pack"]["reported_db_reads"]["tagBatchReads"] == 3
