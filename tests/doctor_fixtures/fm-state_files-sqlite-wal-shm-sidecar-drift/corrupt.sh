@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Match the engine's private store permissions on both new copies. A caller
+# with umask 022 would otherwise plant an unrelated EE-E208 repair.
+umask 077
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tests/doctor_fixtures/lib.sh
 . "$SCRIPT_DIR/../lib.sh"
