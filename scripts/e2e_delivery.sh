@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# The paraphrase probe requires a real semantic model. Never select one
+# from the operator's HOME or XDG tree.
+if [[ -z "${EE_EMBED_MODEL_DIR:-}" && -z "${EE_EMBED_MODEL_FIXTURE_DIR:-}" ]]; then
+  echo "e2e_delivery requires EE_EMBED_MODEL_FIXTURE_DIR or EE_EMBED_MODEL_DIR for semantic recall" >&2
+  exit 3
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${REPO_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 # bd-z6g1s: this script's own resolve_ee_bin_path below CANONICALISES a binary
@@ -20,12 +27,6 @@ LOG="$LOG_DIR/e2e_delivery.jsonl"
 HOOK_STATE_DIR="$ROOT/hook-state"
 
 mkdir -p "$WORKSPACE" "$LOG_DIR" "$HOOK_STATE_DIR"
-if [ -z "${EE_EMBED_MODEL_DIR:-}" ] && [ -z "${EE_EMBED_MODEL_FIXTURE_DIR:-}" ]; then
-  _host_models="${XDG_DATA_HOME:-${HOME:-}/.local/share}/ee/models"
-  if [ -f "$_host_models/potion-multilingual-128M/model.safetensors" ]; then
-    export EE_EMBED_MODEL_FIXTURE_DIR="$_host_models"
-  fi
-fi
 ee_isolate_data_dirs "$ROOT"
 
 resolve_ee_bin_path() {
@@ -89,7 +90,7 @@ run_hook() {
     EE_AMBIENT_CONTEXT_VERBOSITY="${EE_AMBIENT_CONTEXT_VERBOSITY:-standard}" \
     EE_AMBIENT_CONTEXT_STATE_DIR="${EE_AMBIENT_CONTEXT_STATE_DIR:-$HOOK_STATE_DIR}" \
     EE_NO_COLOR=1 \
-    bash -lc "$command" > "$stdout_file" 2> "$stderr_file"
+    env -u BASH_ENV bash --noprofile --norc -c "$command" > "$stdout_file" 2> "$stderr_file"
   local rc=$?
   set -e
   if [[ "$rc" == "0" ]]; then

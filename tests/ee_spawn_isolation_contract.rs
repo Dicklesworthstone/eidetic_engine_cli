@@ -473,6 +473,66 @@ fn isolated_helper_refuses_redirects_before_creating_directories() {
 }
 
 #[test]
+#[cfg(unix)]
+fn shell_drivers_ignore_the_parent_model_cache_and_storage_override() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let parent = temp.path().canonicalize().expect("parent");
+    let data = parent.join("host-data");
+    let model = data.join("ee/models/potion-multilingual-128M");
+    fs::create_dir_all(&model).expect("parent cache");
+    let sentinel = model.join("model.safetensors");
+    fs::write(&sentinel, b"parent cache").expect("parent sentinel");
+    let database = parent.join("parent.db");
+    let run = |script: &str| {
+        std::process::Command::new("bash")
+            .arg(repo_root().join("scripts").join(script))
+            .env_clear()
+            .envs(isolated_ee::driver_environment())
+            .env("HOME", &parent)
+            .env("XDG_DATA_HOME", &data)
+            .env("EE_DATABASE_PATH", &database)
+            .env("TMPDIR", &parent)
+            .env("EE_E2E_TMPDIR", &parent)
+            .env("EE_BIN", env!("CARGO_BIN_EXE_ee"))
+            .output()
+            .expect("run shell driver")
+    };
+    for script in ["e2e_delivery.sh", "e2e_search_weight_config.sh"] {
+        let output = run(script);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(3), "{script}: {stderr}");
+        assert!(stderr.contains(MODEL_FIXTURE_TOKEN), "{script}: {stderr}");
+    }
+
+    let output = run("e2e_global_lane.sh");
+    assert!(
+        output.status.success(),
+        "global recall failed\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let root = parent.join("ee-global-lane-e2e");
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(root.join("e2e_retention_manifest.json")).expect("global lane manifest"),
+    )
+    .expect("manifest JSON");
+    assert_eq!(manifest["embed_model_dir"], "none");
+    assert_eq!(manifest["embed_download"], "off");
+    let events = fs::read_to_string(root.join("logs/events.jsonl")).expect("global lane events");
+    assert!(events.lines().any(|line| {
+        let event: serde_json::Value = serde_json::from_str(line).expect("event JSON");
+        event["fields"]["label"] == "global_row_surfaces_in_other_workspace"
+            && event["fields"]["status"] == "pass"
+    }));
+    assert!(root.join("xdg/data/ee/global/ee.db").is_file());
+    assert!(!database.exists() && !data.join("ee/global").exists());
+    assert_eq!(
+        fs::read(sentinel).expect("unchanged cache"),
+        b"parent cache"
+    );
+}
+
+#[test]
 fn ratchet_controls_both_directions() {
     let rows = |pairs: &[(&str, usize)]| {
         pairs

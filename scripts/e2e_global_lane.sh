@@ -68,16 +68,8 @@ LOG_DIR="$(ee_storage_root "$ROOT/logs")" || exit 3
 EVENT_LOG="$(ee_storage_root "$LOG_DIR/events.jsonl")" || exit 3
 RETENTION_MANIFEST="$(ee_storage_root "$ROOT/e2e_retention_manifest.json")" || exit 3
 
-# bd-5lh8i: Preserve the host's shared model cache before redirecting
-# XDG_DATA_HOME to the hermetic global memory store, and default
-# EE_EMBED_DOWNLOAD=off so this harness never downloads a 512 MB copy of
-# potion-multilingual-128M/model.safetensors into TMPDIR.
-HOST_XDG_DATA_HOME="${XDG_DATA_HOME:-${HOME:-}/.local/share}"
-if [[ -z "${EE_EMBED_MODEL_DIR:-}" && -z "${EE_EMBED_MODEL_FIXTURE_DIR:-}" && -d "${HOST_XDG_DATA_HOME}/ee/models" ]]; then
-    export EE_EMBED_MODEL_DIR="${HOST_XDG_DATA_HOME}/ee/models"
-fi
-
-# Hermetic user-global store: the global tier resolves under XDG_DATA_HOME.
+# Global recall works with the lexical index. The shared helper disables
+# downloads and honors a local model only when the caller selected one.
 ee_isolate_data_dirs "${ROOT}"
 
 EE_BIN="$(ee_resolve_fixture_binary e2e_global_lane "${EE_BIN:-${EE_BINARY:-}}")"
