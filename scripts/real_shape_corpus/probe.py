@@ -925,6 +925,26 @@ def check_write_receipt(payload, workspace, workspace_id, seen):
     seen.update((memory, job))
 
 
+def check_pack_receipt(payload, seconds, seen):
+    """Identical selections may share a hash, but each CLI pack has its own ledger row."""
+    data = payload["data"]
+    ledger = data.get("ledgerPackId")
+    pack = data.get("pack")
+    slo = pack.get("slo") if isinstance(pack, dict) else None
+    actuals = slo.get("actuals") if isinstance(slo, dict) else None
+    elapsed_ms = actuals.get("elapsedMs") if isinstance(actuals, dict) else None
+    if (payload.get("schema") != "ee.response.v2" or data.get("command") != "pack"
+            or not isinstance(ledger, str) or not re.fullmatch(r"pack_[0-7][0-9A-HJKMNP-TV-Z]{25}", ledger)
+            or ledger in seen):
+        raise Harness("missing, invalid or repeated pack ledger receipt")
+    # The CLI subtracts setup time from this internal clock. It can be
+    # smaller than the full process time, but cannot exceed it.
+    if (type(seconds) not in (int, float) or not 0 < seconds < math.inf
+            or type(elapsed_ms) is not int or not 0 <= elapsed_ms <= seconds * 1000):
+        raise Harness("invalid pack elapsed time or impossible wall time")
+    seen.add(ledger)
+
+
 def checked_write(data, index):
     # A queued write omits indexing costs and cannot be compared with a
     # synchronous publication at another corpus size.
@@ -1129,6 +1149,7 @@ def retained_measurements(report):
             or any(row.get("workspace_id") != workspace_id for row in sessions)):
         raise Harness("missing or inconsistent imported workspace")
     seen_writes = set()
+    seen_packs = set()
 
     def measure(name, command):
         sample = samples.pop(name)
@@ -1140,6 +1161,8 @@ def retained_measurements(report):
         measured_data(command[0], sample["exit"], sample["payload"], "")
         if command[0] == "remember":
             check_write_receipt(sample["payload"], report["workspace"], workspace_id, seen_writes)
+        elif command[0] == "pack" and command[-1] != "--explain-performance":
+            check_pack_receipt(sample["payload"], seconds, seen_packs)
         return sample["exit"], sample["payload"], seconds
 
     return measure, samples
@@ -2948,6 +2971,7 @@ def main():
         per_query = []
 
         seen_writes = set()
+        seen_packs = set()
 
         def measure(name, command):
             argv = measurement_argv(command, workspace)
@@ -2955,6 +2979,8 @@ def main():
             measured_data(command[0], code, payload, err)
             if command[0] == "remember":
                 check_write_receipt(payload, workspace, workspace_id, seen_writes)
+            elif command[0] == "pack" and command[-1] != "--explain-performance":
+                check_pack_receipt(payload, seconds, seen_packs)
             if args.keep:
                 samples[name] = dict(argv=argv, exit=code, seconds=seconds, payload=payload)
             return code, payload, seconds
@@ -4370,6 +4396,36 @@ def self_test(ee=None, keep=False):
                 arm("reject " + label, False)
         write_receipt()
         arm("bind write to both identities", seen_writes == {memory, job})
+        seen_packs = set()
+
+        first_id, repeat_id = "pack_" + "1" * 26, "pack_" + "2" * 26
+
+        def pack_receipt(ledger=repeat_id, seconds=0.5, elapsed=500, command="pack", schema="ee.response.v2"):
+            pack = dict(hash="same-selection", slo=dict(actuals=dict(elapsedMs=elapsed)))
+            data = dict(command=command, ledgerPackId=ledger, pack=pack)
+            check_pack_receipt(dict(schema=schema, data=data), seconds, seen_packs)
+
+        pack_receipt(first_id)
+        for label, changes in (
+            ("reused first pack", dict(ledger=first_id)),
+            ("missing ledger ID", dict(ledger=None)),
+            ("wrong ledger type", dict(ledger=memory)),
+            ("overflowing ledger ID", dict(ledger="pack_" + "8" * 26)),
+            ("wrong pack schema", dict(schema="other")),
+            ("wrong pack command", dict(command="context")),
+            ("impossible internal time", dict(seconds=0.499)),
+            ("negative internal time", dict(elapsed=-1)),
+            ("boolean internal time", dict(elapsed=False)),
+            ("missing internal time", dict(elapsed=None)),
+        ):
+            try:
+                pack_receipt(**changes)
+            except Harness:
+                arm("reject " + label, seen_packs == {first_id})
+            else:
+                arm("reject " + label, False)
+        pack_receipt(repeat_id, elapsed=0)
+        arm("distinct invocations can select identical packs", seen_packs == {first_id, repeat_id})
         for label, invalid in (
             ("missing token costs", lambda: pack_token_counts(budget, [plain, {}], 40)),
             ("boolean token costs", lambda: pack_token_counts(budget, [plain, dict(noisy, estimatedTokens=True)], 40)),
