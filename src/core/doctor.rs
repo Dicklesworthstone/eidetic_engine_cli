@@ -3572,13 +3572,13 @@ fn check_database(workspace_path: Option<&Path>) -> CheckResult {
             if let Err(error) = connection.ping() {
                 return database_failure::check(&error);
             }
+            // Pending migrations and missing workspace bindings can both
+            // suggest writes. Check the store before offering either repair.
+            if let Some(issue) = database_integrity_issue(&connection) {
+                return issue;
+            }
             match connection.needs_migration() {
                 Ok(true) => {
-                    // Pending migrations can write to the store. A damaged
-                    // B-tree takes precedence over any suggestion to migrate.
-                    if let Some(issue) = database_integrity_issue(&connection) {
-                        return issue;
-                    }
                     let current_version = connection.schema_version().ok().flatten().unwrap_or(0);
                     let target_version = crate::db::MIGRATIONS
                         .last()
@@ -3652,10 +3652,6 @@ fn database_integrity_issue(connection: &DbConnection) -> Option<CheckResult> {
 }
 
 fn check_current_database(connection: &DbConnection, database_path: &Path) -> CheckResult {
-    if let Some(issue) = database_integrity_issue(connection) {
-        return issue;
-    }
-
     match connection.check_sqlite_master_row_order() {
         Ok(SqliteMasterRowOrderCheckResult {
             passed: false,

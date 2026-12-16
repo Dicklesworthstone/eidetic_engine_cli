@@ -4,6 +4,7 @@ umask 077
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tests/doctor_fixtures/lib.sh
 . "$SCRIPT_DIR/../lib.sh"
+# shellcheck source=scripts/lib/e2e_tmproot.sh
 . "$SCRIPT_DIR/../../../scripts/lib/e2e_tmproot.sh"
 FM="fm-state_files-sqlite-integrity-page-malformed"
 if [ "${EE_DOCTOR_FIXTURE_RUN_EE:-0}" != "1" ]; then
@@ -34,6 +35,19 @@ jq -es '
 ' "$base/guidance-before.json" >/dev/null
 # A real repair would request an index rebuild; guidance must not.
 test ! -e "$target/.ee/index-rebuild-request.json"
+# The same database has no binding for a second workspace. A missing row
+# must not cause Doctor to recommend initializing over a damaged database.
+mkdir -p "$base/unbound"
+EE_DATABASE_PATH="$target/.ee/ee.db" "$ee_bin" doctor --workspace "$base/unbound" \
+    --fix-plan --json > "$base/unbound-plan.json"
+jq -es '
+    length == 1 and (.[0] |
+        .schema == "ee.response.v2" and .success == true and
+        any(.data.steps[]; .subsystem == "database" and .errorCode == "EE-E202" and
+            .fixMode == "auto_guidance" and .fixFinding == "database_corrupted" and
+            .plannedOperation == "manual" and (.issue | contains("quick_check"))) and
+        all(.data.steps[]; (.command | contains("ee init") or contains("index rebuild")) | not))
+' "$base/unbound-plan.json" >/dev/null
 # An intact header, workspace registry and row counts cannot authorize
 # copying a store whose secondary index has failed the structural check.
 for mode in preview apply; do
