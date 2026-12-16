@@ -2104,6 +2104,52 @@ mod tests {
     }
 
     #[test]
+    fn apply_rejects_redirected_and_duplicate_targets_before_preservation() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let root = temp.path().canonicalize().map_err(|e| e.to_string())?;
+        let source = root.join("ee.db");
+        let db = DbConnection::open_file(&source).map_err(|e| e.to_string())?;
+        apply_schema_migrations_deterministically(&db).map_err(|e| e.to_string())?;
+        seed_two_workspace_source(&db)?;
+        db.wal_checkpoint(WalCheckpointMode::Truncate)
+            .map_err(|e| e.to_string())?;
+        drop(db);
+
+        let plan = plan_shard_fanout_migration_from_database(
+            source.clone(),
+            Some(root.join("copies/shards")),
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(plan.workspaces.len(), 2);
+        assert!(plan.blockers.is_empty());
+        let refused = |changed: &ShardFanoutMigrationPlan| {
+            apply_shard_fanout_migration(changed).expect_err("inconsistent destination plan");
+            assert!(!plan.preserved_source_database_path.exists());
+            assert!(!root.join("copies").exists() && !root.join("other").exists());
+        };
+        let mut changed = plan.clone();
+        changed.workspaces[1].shard_path = Some(root.join("other/redirect.db"));
+        refused(&changed);
+        let mut changed = plan.clone();
+        changed.catalog_path = Some(root.join("other/catalog.db"));
+        refused(&changed);
+        let mut changed = plan.clone();
+        changed.workspaces.push(plan.workspaces[0].clone());
+        refused(&changed);
+        let mut changed = plan.clone();
+        changed.workspaces[1].source_hash = Some(HASH_B.to_owned());
+        refused(&changed);
+        let mut changed = plan.clone();
+        changed.workspaces[1].shard_id = None;
+        refused(&changed);
+        assert_eq!(
+            blake3_file_hash(&source).map_err(|e| e.to_string())?.0,
+            plan.source_database_hash.ok_or("missing source digest")?
+        );
+        Ok(())
+    }
+
+    #[test]
     fn apply_rechecks_a_rollback_created_after_preview_before_creating_directories() -> TestResult {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let root = temp.path().canonicalize().map_err(|e| e.to_string())?;
@@ -2335,6 +2381,9 @@ mod tests {
         fs::write(&path, b"larger copy")?;
         assert!(!copy_probe_unchanged(&path, &meta));
         let (_, meta) = open_copy_probe(&path, 16).expect("stable file");
+        fs::write(temp.path().join("shard.db-wal"), [0; 32])?;
+        assert!(open_copy_probe(&path, 16).is_none());
+        assert!(!copy_probe_unchanged(&path, &meta));
         fs::write(temp.path().join("shard.db-wal"), [0; 33])?;
         assert!(open_copy_probe(&path, 16).is_none());
         assert!(!copy_probe_unchanged(&path, &meta));

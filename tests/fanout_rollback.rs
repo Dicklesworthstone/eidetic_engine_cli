@@ -431,6 +431,22 @@ fn doctor_compares_short_and_empty_shards_without_opening_them() -> TestResult {
         assert_eq!(check["tier"], "advisory");
         assert_eq!(copy.metadata().map_err(|e| e.to_string())?.len(), length);
     }
+    // A short main file and a corrupt WAL are two different observations.
+    // With an unverified sidecar, Doctor cannot establish standalone drift.
+    let wal = copy.with_extension("db-wal");
+    let invalid = [0_u8; 32];
+    std::fs::write(&wal, invalid).map_err(|e| e.to_string())?;
+    let uncertain = doctor()?;
+    let check = &uncertain["data"]["checks"][0];
+    assert_eq!(check["errorCode"], "EE-E102", "{check}");
+    assert!(
+        check["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("could not verify")),
+        "{check}"
+    );
+    assert_eq!(std::fs::read(wal).map_err(|e| e.to_string())?, invalid);
+    assert_eq!(copy.metadata().map_err(|e| e.to_string())?.len(), 0);
     Ok(())
 }
 
