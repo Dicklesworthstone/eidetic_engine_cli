@@ -91,6 +91,7 @@ const REQUIRED_TABLES: &[(&str, &str, &str)] = &[
     ("tripwires", "maintain", "derived_artifact_restore"),
     ("evidence_spans", "ingest", "derived_artifact_restore"),
     ("sessions", "ingest", "derived_artifact_restore"),
+    ("session_exclusions", "ingest", "derived_artifact_restore"),
     ("import_ledger", "ingest", "derived_artifact_restore"),
     ("pack_baselines", "pack", "derived_artifact_restore"),
     (

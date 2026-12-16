@@ -148,6 +148,7 @@ impl CassImportDegradation {
 pub enum ImportSessionStatus {
     Imported,
     Skipped,
+    Excluded,
     WouldImport,
     /// This session was left untouched; later sessions were still processed.
     Refused(CassHistoryRefusal),
@@ -226,6 +227,7 @@ impl ImportSessionStatus {
         match self {
             Self::Imported => "imported",
             Self::Skipped => "skipped",
+            Self::Excluded => "excluded",
             Self::WouldImport => "would_import",
             Self::Refused(_) => "refused",
         }
@@ -1083,6 +1085,28 @@ pub fn import_cass_sessions(
     let import_result: Result<(), CassImportError> = (|| {
         for session in sessions {
             cass_request_checkpoint()?;
+            let candidate_session_id = stable_session_id(&workspace_id, &session.source_path);
+            let candidate_source_hash =
+                crate::db::cass_session_source_identity_hash(&session.source_path);
+            if connection.is_cass_session_excluded(
+                &workspace_id,
+                &candidate_session_id,
+                Some(&candidate_source_hash),
+            )? {
+                cursor.record_skipped();
+                skipped = skipped.saturating_add(1);
+                session_reports.push(ImportedCassSession {
+                    source_path: session.source_path,
+                    session_id: Some(candidate_session_id),
+                    index_job_id: None,
+                    status: ImportSessionStatus::Excluded,
+                    recall_deferred: false,
+                    spans_imported: 0,
+                    message_count: session.message_count,
+                    missing_metadata: session.missing_metadata,
+                });
+                continue;
+            }
             let spans = if options.include_spans {
                 match view_session_spans(client, &session.source_path, import_batch_size) {
                     Ok(spans) => spans,
@@ -1132,6 +1156,22 @@ pub fn import_cass_sessions(
                 source_root,
                 import_batch_rows,
             )? {
+                SessionImportPersistResult::Excluded { session_id } => {
+                    drop(source_key);
+                    cursor.record_skipped();
+                    skipped = skipped.saturating_add(1);
+                    session_reports.push(ImportedCassSession {
+                        source_path: session.source_path,
+                        session_id: Some(session_id),
+                        index_job_id: None,
+                        status: ImportSessionStatus::Excluded,
+                        recall_deferred: false,
+                        spans_imported: 0,
+                        message_count: session.message_count,
+                        missing_metadata: session.missing_metadata,
+                    });
+                    continue;
+                }
                 SessionImportPersistResult::Skipped { session_id } => {
                     // A known session may have grown, or its first import may
                     // have omitted evidence. Revisit only when the caller has
@@ -1172,6 +1212,21 @@ pub fn import_cass_sessions(
                         None
                     };
                     drop(source_key);
+                    if refreshed.as_ref().is_some_and(|report| report.excluded) {
+                        cursor.record_skipped();
+                        skipped = skipped.saturating_add(1);
+                        session_reports.push(ImportedCassSession {
+                            source_path: session.source_path,
+                            session_id: Some(session_id),
+                            index_job_id: None,
+                            status: ImportSessionStatus::Excluded,
+                            recall_deferred: false,
+                            spans_imported: 0,
+                            message_count: session.message_count,
+                            missing_metadata: session.missing_metadata,
+                        });
+                        continue;
+                    }
                     let changed = refreshed.as_ref().is_some_and(|report| report.changed);
                     let mut session_spans = 0;
                     let index_job_id = if let Some(report) = refreshed {
@@ -1361,6 +1416,9 @@ enum SessionImportPersistResult {
     Skipped {
         session_id: String,
     },
+    Excluded {
+        session_id: String,
+    },
 }
 
 fn persist_session_import_with_source_key(
@@ -1372,12 +1430,23 @@ fn persist_session_import_with_source_key(
     max_batch_rows: usize,
 ) -> Result<SessionImportPersistResult, DbError> {
     let session_id = stable_session_id(workspace_id, &session.source_path);
+    let source_hash = crate::db::cass_session_source_identity_hash(&session.source_path);
     let index_job_id = stable_search_index_job_id(workspace_id, &session_id);
 
     with_import_session_transaction(connection, || {
+        if connection.is_cass_session_excluded(workspace_id, &session_id, Some(&source_hash))? {
+            return Ok(SessionImportPersistResult::Excluded {
+                session_id: session_id.clone(),
+            });
+        }
         if let Some(existing) =
             connection.get_session_by_cass_id(workspace_id, &session.source_path)?
         {
+            if connection.is_stored_session_excluded(workspace_id, &existing)? {
+                return Ok(SessionImportPersistResult::Excluded {
+                    session_id: existing.id,
+                });
+            }
             return Ok(SessionImportPersistResult::Skipped {
                 session_id: existing.id,
             });
@@ -3375,7 +3444,7 @@ fn invalid_since(value: &str, message: &str) -> CassImportError {
     }
 }
 
-fn stable_session_id(workspace_id: &str, source_path: &str) -> String {
+pub(crate) fn stable_session_id(workspace_id: &str, source_path: &str) -> String {
     SessionId::from_uuid(stable_uuid(&format!(
         "session:{workspace_id}:{source_path}"
     )))
@@ -7110,6 +7179,9 @@ esac
                 }
                 SessionImportPersistResult::Skipped { .. } => {
                     skipped = skipped.saturating_add(1);
+                }
+                SessionImportPersistResult::Excluded { session_id } => {
+                    return Err(format!("unexpected excluded session {session_id}"));
                 }
             }
         }

@@ -9180,6 +9180,7 @@ struct ContextPackL2Context {
     cache: PackL2Cache,
     key: String,
     key_input: PackL2CacheKeyInput,
+    session_exclusion_state_hash: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -9468,6 +9469,20 @@ fn context_pack_l2_prepare(
             return None;
         }
     };
+    let session_exclusion_state_hash = match connection
+        .active_session_exclusions_state_hash(&workspace_id)
+    {
+        Ok(hash) => hash,
+        Err(error) => {
+            push_pack_l2_unavailable(
+                degraded,
+                format!(
+                    "L2 pack cache key generation could not read session exclusion posture: {error}"
+                ),
+            );
+            return None;
+        }
+    };
     let key_input = PackL2CacheKeyInput {
         workspace_id,
         database_identity,
@@ -9490,6 +9505,7 @@ fn context_pack_l2_prepare(
             output_redaction_enabled,
             search_report,
             calibration_input_identity,
+            &session_exclusion_state_hash,
         ),
         personalization_generation,
     };
@@ -9499,6 +9515,7 @@ fn context_pack_l2_prepare(
         cache,
         key,
         key_input,
+        session_exclusion_state_hash,
     })
 }
 
@@ -9531,6 +9548,17 @@ fn context_pack_l2_try_hit(
             if context_pack_l2_mutable_state_bypass_reason(options).is_some()
                 || context_pack_l2_index_generation(options).ok()
                     != Some(l2_context.key_input.index_generation)
+                || context_pack_l2_database_generation(
+                    connection,
+                    Some(&l2_context.key_input.workspace_id),
+                )
+                .ok()
+                    != Some(l2_context.key_input.database_generation)
+                || connection
+                    .active_session_exclusions_state_hash(&l2_context.key_input.workspace_id)
+                    .ok()
+                    .as_deref()
+                    != Some(l2_context.session_exclusion_state_hash.as_str())
             {
                 tracing::debug!(target: "ee::pack_l2", event = "pack_l2_cache_hit_ignored", reason = "source_state_changed");
                 return None;
@@ -10372,6 +10400,7 @@ fn context_pack_l2_feature_flags_hash(
     output_redaction_enabled: bool,
     search_report: &SearchReport,
     calibration_input_identity: &str,
+    session_exclusion_state_hash: &str,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
     // Feedback can change ranking without changing the memory row. Bind the
@@ -10387,6 +10416,13 @@ fn context_pack_l2_feature_flags_hash(
         &mut hasher,
         "calibration_input_identity",
         calibration_input_identity.as_bytes(),
+    );
+    // Durable session exclusions must invalidate cached packs even if a stale
+    // L2 artifact predates the exclusion or carries an old generation.
+    hash_labeled_bytes(
+        &mut hasher,
+        "session_exclusion_state_hash",
+        session_exclusion_state_hash.as_bytes(),
     );
     // Packs produced before the authority guard must never bypass it via L2.
     hash_labeled_bytes(&mut hasher, "instruction_authority_policy", b"v1");
@@ -18845,16 +18881,12 @@ fn collect_direct_evidence_pack_candidates_with_probe(
                 row
             }
             None => {
-                let Ok(Some(span)) = connection.get_evidence_span(&canonical_id) else {
+                let Ok(Some(row)) = connection.get_evidence_span_with_session(&canonical_id, None)
+                else {
                     rejected_live_admission = rejected_live_admission.saturating_add(1);
                     continue;
                 };
-                let session = connection.get_session(&span.session_id).ok().flatten();
-                crate::db::HydratedEvidenceSpan {
-                    span,
-                    session,
-                    recorded_verdict: None,
-                }
+                row
             }
         };
         if !workspace_ids.iter().any(|id| id == &row.span.workspace_id)
@@ -19940,7 +19972,12 @@ fn resolve_evidence_pack_hit(
         }
     };
     let pack_admitted = hydrated.map_or_else(
-        || span.is_direct_pack_admitted_for_session(&span.workspace_id, &session),
+        || {
+            !connection
+                .is_stored_session_excluded(&span.workspace_id, &session)
+                .unwrap_or(true)
+                && span.is_direct_pack_admitted_for_session(&span.workspace_id, &session)
+        },
         |row| row.is_direct_pack_admitted(&span.workspace_id),
     );
     if !pack_admitted {

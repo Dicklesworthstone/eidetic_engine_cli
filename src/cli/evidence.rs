@@ -9,9 +9,12 @@ use super::{
     Cli, ProcessExitCode, output, workspace_response_json_v2, write_domain_error, write_stdout,
 };
 use crate::core::evidence::{
-    EvidenceRescreenOptions, EvidenceSecurityRescreenReport, EvidenceSessionWithdrawOptions,
-    EvidenceSessionWithdrawReport, EvidenceWithdrawOptions, EvidenceWithdrawReport,
-    rescreen_imported_evidence, withdraw_cass_evidence, withdraw_cass_session_evidence,
+    EvidenceRescreenOptions, EvidenceSecurityRescreenReport, EvidenceSessionExcludeOptions,
+    EvidenceSessionExcludeReport, EvidenceSessionRestoreOptions, EvidenceSessionRestoreReport,
+    EvidenceSessionTarget, EvidenceSessionWithdrawOptions, EvidenceSessionWithdrawReport,
+    EvidenceWithdrawOptions, EvidenceWithdrawReport, exclude_cass_session_durably,
+    rescreen_imported_evidence, restore_cass_session_eligibility, withdraw_cass_evidence,
+    withdraw_cass_session_evidence,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
@@ -50,20 +53,54 @@ pub struct EvidenceWithdrawArgs {
     /// Imported evidence ID from a search result or source citation.
     #[arg(
         value_name = "EVIDENCE_ID",
-        required_unless_present = "session",
-        conflicts_with = "session"
+        required_unless_present_any = ["session", "source_path"],
+        conflicts_with_all = ["session", "source_path", "exclude_future", "restore_eligibility", "authorized_by"]
     )]
     pub evidence_id: Option<String>,
 
     /// Withdraw all currently retained CASS sources of this session atomically.
-    /// Does not disable future imports or withdraw sources from other producers.
+    /// Does not disable future imports unless --exclude-future is passed.
     #[arg(
         long,
         value_name = "SESSION_ID",
-        required_unless_present = "evidence_id",
-        conflicts_with = "evidence_id"
+        required_unless_present_any = ["evidence_id", "source_path"],
+        conflicts_with_all = ["evidence_id", "source_path"]
     )]
     pub session: Option<String>,
+
+    /// Target a CASS session by exact upstream source path for durable exclusion
+    /// or eligibility restoration (supports pre-emptive exclusion before first import).
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["evidence_id", "session"]
+    )]
+    pub source_path: Option<String>,
+
+    /// Persist a durable workspace-scoped exclusion blocking future imports,
+    /// reindexing, cached context reuse, proof selection, and recovery for the
+    /// selected session until an explicit authorized restore runs.
+    #[arg(
+        long,
+        alias = "durable",
+        action = ArgAction::SetTrue,
+        conflicts_with_all = ["evidence_id", "restore_eligibility", "authorized_by"]
+    )]
+    pub exclude_future: bool,
+
+    /// Explicitly and auditably restore import eligibility for a durably excluded
+    /// session. Requires --authorized-by and --reason.
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        conflicts_with_all = ["evidence_id", "exclude_future"]
+    )]
+    pub restore_eligibility: bool,
+
+    /// Required operator/approver identity authorizing --restore-eligibility;
+    /// secrets are redacted before storage.
+    #[arg(long, value_name = "APPROVER", requires = "restore_eligibility")]
+    pub authorized_by: Option<String>,
 
     /// Required audit reason; secrets are redacted before storage.
     #[arg(long, value_name = "REASON")]
@@ -73,7 +110,7 @@ pub struct EvidenceWithdrawArgs {
     #[arg(long, value_name = "ACTOR")]
     pub actor: Option<String>,
 
-    /// Preview without changing evidence, audit history, or pending index jobs.
+    /// Preview without changing evidence, exclusions, audit history, or pending index jobs.
     #[arg(long, action = ArgAction::SetTrue)]
     pub dry_run: bool,
 
@@ -135,16 +172,98 @@ fn handle_withdraw<W: Write, E: Write>(
     // Clap enforces exclusive selection. Keep the same boundary for library
     // callers constructing arguments directly: neither missing nor ambiguous
     // input may fall through to a broader operation.
-    if args.evidence_id.is_some() == args.session.is_some() {
+    let target_count = usize::from(args.evidence_id.is_some())
+        + usize::from(args.session.is_some())
+        + usize::from(args.source_path.is_some());
+    if target_count != 1 {
         return write_domain_error(
             &crate::models::DomainError::Usage {
-                message: "Choose one evidence ID or --session, not both.".to_owned(),
+                message: "Choose exactly one of an evidence ID, --session, or --source-path."
+                    .to_owned(),
                 repair: None,
             },
             cli.renderer(),
             stdout,
             stderr,
         );
+    }
+    if args.exclude_future && args.restore_eligibility {
+        return write_domain_error(
+            &crate::models::DomainError::Usage {
+                message: "Choose --exclude-future or --restore-eligibility, not both.".to_owned(),
+                repair: None,
+            },
+            cli.renderer(),
+            stdout,
+            stderr,
+        );
+    }
+    if args.evidence_id.is_some() && (args.exclude_future || args.restore_eligibility) {
+        return write_domain_error(
+            &crate::models::DomainError::Usage {
+                message:
+                    "--exclude-future and --restore-eligibility require --session or --source-path."
+                        .to_owned(),
+                repair: None,
+            },
+            cli.renderer(),
+            stdout,
+            stderr,
+        );
+    }
+    if args.source_path.is_some() && !args.exclude_future && !args.restore_eligibility {
+        return write_domain_error(
+            &crate::models::DomainError::Usage {
+                message: "--source-path requires --exclude-future or --restore-eligibility."
+                    .to_owned(),
+                repair: Some(
+                    "Pass --exclude-future to durably exclude a CASS session source path, or --restore-eligibility --authorized-by <approver> to restore it."
+                        .to_owned(),
+                ),
+            },
+            cli.renderer(),
+            stdout,
+            stderr,
+        );
+    }
+    if args.exclude_future {
+        let target = if let Some(session_id) = args.session.as_deref() {
+            EvidenceSessionTarget::SessionId(session_id)
+        } else {
+            EvidenceSessionTarget::SourcePath(args.source_path.as_deref().unwrap_or_default())
+        };
+        let report = match exclude_cass_session_durably(&EvidenceSessionExcludeOptions {
+            workspace_path: &workspace,
+            database_path: args.database.as_deref(),
+            target,
+            reason: &args.reason,
+            actor: args.actor.as_deref().or(Some("ee evidence withdraw")),
+            dry_run: args.dry_run,
+        }) {
+            Ok(report) => report,
+            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+        };
+        return render_report(cli, &report, &session_exclude_human_output(&report), stdout);
+    }
+    if args.restore_eligibility {
+        let target = if let Some(session_id) = args.session.as_deref() {
+            EvidenceSessionTarget::SessionId(session_id)
+        } else {
+            EvidenceSessionTarget::SourcePath(args.source_path.as_deref().unwrap_or_default())
+        };
+        let report = match restore_cass_session_eligibility(&EvidenceSessionRestoreOptions {
+            workspace_path: &workspace,
+            database_path: args.database.as_deref(),
+            target,
+            reason: &args.reason,
+            actor: args.actor.as_deref().or(Some("ee evidence withdraw")),
+            authorized_by: args.authorized_by.as_deref().unwrap_or_default(),
+            dry_run: args.dry_run,
+        }) {
+            Ok(report) => report,
+            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+        };
+        return render_report(cli, &report, &session_restore_human_output(&report), stdout);
     }
     if let Some(session_id) = args.session.as_deref() {
         let report = match withdraw_cass_session_evidence(&EvidenceSessionWithdrawOptions {
@@ -267,6 +386,74 @@ fn session_human_output(report: &EvidenceSessionWithdrawReport) -> String {
     }
     text.push_str(
         "  Scope: currently retained CASS sources only; future imports are unchanged.\n  Transcript bytes, historical packs and curated memories/rules are retained.\n",
+    );
+    text
+}
+
+fn session_exclude_human_output(report: &EvidenceSessionExcludeReport) -> String {
+    let heading = match report.status {
+        "would_exclude" => "Session would be durably excluded",
+        "already_excluded" => "Session already durably excluded",
+        _ => "Session durably excluded",
+    };
+    let mut text = format!(
+        "{heading}: {}\n  Workspace: {}\n  Source identity: {}\n  Retained sources: {}\n  CASS sources: {}\n  Other producers unchanged: {}\n  Already withdrawn: {}\n  Would withdraw: {}\n  Withdrawn this invocation: {}\n",
+        report.session_id,
+        report.workspace_id,
+        report.source_identity_hash,
+        report.retained_evidence_count,
+        report.cass_evidence_count,
+        report.excluded_producer_count,
+        report.already_withdrawn_count,
+        report.would_withdraw_count,
+        report.withdrawn_count,
+    );
+    if let Some(audit) = &report.audit_id {
+        text.push_str(&format!("  Audit: {audit}\n"));
+    }
+    if let Some(job) = &report.index_job_id {
+        text.push_str(&format!("  Index: queued; publication pending ({job})\n"));
+    } else if report.status == "would_exclude" {
+        text.push_str("  Preview: no changes persisted and no index job queued.\n");
+    } else {
+        text.push_str("  No changes persisted and no additional index job queued.\n");
+    }
+    text.push_str(
+        "  Scope: durable workspace-scoped session exclusion; future imports, refreshes, reindexing, caches, proofs, and recovery stay excluded until an authorized restore.\n",
+    );
+    text
+}
+
+fn session_restore_human_output(report: &EvidenceSessionRestoreReport) -> String {
+    let heading = match report.status {
+        "would_restore" => "Session import eligibility would be restored",
+        "already_restored" => "Session import eligibility already restored",
+        "not_excluded" => "Session has no durable exclusion",
+        _ => "Session import eligibility restored",
+    };
+    let mut text = format!(
+        "{heading}: {}\n  Workspace: {}\n  Retained sources: {}\n  CASS sources: {}\n  Previously denied CASS sources: {}\n",
+        report.session_id,
+        report.workspace_id,
+        report.retained_evidence_count,
+        report.cass_evidence_count,
+        report.denied_cass_evidence_count,
+    );
+    if let Some(source_hash) = &report.source_identity_hash {
+        text.push_str(&format!("  Source identity: {source_hash}\n"));
+    }
+    if let Some(audit) = &report.audit_id {
+        text.push_str(&format!("  Audit: {audit}\n"));
+    }
+    if let Some(job) = &report.index_job_id {
+        text.push_str(&format!("  Index: queued; publication pending ({job})\n"));
+    } else if report.status == "would_restore" {
+        text.push_str("  Preview: no changes persisted and no index job queued.\n");
+    } else {
+        text.push_str("  No changes persisted and no additional index job queued.\n");
+    }
+    text.push_str(
+        "  Scope: durable exclusion lifted for future imports; previously denied historical rows remain unchanged.\n",
     );
     text
 }

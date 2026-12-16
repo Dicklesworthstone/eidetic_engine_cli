@@ -2716,8 +2716,16 @@ fn unsupported_result_target_storage(
     conn: &DbConnection,
 ) -> StorageExplanation {
     match source {
-        WhyResultDocumentSource::Session => {
-            conn.get_session(document_id).ok().flatten().map_or_else(
+        WhyResultDocumentSource::Session => conn
+            .get_session(document_id)
+            .ok()
+            .flatten()
+            .filter(|session| {
+                !conn
+                    .is_stored_session_excluded(&session.workspace_id, session)
+                    .unwrap_or(true)
+            })
+            .map_or_else(
                 || generic_unsupported_storage(document_id, source),
                 |session| StorageExplanation {
                     origin: "Imported CASS session search document".to_owned(),
@@ -2731,8 +2739,7 @@ fn unsupported_result_target_storage(
                     validity_status: "not_applicable".to_owned(),
                     validity_window_kind: "search_document".to_owned(),
                 },
-            )
-        }
+            ),
         WhyResultDocumentSource::Artifact => {
             conn.get_artifact(document_id).ok().flatten().map_or_else(
                 || generic_unsupported_storage(document_id, source),

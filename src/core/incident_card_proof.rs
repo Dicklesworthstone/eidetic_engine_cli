@@ -287,7 +287,12 @@ fn load_session_proofs(
     else {
         return Ok(LoadedSessionProofs::default());
     };
-    if session.id != session_id || session.workspace_id != workspace {
+    if session.id != session_id
+        || session.workspace_id != workspace
+        || connection
+            .is_stored_session_excluded(workspace, &session)
+            .map_err(|_| unavailable())?
+    {
         return Ok(LoadedSessionProofs::default());
     }
     let stored = connection

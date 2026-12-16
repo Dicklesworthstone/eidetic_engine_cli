@@ -142,6 +142,10 @@ fn persist_snapshot(
                     assert_eq!(session_id, id);
                     false
                 }
+                SessionImportPersistResult::Excluded { session_id } => {
+                    assert_eq!(session_id, id);
+                    false
+                }
             },
         )
     } else {

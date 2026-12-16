@@ -9591,10 +9591,14 @@ pub fn unrelated_context() -> u64 {{
             personalization_generation: None,
         };
         let key = super::compute_pack_l2_cache_key(&key_input);
+        let session_exclusion_state_hash = connection
+            .active_session_exclusions_state_hash(&key_input.workspace_id)
+            .unwrap_or_default();
         let l2_context = super::ContextPackL2Context {
             cache: cache.clone(),
             key: key.clone(),
             key_input,
+            session_exclusion_state_hash,
         };
         let stale_available = super::ContextSearchAdvisorySnapshot {
             rerank_configured_mode: crate::config::SearchRerankMode::Auto,
@@ -9804,10 +9808,14 @@ pub fn unrelated_context() -> u64 {{
             context_feature_flags_hash: "blake3:test-features".to_owned(),
             personalization_generation: None,
         };
+        let session_exclusion_state_hash = connection
+            .active_session_exclusions_state_hash(&key_input.workspace_id)
+            .unwrap_or_default();
         let l2_context = super::ContextPackL2Context {
             cache,
             key: super::compute_pack_l2_cache_key(&key_input),
             key_input,
+            session_exclusion_state_hash,
         };
         Ok(L2TryHitFixture {
             connection,
@@ -10773,6 +10781,7 @@ pub fn unrelated_context() -> u64 {{
             cache: cache.clone(),
             key: "blake3:l2-source-mode-fallback".to_owned(),
             key_input,
+            session_exclusion_state_hash: "blake3:test-session-exclusions".to_owned(),
         };
         let mut search_report = l2_search_report();
         search_report.source_mode_requested = crate::core::search::SearchSourceMode::SemanticOnly;
@@ -10875,6 +10884,7 @@ pub fn unrelated_context() -> u64 {{
             cache: cache.clone(),
             key: lookup_key.clone(),
             key_input: key_input.clone(),
+            session_exclusion_state_hash: "blake3:test-session-exclusions".to_owned(),
         };
         let search_report = l2_search_report();
         let mut response =
@@ -18030,6 +18040,7 @@ pub fn unrelated_context() -> u64 {{
                 true,
                 &search_report,
                 "blake3:test-calibration-input",
+                "blake3:test-session-exclusions",
             )
         };
 
@@ -18124,6 +18135,9 @@ pub fn unrelated_context() -> u64 {{
                 .validate_snapshot(&search_options, &reader)
                 .ok_or("fresh handoff must validate")?;
             assert_eq!(validated.calibration_input_identity, identity);
+            let session_exclusion_state_hash = reader
+                .active_session_exclusions_state_hash(&workspace_id)
+                .map_err(|error| error.to_string())?;
             let feature_hash = super::context_pack_l2_feature_flags_hash(
                 &options,
                 &options.filters,
@@ -18131,6 +18145,7 @@ pub fn unrelated_context() -> u64 {{
                 true,
                 &run.report,
                 &identity,
+                &session_exclusion_state_hash,
             );
             let mut candidates = blake3::Hasher::new();
             super::hash_pack_quality_candidates(&mut candidates, &run.report.results);

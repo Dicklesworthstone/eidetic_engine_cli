@@ -137,8 +137,13 @@ pub fn review_imported_sessions(import: &CassImportReport) -> CassImportReviewRe
     for scheduled in progress::ordered(import) {
         let session_index = scheduled.session_index;
         let session = &import.sessions[session_index];
-        if matches!(session.status, ImportSessionStatus::Refused(_)) {
-            report.sessions_refused += 1;
+        if matches!(
+            session.status,
+            ImportSessionStatus::Refused(_) | ImportSessionStatus::Excluded
+        ) {
+            if matches!(session.status, ImportSessionStatus::Refused(_)) {
+                report.sessions_refused += 1;
+            }
             continue;
         }
         let identity = session

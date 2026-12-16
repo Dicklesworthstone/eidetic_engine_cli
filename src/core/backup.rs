@@ -1580,6 +1580,15 @@ struct BackupCassEvidenceChunk {
     evidence_spans: Vec<BackupCassEvidenceRecord>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BackupCassSessionExclusionChunk {
+    schema: String,
+    captured_at: String,
+    chunk_index: u32,
+    session_exclusions: Vec<crate::db::StoredSessionExclusion>,
+}
+
 /// Durable local work history; always captured, regardless of cache flags.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2268,6 +2277,7 @@ fn derived_array_fields(kind: &str) -> &'static [(&'static str, &'static str)] {
     match kind {
         "cass_sessions" => &[("sessions", "/sessions")],
         "cass_evidence_spans" => &[("evidence_spans", "/evidenceSpans")],
+        "cass_session_exclusions" => &[("session_exclusions", "/sessionExclusions")],
         "audit_history" => &[("audit_log", "/rows")],
         "maintenance_history" => &[
             ("debt_snapshots", "/rows/debtSnapshots"),
@@ -4926,7 +4936,8 @@ fn restore_cass_assets(
 ) -> Result<(u32, u32), DomainError> {
     let session_assets = restored_cass_chunks(restored_derived, "cass_sessions");
     let evidence_assets = restored_cass_chunks(restored_derived, "cass_evidence_spans");
-    if session_assets.is_empty() && evidence_assets.is_empty() {
+    let exclusion_assets = restored_cass_chunks(restored_derived, "cass_session_exclusions");
+    if session_assets.is_empty() && evidence_assets.is_empty() && exclusion_assets.is_empty() {
         return Ok((0, 0));
     }
 
@@ -4953,11 +4964,39 @@ fn restore_cass_assets(
         })?;
 
     // Consume each authenticated chunk before opening the next one. Keep the
-    // writer fence across both families: a late bad file or row must also
-    // roll back sessions and evidence inserted from earlier chunks.
+    // writer fence across all three families: a late bad file or row must also
+    // roll back exclusions, sessions, and evidence inserted from earlier chunks.
     connection
         .with_transaction_error(|| -> Result<_, CassRestoreError> {
+            let mut active_excluded_sessions = std::collections::BTreeSet::new();
+            let mut active_excluded_source_hashes = std::collections::BTreeSet::new();
+            for (index, asset) in exclusion_assets.into_iter().enumerate() {
+                let chunk: BackupCassSessionExclusionChunk =
+                    serde_json::from_value(read_restored_derived_json(asset)?)
+                        .map_err(|error| malformed_cass_recovery_asset(asset, error))?;
+                if chunk.schema != "ee.backup.derived.cass_session_exclusions.v1"
+                    || usize::try_from(chunk.chunk_index).ok() != Some(index)
+                {
+                    return Err(unsupported_cass_recovery_asset(asset).into());
+                }
+                for mut record in chunk.session_exclusions {
+                    let workspace_id = remap_restored_workspace_id(
+                        &workspaces,
+                        Some(&record.workspace_id),
+                        "CASS session exclusion",
+                    )?
+                    .ok_or_else(|| unsupported_cass_recovery_asset(asset))?;
+                    record.workspace_id = workspace_id;
+                    if record.is_excluded() {
+                        active_excluded_sessions.insert(record.session_id.clone());
+                        active_excluded_source_hashes.insert(record.source_identity_hash.clone());
+                    }
+                    connection.insert_session_exclusion_for_recovery(&record)?;
+                }
+            }
+
             let mut sessions = 0_u32;
+            let mut excluded_session_ids = active_excluded_sessions;
             for (index, asset) in session_assets.into_iter().enumerate() {
                 let chunk: BackupCassSessionChunk =
                     serde_json::from_value(read_restored_derived_json(asset)?)
@@ -4975,7 +5014,12 @@ fn restore_cass_assets(
                         "CASS session",
                     )?
                     .ok_or_else(|| unsupported_cass_recovery_asset(asset))?;
-                    connection.insert_session_for_recovery(&record.into_restored(workspace_id))?;
+                    let restored = record.into_restored(workspace_id);
+                    let source_hash = crate::db::stored_session_source_identity_hash(&restored);
+                    if active_excluded_source_hashes.contains(&source_hash) {
+                        excluded_session_ids.insert(restored.id.clone());
+                    }
+                    connection.insert_session_for_recovery(&restored)?;
                     sessions = sessions.saturating_add(1);
                 }
             }
@@ -4997,8 +5041,21 @@ fn restore_cass_assets(
                         "CASS evidence span",
                     )?
                     .ok_or_else(|| unsupported_cass_recovery_asset(asset))?;
-                    connection
-                        .insert_evidence_span_for_recovery(&record.into_restored(workspace_id))?;
+                    let restored = record.into_restored(workspace_id);
+                    // Refuse any archive attempting to smuggle admitted CASS spans
+                    // under an actively excluded session identity.
+                    if excluded_session_ids.contains(&restored.session_id)
+                        && restored.producer_kind == "cass_import"
+                        && (restored.search_eligibility == "admitted"
+                            || restored.pack_eligibility == "admitted")
+                    {
+                        return Err(DomainError::Import {
+                            message: "Restored archive contains admitted CASS evidence for a durably excluded session; recovery aborted.".to_owned(),
+                            repair: Some("Inspect the archive and ensure durably excluded sessions do not carry admitted CASS spans.".to_owned()),
+                        }
+                        .into());
+                    }
+                    connection.insert_evidence_span_for_recovery(&restored)?;
                     evidence = evidence.saturating_add(1);
                 }
             }
@@ -13125,6 +13182,55 @@ fn collect_cass_payloads(
         }
     }
     payloads.extend(evidence_payloads);
+
+    let exclusions = match connection.list_session_exclusions(workspace_id) {
+        Ok(rows) => rows,
+        Err(error) => {
+            degraded.push(required_backup_rows_unreadable("session_exclusions", error));
+            return None;
+        }
+    };
+    for (index, chunk) in exclusions.chunks(CASS_BACKUP_CHUNK_ROWS).enumerate() {
+        let chunk = BackupCassSessionExclusionChunk {
+            schema: "ee.backup.derived.cass_session_exclusions.v1".to_owned(),
+            captured_at: captured_at.to_owned(),
+            chunk_index: u32::try_from(index).unwrap_or(u32::MAX),
+            session_exclusions: chunk
+                .iter()
+                .map(|row| {
+                    let mut record = row.clone();
+                    record.reason = redact_content(&record.reason, redaction_level);
+                    record.actor = record
+                        .actor
+                        .as_deref()
+                        .map(|text| redact_content(text, redaction_level));
+                    record.restored_actor = record
+                        .restored_actor
+                        .as_deref()
+                        .map(|text| redact_content(text, redaction_level));
+                    record.restored_reason = record
+                        .restored_reason
+                        .as_deref()
+                        .map(|text| redact_content(text, redaction_level));
+                    record
+                })
+                .collect(),
+        };
+        match serialized_payload_bytes(&chunk) {
+            Ok(bytes) => payloads.push(derived_payload(
+                format!("derived/cass/session-exclusions-{index:04}.json"),
+                "cass_session_exclusions",
+                captured_at,
+                None,
+                bytes,
+            )),
+            Err(error) => {
+                degraded.push(required_backup_rows_unreadable("session_exclusions", error));
+                return None;
+            }
+        }
+    }
+
     Some(admission)
 }
 

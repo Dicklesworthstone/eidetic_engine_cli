@@ -7,8 +7,15 @@ use super::{
     generate_audit_id, stored_evidence_security_state_hash,
 };
 
+#[path = "evidence_session_exclusion.rs"]
+mod exclusion;
 #[path = "evidence_session_withdrawal.rs"]
 mod session;
+
+pub(crate) use exclusion::WorkspaceSessionExclusionSet;
+pub use exclusion::{
+    StoredSessionExclusion, cass_session_source_identity_hash, stored_session_source_identity_hash,
+};
 
 /// Metadata from the exact source snapshot used for a withdrawal decision.
 #[derive(Debug)]
@@ -30,6 +37,7 @@ pub(crate) enum CassEvidenceWithdrawalError {
     UnsupportedProducer,
     InvalidMetadata,
     InvalidReason,
+    UnauthorizedRestore,
 }
 
 impl From<DbError> for CassEvidenceWithdrawalError {

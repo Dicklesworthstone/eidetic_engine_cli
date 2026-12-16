@@ -52,6 +52,7 @@ struct Checkpoint {
 
 pub(super) struct RefreshReport {
     pub changed: bool,
+    pub excluded: bool,
     pub added_lines: Vec<u32>,
     pub index_job_id: Option<String>,
     /// Admission of the added spans, by policy reason.
@@ -68,6 +69,15 @@ pub(super) fn reconcile_session_publication(
     session_id: &str,
 ) -> Result<Option<String>, DbError> {
     with_import_session_transaction(connection, || {
+        if connection.is_cass_session_excluded(workspace_id, session_id, None)? {
+            return Ok(None);
+        }
+        let Some(stored) = connection.get_session(session_id)? else {
+            return Err(refusal("cass_refresh_session_missing"));
+        };
+        if connection.is_stored_session_excluded(workspace_id, &stored)? {
+            return Ok(None);
+        }
         let job_id = committed_session_publication_id(connection, workspace_id, session_id)?;
         // A missing derived queue row is repairable from this durable identity.
         // Never change the evidence, checkpoint, or a live publisher's lease.
@@ -132,11 +142,30 @@ pub(super) fn refresh_session_with_source_key_and_batch_rows(
     max_batch_rows: usize,
 ) -> Result<RefreshReport, DbError> {
     with_import_session_transaction(connection, || {
+        let source_hash = crate::db::cass_session_source_identity_hash(&discovered.source_path);
+        if connection.is_cass_session_excluded(workspace_id, session_id, Some(&source_hash))? {
+            return Ok(RefreshReport {
+                changed: false,
+                excluded: true,
+                added_lines: Vec::new(),
+                index_job_id: None,
+                admission: EvidenceAdmissionTally::default(),
+            });
+        }
         let stored = connection
             .get_session(session_id)?
             .ok_or_else(|| refusal("cass_refresh_session_missing"))?;
         if stored.workspace_id != workspace_id || stored.cass_session_id != discovered.source_path {
             return Err(refusal("cass_refresh_scope_mismatch"));
+        }
+        if connection.is_stored_session_excluded(workspace_id, &stored)? {
+            return Ok(RefreshReport {
+                changed: false,
+                excluded: true,
+                added_lines: Vec::new(),
+                index_job_id: None,
+                admission: EvidenceAdmissionTally::default(),
+            });
         }
 
         // Keep the raw-reference order for the existing checkpoint contract and
@@ -267,6 +296,7 @@ pub(super) fn refresh_session_with_source_key_and_batch_rows(
                 pending_job(connection, workspace_id, session_id, &previous_job, true)?;
             return Ok(RefreshReport {
                 changed: false,
+                excluded: false,
                 added_lines: Vec::new(),
                 index_job_id,
                 admission: EvidenceAdmissionTally::default(),
@@ -338,6 +368,7 @@ pub(super) fn refresh_session_with_source_key_and_batch_rows(
         added_lines.sort_unstable();
         Ok(RefreshReport {
             changed: true,
+            excluded: false,
             added_lines,
             index_job_id: Some(job_id),
             admission,
