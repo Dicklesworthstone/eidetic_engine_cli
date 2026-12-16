@@ -2172,6 +2172,19 @@ mod tests {
         let mut changed = plan.clone();
         changed.workspaces[1].shard_id = None;
         refused(&changed);
+        let mut changed = plan.clone();
+        changed.workspaces.truncate(1);
+        changed.expected_audit_rows.truncate(2);
+        refused(&changed);
+        let mut changed = plan.clone();
+        changed.workspaces[1].row_counts_by_table.clear();
+        refused(&changed);
+        let mut changed = plan.clone();
+        changed.workspaces[1].workspace_root = root.join("other");
+        refused(&changed);
+        let mut changed = plan.clone();
+        changed.catalog_schema_version += 1;
+        refused(&changed);
         assert_eq!(
             blake3_file_hash(&source).map_err(|e| e.to_string())?.0,
             plan.source_database_hash.ok_or("missing source digest")?

@@ -7937,6 +7937,69 @@ mod tests {
     }
 
     #[test]
+    fn doctor_pending_schema_never_recommends_writes_over_a_damaged_page() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let root = temp.path().canonicalize().map_err(|e| e.to_string())?;
+        let source = root.join("pending.db");
+        let conn = DbConnection::open_file(&source).map_err(|e| e.to_string())?;
+        for sql in [
+            "CREATE TABLE probe (id INTEGER PRIMARY KEY, value TEXT)",
+            "CREATE INDEX probe_value ON probe(value)",
+            "INSERT INTO probe VALUES (1, 'control')",
+        ] {
+            conn.execute_raw(sql).map_err(|e| e.to_string())?;
+        }
+        let page = conn
+            .query(
+                "SELECT rootpage FROM sqlite_master WHERE name = 'probe_value'",
+                &[],
+            )
+            .map_err(|e| e.to_string())?
+            .first()
+            .and_then(|row| row.get(0))
+            .and_then(|value| value.as_i64())
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|page| *page > 1)
+            .ok_or("missing secondary index page")?;
+        let size = usize::try_from(conn.page_size().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        conn.wal_checkpoint(crate::db::WalCheckpointMode::Truncate)
+            .map_err(|e| e.to_string())?;
+        drop(conn);
+        let mut image = std::fs::read(source).map_err(|e| e.to_string())?;
+        for damaged in [false, true] {
+            let workspace = root.join(if damaged { "damaged" } else { "healthy" });
+            let store = workspace.join(".ee");
+            std::fs::create_dir_all(&store).map_err(|e| e.to_string())?;
+            if damaged {
+                let offset = (page - 1) * size;
+                assert!(matches!(image[offset], 2 | 10));
+                image[offset] = 0xff;
+            }
+            let path = store.join("ee.db");
+            std::fs::write(&path, &image).map_err(|e| e.to_string())?;
+            let check = check_database(Some(&workspace));
+            if damaged {
+                assert_eq!(check.error_code, Some(error_codes::DATABASE_CORRUPTED));
+                assert!(check.message.contains("quick_check"));
+                let plan = DoctorReport::gather_for_workspace(&workspace).to_fix_plan();
+                assert!(plan.steps.iter().any(|step| {
+                    step.subsystem == "database" && step.fix_finding == Some("database_corrupted")
+                }));
+                assert!(!plan.steps.iter().any(|step| {
+                    step.command.contains("ee init")
+                        || step.command.contains("ee index rebuild")
+                        || step.command.contains("ee migrate run")
+                }));
+            } else {
+                assert_eq!(check.error_code, Some(error_codes::MIGRATION_REQUIRED));
+            }
+            assert_eq!(std::fs::read(path).map_err(|e| e.to_string())?, image);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn doctor_non_regular_store_blocks_dependent_probes() -> TestResult {
         let root = tempfile::tempdir().map_err(|error| error.to_string())?;
         let workspace = root.path();

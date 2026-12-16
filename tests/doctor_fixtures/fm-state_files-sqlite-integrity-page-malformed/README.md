@@ -17,7 +17,9 @@ Label: **GUIDANCE-ONLY**
    The store header, schema and workspace row remain readable.
 2. `assert.sh` requires `EE_DOCTOR_FIXTURE_RUN_EE=1`. It confirms that SQLite
    detects corruption and that Doctor reports `blocked` and `EE-E202`.
-3. `ee doctor --fix` must exit 6 and record one manual `database_corrupted`
+3. Both `ee migrate shard-fanout --dry-run` and apply must refuse the
+   damaged source before creating a rollback image, catalog or shard.
+4. `ee doctor --fix` must exit 6 and record one manual `database_corrupted`
    finding. The workspace content digest and SQLite diagnosis must remain
    unchanged and no index rebuild may be scheduled.
 

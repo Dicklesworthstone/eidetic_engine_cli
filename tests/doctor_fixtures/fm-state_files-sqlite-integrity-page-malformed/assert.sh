@@ -34,6 +34,25 @@ jq -es '
 ' "$base/guidance-before.json" >/dev/null
 # A real repair would request an index rebuild; guidance must not.
 test ! -e "$target/.ee/index-rebuild-request.json"
+# An intact header, workspace registry and row counts cannot authorize
+# copying a store whose secondary index has failed the structural check.
+for mode in preview apply; do
+    args=(migrate shard-fanout --workspace "$target" --shards-dir "$base/copies/shards" --json)
+    if [ "$mode" = preview ]; then
+        args+=(--dry-run)
+    fi
+    rc=0
+    "$ee_bin" "${args[@]}" > "$base/migrate-$mode.json" || rc=$?
+    test "$rc" -eq 3
+    jq -es '
+        length == 1 and (.[0] |
+            .schema == "ee.error.v2" and .error.code == "storage" and
+            (.error.message | contains("EE-E202") and contains("quick_check")) and
+            (.error.message | contains("idx_memories_kind") | not))
+    ' "$base/migrate-$mode.json" >/dev/null
+    test ! -e "$base/copies"
+    test ! -e "$target/.ee/.pre-shard-fanout.db"
+done
 doctor_fixture_assert_guidance_only "$FM" "database_corrupted" "database" "EE-E202" \
     ".ee/index-rebuild-request.json"
 jq -es '
