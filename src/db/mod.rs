@@ -2678,6 +2678,14 @@ pub(crate) fn unreadable_database_file(database_path: &Path) -> Option<(ErrorCod
             ),
         ));
     }
+    // SQLite can leave the header count unset or stale. Even in that case
+    // a standalone database image must consist of whole pages.
+    if !len.is_multiple_of(u64::from(page_size)) {
+        return Some((
+            error_codes::DATABASE_CORRUPTED,
+            format!("the database ends in a partial page ({len} bytes, page size {page_size})"),
+        ));
+    }
     // A partial write may be transient. Leave the store intact and do not
     // infer corruption or recommend a reset from an inconsistent sidecar.
     for suffix in ["-wal", "-shm", "-journal"] {

@@ -470,7 +470,11 @@ impl DoctorReport {
         let fanout = if shard_fanout_enabled_from_env_value(
             read_env_var(EnvVar::ShardFanoutEnabled).as_deref(),
         ) {
-            bound_probe("shard_fanout", blocked, check_shard_fanout)
+            bound_probe(
+                "shard_fanout",
+                blocked.or(database.error_code),
+                check_shard_fanout,
+            )
         } else {
             CheckResult::ok(
                 "shard_fanout",
@@ -4472,15 +4476,9 @@ fn check_shard_fanout(workspace_path: Option<&Path>) -> CheckResult {
     if report.degraded.first().is_some_and(|reason| {
         reason.code == crate::db::shard::SHARD_FANOUT_ROUTING_UNSUPPORTED_CODE
     }) {
-        let matches = source.as_deref().and_then(|source| {
-            let target = report.shard_path.as_deref()?;
-            if unreadable_database_file(&report.catalog_path).is_some()
-                || unreadable_database_file(target).is_some()
-            {
-                return None;
-            }
-            crate::db::migrate::shard_copy_matches_receipt(&report, source)
-        });
+        let matches = source
+            .as_deref()
+            .and_then(|source| crate::db::migrate::shard_copy_matches_receipt(&report, source));
         match matches {
             Some(false) => {
                 check.error_code = Some(error_codes::SHARD_COPY_DRIFT);
@@ -8980,11 +8978,16 @@ mod tests {
     fn integrity_diagnostics_preserve_damaged_custom_databases_before_open() -> TestResult {
         let mut invalid_page = [0_u8; 512];
         invalid_page[..16].copy_from_slice(b"SQLite format 3\0");
+        let mut partial = [0_u8; 1024];
+        partial[..16].copy_from_slice(b"SQLite format 3\0");
+        partial[16..18].copy_from_slice(&512_u16.to_be_bytes());
         for bytes in [
             &b""[..],
             &b"SQLite format 3"[..],
             &[0xa5; 100][..],
             &invalid_page[..],
+            &partial[..100],
+            &partial[..1023],
         ] {
             let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
             let path = temp.path().join("recovery.db");

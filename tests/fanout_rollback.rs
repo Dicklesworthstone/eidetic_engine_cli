@@ -402,6 +402,7 @@ fn damaged_migration_input_does_not_acquire_a_lock_or_create_sidecars() -> TestR
     for (bytes, wal, reason) in [
         (&[][..], false, "EE-E206"),
         (&page[..99], false, "EE-E202"),
+        (&page[..4095], false, "EE-E202"),
         (&page[..], true, "EE-E207"),
     ] {
         let temp = temp_root("ee-shard-invalid-source")?;

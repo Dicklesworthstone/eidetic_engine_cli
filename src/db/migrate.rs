@@ -1038,7 +1038,7 @@ fn completed_shard_hashes(
     source_path: &Path,
 ) -> Result<Option<(String, String)>, DomainError> {
     let sql = format!(
-        "SELECT target_database_hash, migration_state, shard_path, source_database_path, source_database_hash, shard_id, catalog_schema_version, rollback_available, last_verified_hashes, preserved_source_path, workspace_registry_mirror, shard_generation FROM {} WHERE workspace_id = ?1",
+        "SELECT target_database_hash, migration_state, shard_path, source_database_path, source_database_hash, shard_id, catalog_schema_version, rollback_available, last_verified_hashes, preserved_source_path, workspace_registry_mirror, shard_generation FROM {} WHERE workspace_id = ?1 LIMIT 2",
         sqlite_identifier(CATALOG_TABLE)
     );
     let rows = catalog
@@ -1102,6 +1102,11 @@ pub(crate) fn shard_copy_matches_receipt(
 
     let shard_path = report.shard_path.as_deref()?;
     let catalog_path = &report.catalog_path;
+    if super::unreadable_database_file(catalog_path).is_some()
+        || super::unreadable_database_file(shard_path).is_some()
+    {
+        return None;
+    }
     let (catalog, catalog_meta) = open_copy_probe(catalog_path, CATALOG_LIMIT)?;
     let (target, target_meta) = open_copy_probe(shard_path, SHARD_LIMIT)?;
     let mut builder = tempfile::Builder::new();
@@ -1119,6 +1124,9 @@ pub(crate) fn shard_copy_matches_receipt(
     }
     drop(output);
     let db = DbConnection::open_file_read_only(snapshot).ok()?;
+    if !source_user_tables(&db).ok()?.contains(CATALOG_TABLE) {
+        return None;
+    }
     let (_, expected) = completed_shard_hashes(
         &db,
         report.workspace_id.as_deref()?,
