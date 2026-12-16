@@ -576,7 +576,18 @@ fn doctor_fixtures_pinned_gaps_are_never_coverage() {
 #[cfg(unix)]
 #[test]
 fn doctor_fixtures_preserve_a_newer_index_beside_an_older_wal() {
-    let fixture = fixture_root().join("fm-state_files-sqlite-wal-shm-sidecar-drift");
+    run_cli_fixture("fm-state_files-sqlite-wal-shm-sidecar-drift");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_fixtures_shard_preview_distinguishes_content_drift_from_routing() {
+    run_cli_fixture("fm-schema_migrations-shard-fanout-catalog-hash-mismatch");
+}
+
+#[cfg(unix)]
+fn run_cli_fixture(id: &str) {
+    let fixture = fixture_root().join(id);
     let scratch = tempfile::tempdir().expect("fixture scratch");
     let root = scratch
         .path()
@@ -593,10 +604,10 @@ fn doctor_fixtures_preserve_a_newer_index_beside_an_older_wal() {
             .env("EE_DOCTOR_FIXTURE_BINARY", env!("CARGO_BIN_EXE_ee"))
             .env("EE_DOCTOR_FIXTURE_RUN_EE", "1")
             .output()
-            .expect("run WAL fixture");
+            .expect("run Doctor fixture");
         assert!(
             output.status.success(),
-            "{script} exited {}\n{}\n{}",
+            "{id}/{script} exited {}\n{}\n{}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)

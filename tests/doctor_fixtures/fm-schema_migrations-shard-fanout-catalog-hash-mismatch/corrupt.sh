@@ -1,50 +1,65 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tests/doctor_fixtures/lib.sh
 . "$SCRIPT_DIR/../lib.sh"
+. "$SCRIPT_DIR/../../../scripts/lib/e2e_tmproot.sh"
 
-# NOT-DETECTED, PINNED GAP (bd-2oh15 c9863): a REAL shard fan-out migration
-# writes catalog.db and the workspace shard; one memory row in the shard is then
-# changed. The catalog's recorded hashes no longer describe the shard, but no
-# detector computes or compares them (last_verified_hashes is always None), so
-# doctor keeps reporting shard fan-out ok. A byte copy of the migrated shard is
-# kept in the baseline.
+# Pin the difference between Doctor's routing warning and the migration
+# planner's content check. Compare the same copy before and after one edit.
 FM="fm-schema_migrations-shard-fanout-catalog-hash-mismatch"
+trap 'printf "%s setup failed at line %s\n" "$FM" "$LINENO" >&2' ERR
 target="$(doctor_fixture_target)"
 ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
 command -v "$ee_bin" >/dev/null
-command -v sqlite3 >/dev/null
-export EE_EMBED_DOWNLOAD="${EE_EMBED_DOWNLOAD:-off}"
 doctor_fixture_prepare_target "$target"
-doctor_fixture_healthy_store "$FM" "$target" "$ee_bin"
 base="$target/.fixture_baseline"
+ee_isolate_data_dirs "$base"
+export EE_SHARD_FANOUT_ENABLED=0
+doctor_fixture_healthy_store "$FM" "$target" "$ee_bin"
+"$ee_bin" maintenance wal-checkpoint --workspace "$target" --mode truncate --json > "$base/checkpoint.json"
 
 mkdir -p "$base/shard-root/shards"
 printf 'export EE_SHARD_FANOUT_ENABLED=1\nexport EE_SHARDS_DIR=%q\n' "$base/shard-root/shards" > "$base/env.sh"
 # shellcheck disable=SC1091
 . "$base/env.sh"
-# Pass the shard root explicitly: measured at ab83e3f23, `migrate shard-fanout`
-# wrote to the XDG default instead of the exported EE_SHARDS_DIR. doctor reads
-# EE_SHARDS_DIR, so both must name the same root.
-"$ee_bin" migrate shard-fanout --workspace "$target" --shards-dir "$EE_SHARDS_DIR" --json > "$base/shard-migrate.json"
+"$ee_bin" migrate shard-fanout --workspace "$target" --json > "$base/shard-migrate.json"
 jq -e --arg root "$EE_SHARDS_DIR" '
     .schema == "ee.response.v2" and .success == true and
-    .data.apply.outcome == "applied" and .data.apply.shardRoot == $root
+    .data.apply.outcome == "applied" and .data.apply.shardRoot == $root and
+    .data.apply.routingMode == "legacy" and .data.apply.catalogRowsWritten == 1 and
+    (.data.apply.workspaces | length == 1)
 ' "$base/shard-migrate.json" >/dev/null
 catalog="$base/shard-root/catalog.db"
-shard="$(find "$EE_SHARDS_DIR" -maxdepth 1 -type f -name '*.db' | head -n 1)"
+shard="$(jq -er '.data.apply.workspaces[0].shardPath' "$base/shard-migrate.json")"
 test -f "$catalog"
-test -n "$shard"
+[[ "${shard%/*}" == "$EE_SHARDS_DIR" && -f "$shard" && ! -L "$shard" ]]
 printf '%s\n' "${shard#"$target/"}" > "$base/shard-path"
-sqlite3 "$catalog" "SELECT shard_id, source_database_hash, target_database_hash, last_verified_hashes FROM shard_fanout_catalog;" \
-    > "$base/catalog-row.before"
+"$ee_bin" migrate shard-fanout --workspace "$target" --dry-run --json > "$base/plan-before.json"
+jq -e '.success and .data.dryRun and .data.plan.blockers == []' "$base/plan-before.json" >/dev/null
+"$ee_bin" doctor --workspace "$target" --full --json > "$base/doctor-before.json"
+doctor_fixture_sha256 "$catalog" > "$base/catalog.before"
 cp -p "$shard" "$base/shard.migrated.db"
-sqlite3 "$shard" "UPDATE memories SET content = content || ' [tampered after migration]' WHERE rowid = (SELECT MIN(rowid) FROM memories);"
+python3 -BI - "$shard" <<'PY'
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+
+with closing(sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=rw", uri=True)) as db:
+    with db:
+        changed = db.execute(
+            "UPDATE memories SET content = content || ' [tampered after migration]' "
+            "WHERE rowid = (SELECT MIN(rowid) FROM memories)"
+        )
+        if changed.rowcount != 1:
+            raise SystemExit("expected exactly one changed memory")
+PY
 
 doctor_fixture_corrupt "$FM" "P0" "schema_migrations"
 if [ "$(doctor_fixture_sha256 "$shard")" = "$(doctor_fixture_sha256 "$base/shard.migrated.db")" ]; then
     printf 'shard fixture: the shard bytes did not change after the tamper\n' >&2
     exit 1
 fi
-printf 'real mismatch confirmed: shard changed after migration; catalog row unchanged\n' >&2
+printf 'changed one memory in the isolated shard\n' >&2

@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tests/doctor_fixtures/lib.sh
 . "$SCRIPT_DIR/../lib.sh"
+. "$SCRIPT_DIR/../../../scripts/lib/e2e_tmproot.sh"
 FM="fm-schema_migrations-shard-fanout-catalog-hash-mismatch"
+trap 'printf "%s assertion failed at line %s\n" "$FM" "$LINENO" >&2' ERR
 if [ "${EE_DOCTOR_FIXTURE_RUN_EE:-0}" != "1" ]; then
     printf '%s assertion requires EE_DOCTOR_FIXTURE_RUN_EE=1; marker-only checks are insufficient\n' "$FM" >&2
     exit 2
@@ -12,18 +15,31 @@ target="$(doctor_fixture_target)"
 ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
 base="$target/.fixture_baseline"
 test -f "$(doctor_fixture_marker_dir "$target")/$FM.json"
+ee_isolate_data_dirs "$base"
 # shellcheck disable=SC1091
 . "$base/env.sh"
 shard="$target/$(cat "$base/shard-path")"
 
-# Independent witness: the shard no longer matches what the migration wrote,
-# while the catalog row that records its hashes is unchanged.
+# Compare the content separately from the catalog and the routing posture.
 test "$(doctor_fixture_sha256 "$shard")" != "$(doctor_fixture_sha256 "$base/shard.migrated.db")"
-sqlite3 "$base/shard-root/catalog.db" \
-    "SELECT shard_id, source_database_hash, target_database_hash, last_verified_hashes FROM shard_fanout_catalog;" \
-    > "$base/catalog-row.assert"
-cmp "$base/catalog-row.before" "$base/catalog-row.assert"
-# Pinned: the shard_fanout check stays ok in the full report.
+before="$(doctor_fixture_sha256 "$shard")"
+test "$(doctor_fixture_sha256 "$base/shard-root/catalog.db")" = "$(cat "$base/catalog.before")"
 "$ee_bin" doctor --workspace "$target" --full --json > "$base/doctor-full-assert.json"
-jq -e 'any(.. | objects | select(.name? == "shard_fanout"); .severity == "ok")' "$base/doctor-full-assert.json" >/dev/null
+jq -es '
+    map([.data.checks[] | select(.name == "shard_fanout")]) |
+    length == 2 and .[0] == .[1] and (.[0] | length == 1) and
+    (.[0][0] | .tier == "advisory" and .severity == "warning" and
+        .repair == "ee migrate shard-fanout --workspace . --dry-run --json")
+' "$base/doctor-before.json" "$base/doctor-full-assert.json" >/dev/null
+# Exercise the suggested preview without executing text from the response.
+"$ee_bin" migrate shard-fanout --workspace "$target" --dry-run --json > "$base/plan-after.json"
+jq -e --arg shard "$shard" '
+    .success and .data.dryRun and
+    (.data.plan | .routingModeAfterApply == "legacy" and
+        [.blockers[].code] == ["shard_fanout_target_hash_mismatch"] and
+        any(.workspaces[]; .shardPath == $shard and
+            [.blockers[].code] == ["shard_fanout_target_hash_mismatch"]))
+' "$base/plan-after.json" >/dev/null
 doctor_fixture_assert_pinned_gap "$FM" "$(cat "$base/shard-path")"
+test "$(doctor_fixture_sha256 "$shard")" = "$before"
+test "$(doctor_fixture_sha256 "$base/shard-root/catalog.db")" = "$(cat "$base/catalog.before")"

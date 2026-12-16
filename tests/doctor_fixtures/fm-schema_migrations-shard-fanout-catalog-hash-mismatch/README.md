@@ -9,32 +9,26 @@
 
 ## Round-trip contract
 
-Per `bd-2oh15`, the fixture lifecycle is:
-
-1. `corrupt.sh` builds an isolated corrupt workspace at
-   `$EE_DOCTOR_FIXTURE_TARGET` and writes the marker
-   `.ee/doctor-fixtures/fm-schema_migrations-shard-fanout-catalog-hash-mismatch.json`, plus a baseline
-   `.fixture_baseline/before.sha256`.
-2. `assert.sh` requires `EE_DOCTOR_FIXTURE_RUN_EE=1` and a binary in
-   `EE_DOCTOR_FIXTURE_BINARY` (it exits 2 without them). It checks the
-   independent witness named in the spec's Oracle, then runs
-   `doctor_fixture_assert_pinned_gap` in `lib.sh`: `ee doctor` must report the
-   workspace healthy, an unscoped `ee doctor --fix` must take 0 actions, and
-   the damaged shard file must be byte-identical afterwards. No undo step runs
-   because nothing is written.
-
-The shell scripts intentionally NEVER invoke Cargo and NEVER
-delete files. Recovery, including the post-undo step, runs
-through the read-only `corrupt` -> `marker write` -> `doctor`
--> `undo` sequence so an operator can audit every intermediate
-state on disk.
+1. `corrupt.sh` creates a private workspace, checkpoints its source and
+   copies one workspace to a shard. It records the catalog digest, the
+   intact shard, a clean migration preview and the full Doctor report in
+   `.fixture_baseline`. It then changes one memory in the copy using Python's
+   SQLite module.
+2. With `EE_DOCTOR_FIXTURE_RUN_EE=1` and `EE_DOCTOR_FIXTURE_BINARY` set,
+   `assert.sh` checks that Doctor gives the same routing warning before and
+   after the edit. It runs the suggested migration preview and requires
+   `shard_fanout_target_hash_mismatch` for the affected workspace.
+3. The default Doctor report must still show healthy core checks. An
+   unscoped `ee doctor --fix` must take zero actions. The fixture verifies
+   that both the damaged shard and the catalog retain their original bytes
+   throughout diagnosis. No undo step is needed.
 
 ## Wiring status
 
-Label: **NOT-DETECTED** (pinned gap; NOT coverage; repair spec and
-`manifest.json`). Doctor reports this damage as healthy, so `ee doctor --fix`
-dispatches nothing for it. A passing run means the gap is still there; when a
-detector lands the fixture goes red on purpose and is relabelled.
+**NOT-DETECTED** remains the Doctor label in the repair spec and manifest.
+The routing advisory also appears on an intact copy. Only the migration
+planner distinguishes the damaged copy. When Doctor detects the difference
+directly, update the fixture and label together.
 There is no per-FM fix: `ee doctor --fix --only <id>` is a usage error,
 because `--fix` declares a conflict with `--only`.
 `scripts/verify-undo.sh` runs this fixture with `EE_DOCTOR_FIXTURE_RUN_EE=1`

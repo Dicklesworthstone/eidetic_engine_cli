@@ -32,10 +32,10 @@ Labels, fields and the coverage rule are defined in
 
 - **Label:** NOT-DETECTED (pinned gap; NOT coverage)
 - **Severity:** P0. Scored P0 as `pop-shard-content_drift`.
-- **Detector:** None. The catalog's `last_verified_hashes` is never computed or compared, so the `shard_fanout` check stays `ok` in `doctor --full`.
-- **Real trigger:** A real `ee migrate shard-fanout --shards-dir <root>/shards` with `EE_SHARD_FANOUT_ENABLED=1` writes `catalog.db` and the workspace shard. SQL then appends text to one row of `memories` in the shard. The migrated shard is kept as `.fixture_baseline/shard.migrated.db`. The flag is passed explicitly because `migrate shard-fanout` ignores an exported `EE_SHARDS_DIR` (bd-qxc0b), while doctor reads it.
-- **Repair:** None. Doctor finds nothing, so `--fix` dispatches nothing.
-- **Undo:** Not applicable. The harness asserts the shard is unchanged by `--fix`.
-- **Oracle:** `doctor_fixture_assert_pinned_gap` on the shard file. The witness: the shard digest differs from `shard.migrated.db` while the catalog row is byte-identical to the one recorded before the tamper, and `shard_fanout` has severity `ok`.
-- **Negative control:** `doctor_fixture_healthy_store` asserts the store is healthy before the migration, and `corrupt.sh` fails if the tamper leaves the shard bytes unchanged.
-- **Pinned sha:** 9188a0661, measured on the ab83e3f23 release binary.
+- **Detector:** Doctor gives the same advisory warning for intact and altered shard copies because routing remains disabled. Its suggested `ee migrate shard-fanout --workspace . --dry-run --json` compares the copy to the catalog and reports `shard_fanout_target_hash_mismatch` on drift.
+- **Real trigger:** Checkpoint a synthetic source, copy it with `ee migrate shard-fanout` under a private `EE_SHARDS_DIR`, then append text to exactly one memory in the shard.
+- **Repair:** Preserve both copies and inspect the difference. Doctor leaves the shard alone.
+- **Undo:** No repair runs. The fixture compares the shard and catalog digests after inspection and `--fix`.
+- **Oracle:** `doctor_fixture_assert_pinned_gap` verifies healthy core checks and zero fixes. Only the migration preview identifies the hash mismatch, both on the plan and on the affected workspace.
+- **Negative control:** Before the edit the preview has zero blockers. The fixture requires a changed shard digest and an unchanged catalog digest.
+- **Pinned sha:** c8a99109e for the migration contract. The original observation at 9188a0661 used the older routing check.
