@@ -29,6 +29,8 @@ BASELINE = "tests/fixtures/ee_shell_spawn_isolation_baseline.tsv"
 
 SPAWN_PATTERNS = (
     re.compile(r"\$\{?EE_BIN(?:ARY|_RESOLVED|_ABS)?\b"),
+    # The reality-check drivers pass the binary to a Python heredoc.
+    re.compile(r"(?m)^[ \t]*(?:exec[ \t]+)?python3[ \t]+[^\n]*\$\{?EE_BIN_ARG\b"),
     re.compile(r"\bharness_(?:init|ee(?:_with_env|_expect_error|_timed)?)\b"),
     re.compile(r"\bepic_setup\b"),
     re.compile(r"\brun_capture\b"),
@@ -62,9 +64,15 @@ CAPTURE = re.compile(
 CALL_TOKEN = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.|(?<!\S)\#.*|[<>]&|&>>?|&&|\|\||[;&|]""")
 CONDITION_CALL = re.compile(r"^(?:if|elif|while|until)\s+(?:!\s+)?(\w+)(?=[\s;]|$)")
 CASE_CALL = re.compile(r"^[\w.*?|/-]+\)\s+(\w+)(?:\s+[^;&|]*)?\s*;;(?:\s*#.*)?$")
+# One assignment can contain quoted spaces, escaped separators or an empty
+# value. Read the whole word so NOTE="example HOME=here" never sets HOME.
+ASSIGNMENT = re.compile(r"""([A-Za-z_]\w*)=((?:[^\s'"\\;&|]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")*)""")
+STANDALONE = re.compile(
+    rf"(?P<export>export\s+)?(?P<assignments>{ASSIGNMENT.pattern}(?:\s+{ASSIGNMENT.pattern})*)(?:\s+#.*)?"
+)
 SPAWN = re.compile(
     r"""(?:^|\$\(|[;&|]\s*|\b(?:if|then|exec|command|env|e2e_log_command)\s+)"""
-    r"""(?:!\s+)?(?P<assignments>(?:[A-Za-z_]\w*=\S+\s+)*)"""
+    rf"""(?:!\s+)?(?P<assignments>(?:{ASSIGNMENT.pattern}\s+)*)"""
     r"""(?:\$\{env_(?:args|overrides)\[@\]\+\S+\s+)?"""
     r"""["']?(?:\$\{?(?:REAL_EE|LIVE_EE_BIN|EE_BIN(?:ARY|_RESOLVED|_ABS)?)\}?|ee|"""
     r"""harness_ee(?:_with_env|_expect_error|_timed)?|run_ee(?:_json)?(?:_env)?|ee_json|ee_workspace|"""
@@ -193,8 +201,8 @@ def check_commands(
                 loaded.intersection_update(child_loaded)
                 exported.intersection_update(child_exported)
         # Substitutions in a setup argument execute before the helper.
-        spawn = SPAWN.search(line)
-        if spawn and "$(" in line and not ROOTS <= exported:
+        spawns = list(SPAWN.finditer(line))
+        if spawns and "$(" in line and not ROOTS <= exported:
             return "unisolated"
         if source := SOURCE.fullmatch(line):
             path = source[1]
@@ -216,25 +224,26 @@ def check_commands(
                 (command, (*callers, word)) for command in reversed(functions[word])
             )
             continue
-        if match := re.fullmatch(r"(export\s+)?(\w+)=(\S+)(?:\s+#.*)?", line):
-            export, name, value = match.groups()
-            if name in ROOTS:
+        if match := STANDALONE.fullmatch(line):
+            for name, value in ASSIGNMENT.findall(match["assignments"]):
+                if name not in ROOTS:
+                    continue
                 exported.discard(name)
                 if (
-                    export
+                    match["export"]
                     and value.strip("\"'")
                     and not re.search(r"\$\{?(?:HOME|XDG_\w+_HOME)\b", value)
                 ):
                     exported.add(name)
         if word == "unset":
             exported.difference_update(line.split()[1:])
-        if spawn:
+        for spawn in spawns:
             dispatched = True
             if not ROOTS <= exported:
                 return "unisolated"
             # Per-command roots may be intentional fixtures, but prior
             # exports alone cannot establish where the child reads.
-            assigned = set(re.findall(r"(?:^|\s)(\w+)=", spawn["assignments"]))
+            assigned = {name for name, _ in ASSIGNMENT.findall(spawn["assignments"])}
             overrides.update(assigned & (ROOTS | {"EE_DATABASE_PATH", "EE_INDEX_DIR", "XDG_RUNTIME_DIR"}))
     return "isolated" if dispatched else "unresolved"
 
@@ -465,6 +474,10 @@ def self_test() -> int:
         ("redirected pipeline", prepare + "prepare >out 2>&1 | cat\n" + spawn),
         ("quoted argument before background", prepare + "prepare '#tag' &\n" + spawn),
         ("commented inherited export", source + setup + 'export HOME="$HOME" # inherited\n' + spawn),
+        ("inherited path with spaces", source + setup + 'export HOME="$HOME/real state"\n' + spawn),
+        ("later export on same line", source + setup + 'export NOTE=1 HOME="$HOME/real state"\n' + spawn),
+        ("cleared root", source + setup + 'HOME=\n' + spawn),
+        ("early quoted override", 'env HOME="/tmp/shared home" ' + spawn + source + setup + spawn),
         ("expansion on function header", 'run() { echo ${HOME}\nee status\n}\nrun\n' + source + setup + spawn),
         ("piped helper", prepare + "prepare tmp | cat\n" + spawn),
         ("piped reader", reader + "read_pack | cat\n" + source + setup + spawn),
@@ -521,6 +534,10 @@ def self_test() -> int:
         "indirect invocation stays unresolved",
         isolation_status('runner "$EE_BIN"') == "unresolved",
     )
+    driver = 'exec python3 - "$REPO_ROOT" "$EE_BIN_ARG" <<\'PY\'\nrun_probe()\nPY\n'
+    arm("Python binary handoff stays in inventory",
+        spawns_ee(driver) and isolation_status(driver) == "unresolved")
+    arm("a log description alone is not a launch", not spawns_ee('command="resolve ee binary"'))
     for key in ("HOME", "XDG_DATA_HOME", "EE_DATABASE_PATH", "EE_INDEX_DIR"):
         override = f'env {key}="$alternate" '
         arm(f"command override of {key} needs inspection",
@@ -530,6 +547,18 @@ def self_test() -> int:
             == "unresolved")
     arm("unrelated command settings preserve the isolated store",
         isolation_status(source + setup + "env NO_COLOR=1 " + spawn) == "isolated")
+    arm("assignment text in an unrelated value is inert",
+        isolation_status(source + setup + 'env NOTE="safe HOME=test" ' + spawn) == "isolated")
+    arm("standalone quoted export keeps the scratch path",
+        isolation_status(exports.replace("$scratch/HOME", "$scratch/test home") + spawn) == "isolated")
+    for label, prefix in (
+        ("quoted spaces", 'env HOME="/tmp/shared home" '),
+        ("escaped space", "XDG_CONFIG_HOME=/tmp/other\\ dir "),
+        ("empty value", "HOME= "),
+        ("second invocation", "ee status; env EE_INDEX_DIR=/tmp/index "),
+    ):
+        arm(f"command override with {label} needs inspection",
+            isolation_status(source + setup + spawn + prefix + spawn) == "unresolved")
     arm("override cannot mask an earlier unsafe command",
         isolation_status(spawn + source + setup + 'HOME="$alternate" ' + spawn) == "unisolated")
 
