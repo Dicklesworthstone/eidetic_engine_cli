@@ -379,6 +379,7 @@ pub fn apply_shard_fanout_migration(
 
     // A dry-run may be stale. Check *all* targets before creating the
     // rollback image, catalog or first shard, including late conflicts.
+    check_migration_database(&plan.source_database_path)?;
     let mut destinations = inspect_destinations(plan)?;
     if let Some((_, blocker)) = destinations.blockers.first() {
         return Err(storage_error(
@@ -575,16 +576,28 @@ struct DestinationInspection {
 
 // The catalog is a sibling of the shard directory. Even with no workspaces
 // and no files on disk yet, mkdir must not occupy a future database or WAL.
-fn check_shard_directory(
+fn check_migration_layout(
     plan: &ShardFanoutMigrationPlan,
     root: &Path,
     catalog: &Path,
 ) -> Result<(), DomainError> {
     let root = shard::normalize_shard_root(root)
         .map_err(|error| storage_error(format!("Unsafe shard root: {error:?}"), None))?;
+    let inconsistent = || {
+        storage_error(
+            "Shard migration paths or source identity disagree with the plan.".to_owned(),
+            Some("Regenerate the migration preview before applying it.".to_owned()),
+        )
+    };
+    if catalog != shard::catalog_path_for_shard_root(&root)
+        || plan.preserved_source_database_path
+            != shard::preserved_legacy_database_path(&plan.source_database_path)
+    {
+        return Err(inconsistent());
+    }
     let conflict = || {
         storage_error(
-            "Shard directory conflicts with a file required by the migration.".to_owned(),
+            "Shard destination conflicts with another path required by the migration.".to_owned(),
             Some("Choose a separate shard directory and retry the preview.".to_owned()),
         )
     };
@@ -606,13 +619,30 @@ fn check_shard_directory(
             }
         }
     }
-    if plan
-        .workspaces
-        .iter()
-        .filter_map(|workspace| workspace.shard_path.as_ref())
-        .any(|file| reserved.contains(file))
-    {
-        return Err(conflict());
+    // A library caller can pass a modified plan. Derive each target again
+    // before inspecting any file named by the plan, including on replay.
+    for workspace in &plan.workspaces {
+        if !plan.blockers.is_empty()
+            && !workspace.blockers.is_empty()
+            && workspace.shard_path.is_none()
+        {
+            // Invalid IDs already have a structured blocker and no path.
+            continue;
+        }
+        let id = shard::shard_id_for_workspace_id(&workspace.workspace_id)
+            .map_err(|_| inconsistent())?;
+        let target = shard::shard_file_path(&root, &id);
+        if workspace.shard_id.as_ref() != Some(&id)
+            || workspace.shard_path.as_ref() != Some(&target)
+            || workspace.source_database_path != plan.source_database_path
+            || workspace.source_hash != plan.source_database_hash
+            || !workspace.blockers.is_empty()
+        {
+            return Err(inconsistent());
+        }
+        if !reserved.insert(target) {
+            return Err(conflict());
+        }
     }
     match fs::symlink_metadata(&root) {
         Ok(meta) if meta.is_dir() => Ok(()),
@@ -633,7 +663,7 @@ fn inspect_destinations(
         return Ok(inspection);
     };
     if let Some(root) = &plan.shard_root {
-        check_shard_directory(plan, root, catalog_path)?;
+        check_migration_layout(plan, root, catalog_path)?;
     }
     let catalog = if destination_exists(catalog_path)? {
         check_migration_database(catalog_path)?;

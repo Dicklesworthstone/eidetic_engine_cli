@@ -963,6 +963,28 @@ pub fn preserve_shard_fanout_source_database(
 const HEADER_ONLY_WAL_BYTES: u64 = 32;
 pub(super) const DATABASE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-journal", "-shm"];
 
+fn check_header_only_wal(database: &Path, wal: &Path) -> Result<(), String> {
+    match super::unreadable_database_file(database) {
+        None => return Ok(()), // The shared probe checked both headers together.
+        Some((super::error_codes::DATABASE_EMPTY | super::error_codes::DATABASE_CORRUPTED, _)) => {}
+        Some((_, reason)) => return Err(reason),
+    }
+    // A damaged main image exits the shared probe before it reaches the WAL.
+    // Doctor can still compare raw bytes, but only with an independently
+    // valid, frame-free WAL. Its own page size is sufficient for this check,
+    // never for opening the database or authorizing recovery.
+    let mut header = [0; 32];
+    let mut file = super::open_database_probe(wal).map_err(|error| error.to_string())?;
+    file.read_exact(&mut header)
+        .map_err(|error| error.to_string())?;
+    let bytes = file.metadata().map_err(|error| error.to_string())?.len();
+    let page_size = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+    if bytes != HEADER_ONLY_WAL_BYTES {
+        return Err("WAL size changed during inspection".to_owned());
+    }
+    super::validate_wal_layout(&header, bytes, page_size)
+}
+
 // A main-file hash cannot bind committed pages living in a WAL, nor prove
 // that a rollback journal need not be replayed. Preserve these files in place
 // for the database engine and require a clean checkpoint before fan-out.
@@ -995,17 +1017,12 @@ pub(super) fn ensure_standalone_database(
             Ok(meta) if meta.is_file() && (meta.len() == 0 || suffix == "-shm") => {}
             Ok(meta)
                 if suffix == "-wal" && meta.is_file() && meta.len() == HEADER_ONLY_WAL_BYTES => {
-                    // The shared probe checks the checksum and page size against
-                    // the main file. A damaged main image can still be hashed
-                    // by Doctor, but an unreadable WAL cannot authorize an open.
-                    if let Some((super::error_codes::DATABASE_UNAVAILABLE, reason)) =
-                        super::unreadable_database_file(database)
-                    {
-                        return Err(ShardFanoutPreserveSourceError::SourceRead {
+                    check_header_only_wal(database, &path).map_err(|reason| {
+                        ShardFanoutPreserveSourceError::SourceRead {
                             path,
                             message: format!("cannot verify WAL sidecar: {reason}"),
-                        });
-                    }
+                        }
+                    })?;
                 }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Ok(_) => return Err(ShardFanoutPreserveSourceError::SourceRead {
@@ -2053,10 +2070,17 @@ mod tests {
         std::fs::write(&damaged_wal, &header).map_err(|e| e.to_string())?;
         let error = super::ensure_standalone_database(&damaged).expect_err("WAL checksum");
         assert!(error.to_string().contains("WAL sidecar"), "{error}");
+        // Even if the main header becomes unreadable, a corrupt WAL
+        // must not start being treated as an empty checkpoint.
+        std::fs::write(&damaged, b"truncated").map_err(|e| e.to_string())?;
+        let error = super::ensure_standalone_database(&damaged).expect_err("WAL checksum");
+        assert!(error.to_string().contains("WAL sidecar"), "{error}");
         assert_eq!(
             std::fs::read(&damaged_wal).map_err(|e| e.to_string())?,
             header
         );
+        std::fs::copy(&wal, &damaged_wal).map_err(|e| e.to_string())?;
+        super::ensure_standalone_database(&damaged).map_err(|e| e.to_string())?;
 
         // The header-only allowance is for the WAL; a rollback journal of the
         // same length still needs replay.
