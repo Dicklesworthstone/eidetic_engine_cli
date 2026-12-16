@@ -1730,6 +1730,124 @@ class ClaimGateConsumer(unittest.TestCase):
         claim = [a for a in decision["argvActions"] if a["actionKind"] == "claim"][0]
         self.assertTrue(claim["runnable"])
 
+    def test_claim_requires_one_exact_lossless_update(self):
+        argv = safe_gate()["claimCommandAction"]["argv"]
+        for extra in (
+            ["bd-second"], ["--title", "retitle"], ["--db", "other.db"],
+            ["--json"], ["--"], ["--assignee", "someone"], ["--notes", "x" * 121],
+            ["--other"], [None], [dict()], [["bd-second"]],
+        ):
+            for pos in (3, len(argv)):
+                with self.subTest(extra=extra, pos=pos):
+                    gate = safe_gate()
+                    gate["claimCommandAction"]["argv"] = argv[:pos] + extra + argv[pos:]
+                    decision = consumer.consume(envelope(gate))
+                    self.assertFalse(decision["safeToClaim"])
+                    self.assertEqual(decision["action"], "blocked_no_action")
+                    self.assertTrue(decision["mutatingActionsRequireHuman"])
+                    claim = decision["argvActions"][-1]
+                    self.assertFalse(claim["runnable"])
+                    self.assertEqual(claim["argv"], [])
+                    self.assertTrue(claim["reviewRequired"])
+                    self.assertTrue(decision["argvActions"][0]["runnable"])
+
+        for change in (
+            dict(commandId="bead_show_candidate"), dict(requiredSubstrate="git"),
+            dict(argv=["bd", *argv[1:]]), dict(argv=[*argv[:3], "--json", *argv[3:5]]),
+        ):
+            with self.subTest(change=change):
+                gate = safe_gate()
+                gate["claimCommandAction"].update(change)
+                decision = consumer.consume(envelope(gate))
+                self.assertFalse(decision["safeToClaim"])
+                self.assertFalse(decision["argvActions"][-1]["runnable"])
+
+    def test_published_gate_preserves_the_producer_claim_verbatim(self):
+        schema = load_fixture("docs/schemas/swarm/ee.swarm.work_packet.claim_gate.v1.json")
+        gate = next(example for example in schema["examples"] if example["safeToClaim"])
+        result, decision = run_consumer_cli(envelope(gate))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(decision["safeToClaim"])
+        mutations = [a for a in decision["argvActions"] if a["mutatesState"]]
+        self.assertEqual(len(mutations), 1)
+        self.assertTrue(mutations[0]["runnable"])
+        self.assertEqual(mutations[0]["argv"], gate["claimCommandAction"]["argv"])
+
+    def test_claim_identity_survives_the_decision_unchanged(self):
+        for candidate, expected in (
+            ("bd-" + "x" * 93, True), ("bd-" + "x" * 94, False),
+            ("--db", False), ("bd-one,bd-two", False), ("bd-one bd-two", False),
+            ("bd-one\x00", False), ("bd-one\n", False), (" bd-one", False),
+        ):
+            with self.subTest(candidate=candidate):
+                gate = safe_gate()
+                gate["requestedCandidateId"] = candidate
+                gate["selectedCandidate"]["id"] = candidate
+                gate["actionableQueue"]["candidateIds"] = [candidate]
+                gate["sourceAuthoritySnapshot"]["candidateEvidence"]["candidateId"] = candidate
+                gate["claimCommandAction"]["argv"][2] = candidate
+                decision = consumer.consume(envelope(gate))
+                self.assertEqual(decision["safeToClaim"], expected)
+                self.assertEqual(decision["argvActions"][-1]["runnable"], expected)
+                if expected:
+                    self.assertEqual(decision["candidateId"], candidate)
+                    self.assertEqual(decision["argvActions"][-1]["argv"][2], candidate)
+
+    def test_packet_cannot_extend_or_redirect_a_claim(self):
+        packet = load_fixture("tests/fixtures/swarm_work_packet/healthy_small.json")
+        argv = ["br", "update", "bd-safe", "--status", "in_progress", "--json"]
+        action = safe_action("bead_claim_candidate", argv, mutates=True)
+        packet["data"]["recommendedAction"] = {
+            "action": "inspect_and_claim", "candidateId": "bd-safe",
+            "safeToClaim": True, "suggestedCommandActions": [action],
+        }
+        decision = consumer.consume(packet)
+        self.assertTrue(decision["safeToClaim"])
+        self.assertTrue(decision["argvActions"][0]["runnable"])
+        for replacement in (
+            dict(action, argv=[*argv, "bd-second"]),
+            dict(action, argv=["br", "update", "bd-other", *argv[3:]]),
+            dict(action, argv=[*argv, "--title", "retitle"], mutatesState=False),
+            dict(action, commandId="inspect", mutatesState=False),
+        ):
+            with self.subTest(replacement=replacement):
+                bad = copy.deepcopy(packet)
+                bad["data"]["recommendedAction"]["suggestedCommandActions"] = [replacement]
+                decision = consumer.consume(bad)
+                self.assertFalse(decision["safeToClaim"])
+                self.assertFalse(decision["argvActions"][0]["runnable"])
+                self.assertEqual(decision["argvActions"][0]["argv"], [])
+                self.assertTrue(decision["mutatingActionsRequireHuman"])
+
+        read = safe_action("inspect", ["br", "show", "bd-safe", "--json"])
+        for suggestions in ([action, action], [read] * consumer.DECISION_ACTION_LIMIT + [action]):
+            with self.subTest(count=len(suggestions)):
+                bad = copy.deepcopy(packet)
+                bad["data"]["recommendedAction"]["suggestedCommandActions"] = suggestions
+                decision = consumer.consume(bad)
+                assert_fail_closed_decision(self, decision)
+                self.assertIn("malformed_packet_claim_action", decision["whyNotSafe"])
+
+        for key in ("staticChecks", "requiredCommands"):
+            with self.subTest(key=key):
+                bad = copy.deepcopy(packet)
+                bad["data"]["verification"] = {key: [{"commandAction": action}]}
+                assert_fail_closed_decision(self, consumer.consume(bad))
+
+    def test_global_options_cannot_disguise_a_second_claim_as_inspection(self):
+        for prefix in (["--db", "other.db"], ["--no-auto-import", "--allow-stale"]):
+            with self.subTest(prefix=prefix):
+                gate = safe_gate()
+                gate["nextCommandActions"] = [safe_action(
+                    "inspect", ["br", *prefix, "update", "bd-other", "--status", "in_progress", "--json"]
+                )]
+                decision = consumer.consume(envelope(gate))
+                assert_fail_closed_decision(self, decision)
+                self.assertFalse(decision["argvActions"][0]["runnable"])
+                self.assertTrue(decision["argvActions"][0]["mutatesState"])
+        show = safe_action("inspect", ["br", "--no-auto-import", "--allow-stale", "show", "bd-safe.1", "--json"])
+        self.assertTrue(consumer.classify_action(show, False, "inspection")["runnable"])
+
     def test_claim_action_must_emit_machine_readable_json(self):
         gate = safe_gate()
         gate["claimCommandAction"] = safe_action(

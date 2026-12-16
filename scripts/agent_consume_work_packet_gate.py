@@ -22,6 +22,7 @@ SAFE_COPY = "safe_structured_argv"
 DECISION_DIAGNOSTIC_LIMIT = 16
 DECISION_ACTION_LIMIT = 16
 DECISION_ARGV_PART_LIMIT = 32
+DECISION_CANDIDATE_ID_LIMIT = 96
 COPY_SAFETY_VALUES = {
     "safe_structured_argv",
     "display_only",
@@ -1131,20 +1132,35 @@ def malformed_packet_command_action_reasons(packet):
     reasons = []
 
     recommended = dict_or_empty(packet.get("recommendedAction"))
+    candidate_id = dict_or_empty(selected_candidate(packet)).get("id")
+    claim_seen = False
+
+    def check_action(action, prefix, recommendation_index=None):
+        nonlocal claim_seen
+        reasons.extend(malformed_command_action_reasons(action, prefix, "packet"))
+        if not (action.get("mutatesState") is True or action_looks_like_beads_mutation(action)):
+            return
+        # A recommendation cannot authorize a second update, a different
+        # target, or a mutation tucked into a verification or fallback step.
+        if (
+            recommendation_index is None
+            or recommendation_index >= DECISION_ACTION_LIMIT
+            or claim_seen
+            or not claim_action_is_safe_structured_argv(action)
+            or claim_action_candidate_id(action) != candidate_id
+            or recommended.get("candidateId") != candidate_id
+        ):
+            reasons.append("malformed_packet_claim_action")
+        claim_seen = True
+
     suggested_actions = recommended.get("suggestedCommandActions")
     if suggested_actions is not None and not isinstance(suggested_actions, list):
         reasons.append("malformed_packet_suggested_command_actions")
-    for action in list_items(suggested_actions):
+    for index, action in enumerate(list_items(suggested_actions)):
         if not isinstance(action, dict):
             reasons.append("malformed_packet_recommended_command_action")
             continue
-        reasons.extend(
-            malformed_command_action_reasons(
-                action,
-                "recommended_command_action",
-                "packet",
-            )
-        )
+        check_action(action, "recommended_command_action", index)
 
     verification = dict_or_empty(packet.get("verification"))
     for list_key, list_reason, reason_prefix in [
@@ -1169,13 +1185,7 @@ def malformed_packet_command_action_reasons(packet):
             if not isinstance(command_action, dict):
                 reasons.append(f"malformed_packet_{reason_prefix}")
                 continue
-            reasons.extend(
-                malformed_command_action_reasons(
-                    command_action,
-                    reason_prefix,
-                    "packet",
-                )
-            )
+            check_action(command_action, reason_prefix)
 
     coordination = dict_or_empty(packet.get("coordination"))
     agent_mail = dict_or_empty(coordination.get("agentMail"))
@@ -1192,13 +1202,7 @@ def malformed_packet_command_action_reasons(packet):
         if not isinstance(command_action, dict):
             reasons.append("malformed_packet_fallback_command_action")
             continue
-        reasons.extend(
-            malformed_command_action_reasons(
-                command_action,
-                "fallback_command_action",
-                "packet",
-            )
-        )
+        check_action(command_action, "fallback_command_action")
 
     return reasons
 
@@ -1609,7 +1613,7 @@ def classify_action(action, safe_to_claim, action_kind):
     return {
         "commandId": redact_text(action.get("commandId") or "unknown", 96),
         "actionKind": action_kind,
-        "argv": argv if has_safe_argv else [],
+        "argv": argv if runnable else [],
         "runnable": runnable,
         "reviewRequired": not runnable,
         "mutatesState": mutates_state,
@@ -1664,18 +1668,25 @@ def claim_action_emits_json(action):
 
 
 def claim_action_is_safe_structured_argv(action):
-    if not isinstance(action, dict):
+    candidate_id = claim_action_candidate_id(action)
+    if (
+        candidate_id is None
+        or len(candidate_id) > DECISION_CANDIDATE_ID_LIMIT
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", candidate_id)
+        or text_requires_redaction(candidate_id)
+    ):
         return False
-    argv = action.get("argv")
+    # Check the entire update, not just the presence of a status and JSON
+    # flag. br accepts additional IDs and unrelated edits in the same argv.
     return (
-        action.get("copySafety") == SAFE_COPY
+        action.get("commandId") == "bead_claim_candidate"
+        and action.get("requiredSubstrate") == "beads"
+        and action.get("mutatesState") is True
+        and action.get("copySafety") == SAFE_COPY
         and action.get("shellRequired") is False
-        and isinstance(argv, list)
-        and bool(argv)
-        and len(argv) <= DECISION_ARGV_PART_LIMIT
-        and not any(
-            safe_command_string_malformed(part) or unresolved_agent_identity(part)
-            for part in argv
+        and action["argv"] in (
+            ["br", "update", candidate_id, "--status", "in_progress", "--json"],
+            ["br", "update", candidate_id, "--status=in_progress", "--json"],
         )
     )
 
@@ -1683,6 +1694,8 @@ def claim_action_is_safe_structured_argv(action):
 def action_looks_like_beads_mutation(action):
     if not isinstance(action, dict):
         return False
+    if action.get("commandId") == "bead_claim_candidate":
+        return True
     argv = action.get("argv")
     if not isinstance(argv, list) or len(argv) < 2:
         return False
@@ -1691,13 +1704,18 @@ def action_looks_like_beads_mutation(action):
     if argv[0] not in ("br", "bd"):
         return False
     subcommand = argv[1]
-    if subcommand in {"claim", "close", "create", "reopen", "sync", "update"}:
+    mutations = ("claim", "close", "create", "reopen", "sync", "update")
+    if subcommand in mutations:
         return True
-    if subcommand == "dep" and len(argv) >= 3 and argv[2] in {
+    # Global options may precede an update. Never treat such an argv as
+    # read-only simply because argv[1] is an option like --db.
+    if subcommand.startswith("-") and any(part in mutations for part in argv[2:]):
+        return True
+    if subcommand == "dep" and len(argv) >= 3 and argv[2] in (
         "add",
         "rm",
         "remove",
-    }:
+    ):
         return True
     return False
 
@@ -2065,13 +2083,18 @@ def consume_claim_gate(gate, envelope_degraded=None):
         why_not_safe.append(f"verdict:{redact_text(gate.get('verdict') or 'unknown', 64)}")
 
     argv_actions = command_actions_from_gate(gate, safe_to_claim)
+    # Keep the producer verdict for diagnostics, but only recommend actions
+    # that survived this consumer's independent checks.
+    action = redact_text(gate.get("recommendedAction") or "unknown", 64)
+    if not safe_to_claim and action == "inspect_and_claim":
+        action = "blocked_no_action"
     return {
         "schema": OUTPUT_SCHEMA,
         "sourceSchema": CLAIM_GATE_SCHEMA,
         "safeToClaim": safe_to_claim,
-        "candidateId": redact_text(candidate_id, 96),
+        "candidateId": redact_text(candidate_id, DECISION_CANDIDATE_ID_LIMIT),
         "decision": redact_text(gate.get("verdict") or "unknown", 64),
-        "action": redact_text(gate.get("recommendedAction") or "unknown", 64),
+        "action": action,
         "argvActions": argv_actions,
         "mutatingActionsRequireHuman": mutating_actions_require_human(
             argv_actions, safe_to_claim
@@ -2100,7 +2123,7 @@ def consume_work_packet(packet, envelope_degraded=None):
         "schema": OUTPUT_SCHEMA,
         "sourceSchema": WORK_PACKET_SCHEMA,
         "safeToClaim": safe_to_claim,
-        "candidateId": redact_text(candidate_id, 96),
+        "candidateId": redact_text(candidate_id, DECISION_CANDIDATE_ID_LIMIT),
         "decision": redact_text(decision, 64),
         "action": redact_text(action, 64),
         "argvActions": argv_actions,
