@@ -25,15 +25,16 @@
 
 ## Wiring status
 
-**NOT-DETECTED** remains the Doctor label in the repair spec and manifest.
+Label: **NOT-DETECTED**
+
 The routing advisory also appears on an intact copy. Only the migration
 planner distinguishes the damaged copy. When Doctor detects the difference
 directly, update the fixture and label together.
-There is no per-FM fix: `ee doctor --fix --only <id>` is a usage error,
-because `--fix` declares a conflict with `--only`.
-`scripts/verify-undo.sh` runs this fixture with `EE_DOCTOR_FIXTURE_RUN_EE=1`
-when an `ee` binary is on `PATH`; its caller, the `ee doctor Safety Harness`
-stage of `scripts/verify.sh`, is not run by any CI workflow (bd-feftl).
+
+The CLI rejects `ee doctor --fix --only <id>` because `--fix` conflicts
+with `--only`. The integration contract uses Cargo's test binary.
+`scripts/verify-undo.sh` also runs the fixture with `EE_DOCTOR_FIXTURE_RUN_EE=1`
+when an `ee` binary is on `PATH`.
 `scripts/verify-idempotence.sh` and `scripts/verify-metamorphic.sh` run every
 doctor call through `condition.sh`, which sources `.fixture_baseline/env.sh`
 (shard fan-out enabled, `EE_SHARDS_DIR` at the fixture's shard root). Before
