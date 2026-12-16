@@ -85,6 +85,8 @@ ASSIGNMENT = re.compile(r"""([A-Za-z_]\w*)(\+?)=((?:[^\s'"\\;&|]|\\.|'[^']*'|"(?
 # assignments, after shell quote removal (even in the middle of a name).
 ENV_WORD = re.compile(r"""(?!#)(?:[^\s'"\\;&|]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+\s+""")
 ENV_OPTION = re.compile(r"-(i*)([uC])(.*)|--(unset|chdir)(?:=(.*))?")
+ENV_SUBSTITUTION = re.compile(r"\$\([^()]*\)|`(?:[^`\\]|\\.)*`")
+ENV_EXPANSION = re.compile(r"""\\.|'[^']*'|"(?:[^"\\]|\\.)*"|\$""")
 STANDALONE = re.compile(
     rf"(?P<export>export\s+)?(?P<assignments>{ASSIGNMENT.pattern}(?:\s+{ASSIGNMENT.pattern})*)(?:\s+#.*)?"
 )
@@ -129,6 +131,20 @@ def shell_lines(text: str) -> Iterator[str]:
         yield line
 
 
+def env_assignment_may_split(word: str) -> bool:
+    # Unlike NOTE=$text env, env NOTE=$text passes ordinary shell arguments.
+    # Extra fields can introduce a second assignment such as EE_DATABASE_PATH.
+    # Quoted positional and array lists can also produce multiple arguments.
+    for part in ENV_EXPANSION.finditer(word):
+        if part[0] == "$":
+            return True
+        if part[0].startswith('"'):
+            quoted = re.sub(r"\\.", "", part[0])
+            if re.search(r"\$(?:@|\{(?:@|[^}]*\[@\]))", quoted):
+                return True
+    return False
+
+
 def launches(line: str) -> Iterator[tuple[set[str], set[str], set[str], bool, bool]]:
     """Yield shell and env assignments, unsets, clear flag and unknown env changes."""
     for spawn in COMMAND_PREFIX.finditer(line):
@@ -138,11 +154,15 @@ def launches(line: str) -> Iterator[tuple[set[str], set[str], set[str], bool, bo
         clear = False
         dynamic = False
         options = True
-        pos = spawn.end()
+        # Spaces and quotes inside a simple command substitution belong to
+        # the inner command. Keep the outer quoting and parse inner launches
+        # separately from the original line.
+        args = ENV_SUBSTITUTION.sub("$dynamic", line[spawn.end():])
+        pos = 0
         # Consume an option's operand before looking for the executable.
         # In "env -u ee -u HOME ee", only the second ee is a command.
-        while not EE_COMMAND.match(line, pos):
-            word = ENV_WORD.match(line, pos)
+        while not EE_COMMAND.match(args, pos):
+            word = ENV_WORD.match(args, pos)
             if not word:
                 break
             pos = word.end()
@@ -157,7 +177,7 @@ def launches(line: str) -> Iterator[tuple[set[str], set[str], set[str], bool, bo
                 if short:
                     value = attached or None
                 if value is None:
-                    operand = ENV_WORD.match(line, pos)
+                    operand = ENV_WORD.match(args, pos)
                     if not operand:
                         break
                     pos = operand.end()
@@ -171,7 +191,7 @@ def launches(line: str) -> Iterator[tuple[set[str], set[str], set[str], bool, bo
             elif "=" in arg and not arg.startswith("-"):
                 options = False
                 name = arg.partition("=")[0]
-                dynamic |= "$" in name
+                dynamic |= "$" in name or env_assignment_may_split(word[0])
                 restored.add(name)
             elif "$" in arg:
                 dynamic = True
@@ -810,6 +830,15 @@ def self_test() -> int:
         "env -u HOME HOME=/other ee status",
         '"/usr/bin/env" EE_DATABASE_PATH=/other ee status',
         'env "$name=$value" ee status',
+        'env NOTE=$text ee status',
+        'env NOTE=prefix${text}/tail ee status',
+        'env NOTE="${args[@]}" ee status',
+        'env "NOTE=$@" ee status',
+        'env "NOTE=${@}" ee status',
+        'env NOTE=`make_args` ee status',
+        'env NOTE=`echo word EE_DATABASE_PATH=/other` ee status',
+        'env NOTE=$(printf "%s" "$text") ee status',
+        r'env NOTE="\\$@" ee status',
         'env -u "$name" ee status',
         'env "${args[@]}" ee status',
         'env -C "$other" ee status',
@@ -833,8 +862,14 @@ def self_test() -> int:
     arm("unquoted capture loses HOME",
         isolation_status(source + setup + spawn + 'result=$(/usr/bin/env -u HOME ee status)')
         == "unisolated")
-    arm("a dynamic value cannot change a literal name",
-        isolation_status(source + setup + '/usr/bin/env NOTE="$text" ee status') == "isolated")
+    for assignment in (
+        'NOTE="$text"', "NOTE='$text'", r'NOTE=\$text', 'NOTE="$*"', 'NOTE="${args[*]}"',
+        r'NOTE="\$@"', 'NOTE="$(printf "%s" "$text")"',
+    ):
+        arm(f"single env value preserves roots {assignment!r}",
+            isolation_status(source + setup + f'/usr/bin/env {assignment} ee status') == "isolated")
+    arm("shell assignment before env is not subject to word splitting",
+        isolation_status(source + setup + 'NOTE=$text env ee status') == "isolated")
     arm("env unsets a temporary storage override",
         isolation_status(source + setup + 'EE_DATABASE_PATH=/other env "-u" EE_DATABASE_PATH ' + spawn)
         == "isolated")
