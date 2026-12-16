@@ -472,8 +472,59 @@ fn isolated_helper_refuses_redirects_before_creating_directories() {
     }
 }
 
-#[test]
 #[cfg(unix)]
+fn shell_driver(parent: &Path, script: &str) -> std::process::Command {
+    let mut command = std::process::Command::new("bash");
+    command
+        .arg(repo_root().join("scripts").join(script))
+        .env_clear()
+        .envs(isolated_ee::driver_environment())
+        .env("HOME", parent)
+        .env("XDG_DATA_HOME", parent.join("host-data"))
+        .env("EE_DATABASE_PATH", parent.join("parent.db"))
+        .env("TMPDIR", parent)
+        .env("EE_E2E_TMPDIR", parent)
+        .env("EE_E2E_KEEP", "1")
+        .env("LOG_DIR", parent.join("driver-logs"))
+        .env("EE_BIN", env!("CARGO_BIN_EXE_ee"));
+    command
+}
+
+#[cfg(unix)]
+#[test]
+fn pack_delta_uses_its_own_database_and_agent_baselines() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let parent = temp.path().canonicalize().expect("parent");
+    let output = shell_driver(&parent, "e2e_pack_delta.sh")
+        .env("EE_AGENT_NAME", "AgentOne")
+        .env("EE_INDEX_DIR", parent.join("parent-index"))
+        .output()
+        .expect("run pack delta");
+    assert!(
+        output.status.success(),
+        "pack delta failed\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(
+        &fs::read(parent.join("driver-logs/summary.json")).expect("pack delta summary"),
+    )
+    .expect("summary JSON");
+    assert_eq!(summary["test"], "pack_delta");
+    assert_eq!(summary["asserted"], true);
+    assert_eq!(summary["fail"], 0);
+    let events = fs::read_to_string(parent.join("driver-logs/events.jsonl")).expect("delta events");
+    assert!(events.lines().any(|line| {
+        let event: serde_json::Value = serde_json::from_str(line).expect("event JSON");
+        event["kind"] == "pack_delta_no_write"
+    }));
+    assert!(!parent.join("parent.db").exists());
+    assert!(!parent.join("parent-index").exists());
+    assert!(!parent.join("host-data").exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn shell_drivers_ignore_the_parent_model_cache_and_storage_override() {
     let temp = tempfile::tempdir().expect("tempdir");
     let parent = temp.path().canonicalize().expect("parent");
@@ -484,16 +535,7 @@ fn shell_drivers_ignore_the_parent_model_cache_and_storage_override() {
     fs::write(&sentinel, b"parent cache").expect("parent sentinel");
     let database = parent.join("parent.db");
     let run = |script: &str| {
-        std::process::Command::new("bash")
-            .arg(repo_root().join("scripts").join(script))
-            .env_clear()
-            .envs(isolated_ee::driver_environment())
-            .env("HOME", &parent)
-            .env("XDG_DATA_HOME", &data)
-            .env("EE_DATABASE_PATH", &database)
-            .env("TMPDIR", &parent)
-            .env("EE_E2E_TMPDIR", &parent)
-            .env("EE_BIN", env!("CARGO_BIN_EXE_ee"))
+        shell_driver(&parent, script)
             .output()
             .expect("run shell driver")
     };
