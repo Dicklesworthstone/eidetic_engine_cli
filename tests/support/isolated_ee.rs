@@ -79,6 +79,9 @@ pub fn driver_environment() -> impl Iterator<Item = (&'static str, OsString)> {
 /// dirs live under `root` (created if absent). Callers add `--workspace` and
 /// arguments as usual.
 pub fn isolated_ee_command(root: &Path) -> Result<Command, String> {
+    // A caller may change the child's cwd after constructing the command.
+    // Resolve relative roots now, before creating the directories.
+    let root = std::path::absolute(root).map_err(|error| error.to_string())?;
     let home = root.join("home");
     let data = root.join("xdg-data");
     let config = root.join("xdg-config");
@@ -86,6 +89,28 @@ pub fn isolated_ee_command(root: &Path) -> Result<Command, String> {
     let state = root.join("xdg-state");
     let runtime = root.join("xdg-runtime");
     let tmp = root.join("tmp");
+    let roots = [&home, &data, &config, &cache, &state, &runtime, &tmp];
+    // As in ee_isolate_data_dirs, reject links in reused fixture directories
+    // before creating anything. mkdir -p alone succeeds on directory links.
+    let stores = [&data, &config, &cache, &state, &runtime].map(|dir| dir.join("ee"));
+    for dir in std::iter::once(&root).chain(roots).chain(&stores) {
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                return Err(format!(
+                    "expected an isolated directory at {}",
+                    dir.display()
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "inspect isolated ee dir {}: {error}",
+                    dir.display()
+                ));
+            }
+        }
+    }
     let mut dirs = std::fs::DirBuilder::new();
     dirs.recursive(true);
     #[cfg(unix)]
@@ -93,7 +118,7 @@ pub fn isolated_ee_command(root: &Path) -> Result<Command, String> {
         use std::os::unix::fs::DirBuilderExt as _;
         dirs.mode(0o700);
     }
-    for dir in [&home, &data, &config, &cache, &state, &runtime, &tmp] {
+    for dir in roots {
         dirs.create(dir)
             .map_err(|error| format!("create isolated ee dir {}: {error}", dir.display()))?;
     }

@@ -55,7 +55,8 @@ SETUP = {
 ROOTS = {"HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"}
 REDIRECTS = {
     "EE_DATABASE_PATH", "EE_INDEX_DIR", "EE_WORKSPACE", "EE_WORKSPACE_REGISTRY",
-    "EE_SHARDS_DIR", "XDG_RUNTIME_DIR",
+    "EE_SHARDS_DIR", "XDG_RUNTIME_DIR", "EE_FLIGHT_RECORDER_DIR",
+    "EE_AMBIENT_CONTEXT_STATE_DIR", "EE_L2_PACK_CACHE_DIR", "EE_REFLECTION_HMAC_KEY_PATH",
 }
 SOURCE = re.compile(
     r"""^(?:source|\.)\s+(.+?\.sh)["']?(?:\s+\|\|\s+exit\s+\d+)?(?:\s+#.*)?$"""
@@ -79,7 +80,10 @@ CALL_TOKEN = re.compile(
 )
 # One assignment can contain quoted spaces, escaped separators or an empty
 # value. Read the whole word so NOTE="example HOME=here" never sets HOME.
-ASSIGNMENT = re.compile(r"""([A-Za-z_]\w*)=((?:[^\s'"\\;&|]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")*)""")
+ASSIGNMENT = re.compile(r"""([A-Za-z_]\w*)(\+?)=((?:[^\s'"\\;&|]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")*)""")
+# env receives whole argv words after shell quote removal. A quoted
+# "NAME=value" is an assignment here even though it cannot prefix a shell command.
+ENV_ASSIGNMENT = rf"""(?:{ASSIGNMENT.pattern}|'[A-Za-z_]\w*=[^']*'|"[A-Za-z_]\w*=(?:[^"\\]|\\.)*")"""
 STANDALONE = re.compile(
     rf"(?P<export>export\s+)?(?P<assignments>{ASSIGNMENT.pattern}(?:\s+{ASSIGNMENT.pattern})*)(?:\s+#.*)?"
 )
@@ -91,7 +95,7 @@ SPAWN = re.compile(
     r"""(?:^(?:\(\s*)?|\$\(\s*|[;&|]\s*)(?:(?:if|elif|then|else|while|until|do)\s+)*"""
     rf"""(?:!\s+)?(?:time\s+)?(?P<assignments>(?:{ASSIGNMENT.pattern}\s+)*)"""
     r"""(?:(?:exec|command|e2e_log_command)\s+(?:--\s+)?)?"""
-    rf"""(?:env\s+{ENV_OPTIONS}(?P<env_assignments>(?:{ASSIGNMENT.pattern}\s+)*))?"""
+    rf"""(?:env\s+{ENV_OPTIONS}(?P<env_assignments>(?:{ENV_ASSIGNMENT}\s+)*))?"""
     r"""(?:\$\{env_(?:args|overrides)\[@\]\+\S+\s+)?"""
     r"""["']?(?:\$\{?(?:REAL_EE|LIVE_EE_BIN|EE_BIN(?:ARY|_RESOLVED|_ABS)?)\}?|ee|"""
     r"""harness_ee(?:_with_env|_expect_error|_timed)?|run_ee(?:_json)?(?:_env)?|ee_json|ee_workspace|"""
@@ -315,12 +319,13 @@ def check_commands(
             enqueue(functions[word], (*callers, word))
             continue
         if match := STANDALONE.fullmatch(line):
-            for name, value in ASSIGNMENT.findall(match["assignments"]):
+            for name, append, value in ASSIGNMENT.findall(match["assignments"]):
                 trusted.discard(name)
                 if name not in ROOTS:
                     continue
                 if (
                     match["export"]
+                    and not append
                     and value.strip("\"'")
                     and not re.search(r"\$\{?(?:HOME|XDG_\w+_HOME)\b", value)
                 ):
@@ -338,7 +343,7 @@ def check_commands(
             unexport = any("n" in flag for flag in flags)
             unset_variable = word == "unset" and all(flag in ("-v", "--") for flag in flags)
             for arg in args:
-                name = arg.partition("=")[0]
+                name = arg.partition("=")[0].removesuffix("+")
                 if name in REDIRECTS and unset_variable and name != "XDG_RUNTIME_DIR":
                     trusted.add(name)
                 elif word != "export" or unexport or "=" in arg or name in REDIRECTS:
@@ -350,11 +355,13 @@ def check_commands(
             redirects = REDIRECTS - trusted
             # Per-command roots may be intentional fixtures, but prior
             # exports alone cannot establish where the child reads.
-            assigned = {name for name, _ in ASSIGNMENT.findall(spawn["assignments"])}
+            assigned = {name for name, _, _ in ASSIGNMENT.findall(spawn["assignments"])}
             if spawn["options"] is not None:
                 # env unsets names after shell prefix assignments, then
                 # applies its own assignments before the child starts.
-                restored = {name for name, _ in ASSIGNMENT.findall(spawn["env_assignments"])}
+                restored = {
+                    arg.partition("=")[0] for arg in shlex.split(spawn["env_assignments"])
+                }
                 for option in shlex.split(spawn["options"]):
                     if option in ("-i", "--ignore-environment", "-") and not ROOTS <= restored:
                         return "unisolated"
@@ -575,6 +582,7 @@ def self_test() -> int:
         ("conditional setup", source + "if test -n x; then\n" + setup + "fi\n" + spawn),
         ("lost state root", source + setup + "unset XDG_STATE_HOME\n" + spawn),
         ("quoted unset", source + setup + "unset -v 'HOME'\n" + spawn),
+        ("appending to a root", source + setup + 'export HOME+="/other"\n' + spawn),
         ("export removed", source + setup + 'export -n "XDG_DATA_HOME"\n' + spawn),
         ("quoted export assignment", source + setup + 'export "HOME="\n' + spawn),
         ("export option terminator", source + setup + "export -- XDG_STATE_HOME=\n" + spawn),
@@ -729,6 +737,7 @@ def self_test() -> int:
     arm("a log description alone is not a launch", not spawns_ee('command="resolve ee binary"'))
     for command in (
         "env -u HOME ee status",
+        'env -u HOME "NOTE=text with spaces" ee status',
         "env -i ee status",
         "command env --ignore-environment ee status",
         "env --unset=XDG_STATE_HOME -- ee status",
@@ -770,10 +779,17 @@ def self_test() -> int:
         isolation_status(source + setup + "env NO_COLOR=1 " + spawn) == "isolated")
     arm("assignment text in an unrelated value is inert",
         isolation_status(source + setup + 'env NOTE="safe HOME=test" ' + spawn) == "isolated")
+    arm("a quoted env argument is still one assignment",
+        isolation_status(source + setup + 'env "NOTE=safe HOME=test" ' + spawn) == "isolated")
     arm("standalone quoted export keeps the scratch path",
         isolation_status(exports.replace("$scratch/HOME", "$scratch/test home") + spawn) == "isolated")
     for label, prefix in (
         ("quoted spaces", 'env HOME="/tmp/shared home" '),
+        ("double quoted env argument", 'env "EE_DATABASE_PATH=$other/store.db" '),
+        ("single quoted env argument", "env 'EE_INDEX_DIR=other index' "),
+        ("quoted restored root", 'env -u HOME "HOME=$alternate" '),
+        ("appended export", 'export EE_DATABASE_PATH+="$other/store.db"\n'),
+        ("appended quoted export", 'export "EE_INDEX_DIR+=$other"\n'),
         ("escaped space", "XDG_CONFIG_HOME=/tmp/other\\ dir "),
         ("empty value", "HOME= "),
         ("second invocation", "ee status; env EE_INDEX_DIR=/tmp/index "),

@@ -426,6 +426,36 @@ fn isolated_helper_points_every_data_dir_under_its_root() {
     assert!(output.status.success(), "ee --version failed: {output:?}");
 }
 
+#[cfg(unix)]
+#[test]
+fn isolated_helper_refuses_redirects_before_creating_directories() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside).expect("control directory");
+    for (i, child) in ["", "xdg-runtime", "tmp", "xdg-config/ee"]
+        .iter()
+        .enumerate()
+    {
+        let root = temp.path().join(i.to_string());
+        let link = if child.is_empty() {
+            root.clone()
+        } else {
+            root.join(child)
+        };
+        fs::create_dir_all(link.parent().expect("link parent")).expect("fixture parent");
+        symlink(&outside, &link).expect("redirect directory");
+        let error = isolated_ee::isolated_ee_command(&root).expect_err("must refuse redirect");
+        assert!(error.contains("expected an isolated directory"), "{error}");
+        assert!(!root.join("home").exists(), "partial setup at {root:?}");
+        assert_eq!(
+            fs::read_dir(&outside).expect("control directory").count(),
+            0
+        );
+    }
+}
+
 #[test]
 fn ratchet_controls_both_directions() {
     let rows = |pairs: &[(&str, usize)]| {
