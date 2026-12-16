@@ -48956,7 +48956,24 @@ where
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     };
 
-    let plan_value = serde_json::to_value(&plan).unwrap_or_else(|_| serde_json::json!({}));
+    let plan_value = match serde_json::to_value(&plan) {
+        Ok(value) => value,
+        Err(error) => {
+            return write_domain_error(
+                &DomainError::Storage {
+                    message: format!(
+                        "Cannot encode shard migration plan. No copy attempted. {error}"
+                    ),
+                    repair: Some(
+                        "Check the source and destination paths for valid UTF-8.".to_owned(),
+                    ),
+                },
+                cli.renderer(),
+                stdout,
+                stderr,
+            );
+        }
+    };
     let apply_report = if args.dry_run {
         None
     } else {
@@ -48971,7 +48988,26 @@ where
         .as_ref()
         .is_some_and(|report| report.outcome == ShardFanoutMigrationOutcome::Blocked);
     let response = if let Some(report) = &apply_report {
-        let report_value = serde_json::to_value(report).unwrap_or_else(|_| serde_json::json!({}));
+        let report_value = match serde_json::to_value(report) {
+            Ok(value) => value,
+            Err(error) => {
+                return write_domain_error(
+                    &DomainError::Storage {
+                        message: format!(
+                            "Cannot encode shard migration outcome {}. {error}",
+                            report.outcome.as_str()
+                        ),
+                        repair: Some(
+                            "Preserve both stores and inspect the dry run before retrying."
+                                .to_owned(),
+                        ),
+                    },
+                    cli.renderer(),
+                    stdout,
+                    stderr,
+                );
+            }
+        };
         serde_json::json!({
             "schema": "ee.response.v2",
             "success": !blocked,
@@ -70097,7 +70133,7 @@ where
     // Even a schema-only open can create sidecars. Refuse damaged files
     // before opening the engine, then check the visible source against the
     // published generation before acquiring a writer or claiming a safe plan.
-    let blocked = crate::core::doctor::unreadable_database_file(&database_path).or_else(|| {
+    let blocked = crate::db::unreadable_database_file(&database_path).or_else(|| {
         crate::core::index::check_checkpoint_generation(&workspace_path, &database_path)
             .err()
             .map(|reason| (crate::models::error_codes::DATABASE_UNAVAILABLE, reason))

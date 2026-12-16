@@ -351,6 +351,99 @@ fn blocked_shard_apply_is_distinct_from_a_successful_preview() -> TestResult {
     Ok(())
 }
 
+fn assert_migration_refused(
+    root: &Path,
+    workspace: &Path,
+    shards: &Path,
+    reason: &str,
+) -> TestResult {
+    for preview in [true, false] {
+        let mut command = isolated_ee::isolated_ee_command(root)?;
+        command
+            .args(["migrate", "shard-fanout", "--json", "--workspace"])
+            .arg(workspace)
+            .arg("--shards-dir")
+            .arg(shards);
+        if preview {
+            command.arg("--dry-run");
+        }
+        let output = command.output().map_err(|e| e.to_string())?;
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+        ensure(
+            output.status.code() == Some(3)
+                && report["schema"] == "ee.error.v2"
+                && report["error"]["code"] == "storage"
+                && report["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains(reason))
+                && report.get("data").is_none(),
+            format!("expected {reason} for preview={preview}, got {report}"),
+        )?;
+        ensure(
+            !root.join("copies").exists()
+                && !workspace
+                    .join(".ee")
+                    .join(PRE_SHARD_FANOUT_FILE_NAME)
+                    .exists(),
+            "refused migration created a destination or rollback copy",
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn damaged_migration_input_does_not_acquire_a_lock_or_create_sidecars() -> TestResult {
+    use std::fs;
+
+    let mut page = [0_u8; 4096];
+    page[..16].copy_from_slice(b"SQLite format 3\0");
+    page[16..18].copy_from_slice(&4096_u16.to_be_bytes());
+    for (bytes, wal, reason) in [
+        (&[][..], false, "EE-E206"),
+        (&page[..99], false, "EE-E202"),
+        (&page[..], true, "EE-E207"),
+    ] {
+        let temp = temp_root("ee-shard-invalid-source")?;
+        let root = temp.path().canonicalize().map_err(|e| e.to_string())?;
+        let workspace = root.join("workspace");
+        let store = workspace.join(".ee");
+        fs::create_dir_all(&store).map_err(|e| e.to_string())?;
+        fs::write(store.join("ee.db"), bytes).map_err(|e| e.to_string())?;
+        if wal {
+            fs::write(store.join("ee.db-wal"), [0; 32]).map_err(|e| e.to_string())?;
+        }
+        assert_migration_refused(&root, &workspace, &root.join("copies/shards"), reason)?;
+        assert_eq!(
+            fs::read_dir(&store).map_err(|e| e.to_string())?.count(),
+            if wal { 2 } else { 1 }
+        );
+        assert_eq!(
+            fs::read(store.join("ee.db")).map_err(|e| e.to_string())?,
+            bytes
+        );
+        if wal {
+            assert_eq!(
+                fs::read(store.join("ee.db-wal")).map_err(|e| e.to_string())?,
+                [0; 32]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unrepresentable_shard_path_cannot_hide_the_plan_or_start_a_copy() -> TestResult {
+    use std::os::unix::ffi::OsStrExt;
+
+    let (_temp, root, workspace) = seeded_shard_world("ee-shard-invalid-path")?;
+    let shards = root
+        .join("copies")
+        .join(std::ffi::OsStr::from_bytes(b"shards-\xff"));
+    assert_migration_refused(&root, &workspace, &shards, "UTF-8")
+}
+
 /// bd-qxc0b: without `--shards-dir`, `migrate shard-fanout` must resolve the
 /// shard root from `EE_SHARDS_DIR`, as its help text says and as doctor, status
 /// and backup already do, not fall back to the XDG default.

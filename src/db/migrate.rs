@@ -191,6 +191,14 @@ pub fn plan_shard_fanout_migration_from_database(
     source_database_path: PathBuf,
     shards_dir_override: Option<PathBuf>,
 ) -> Result<ShardFanoutMigrationPlan, DomainError> {
+    // The plan, rollback path and catalog receipts must all be representable
+    // before acquiring a write lock or opening an engine.
+    path_string(&source_database_path)?;
+    if let Some(root) = &shards_dir_override {
+        path_string(root)?;
+    }
+    super::validate_file_database_open_path(&source_database_path, DbOperation::OpenReadOnly)
+        .map_err(|error| storage_error(error.to_string(), None))?;
     let mut workspaces = Vec::new();
     let source_exists = source_database_path.try_exists().map_err(|error| {
         storage_error(format!("Cannot inspect migration source: {error}"), None)
@@ -198,6 +206,7 @@ pub fn plan_shard_fanout_migration_from_database(
     // Keep the workspace inventory, row counts and physical digest on the
     // same side of any ee writer's commit.
     let plan_guard = if source_exists {
+        check_migration_database(&source_database_path)?;
         Some(
             super::lock_file_write_owner_gate(&super::DatabaseLocation::File(
                 source_database_path.clone(),
@@ -524,6 +533,23 @@ fn destination_exists(path: &Path) -> Result<bool, DomainError> {
     }
 }
 
+fn check_migration_database(path: &Path) -> Result<(), DomainError> {
+    if let Some((code, reason)) = super::unreadable_database_file(path) {
+        return Err(storage_error(
+            format!(
+                "Shard migration withheld for {} ({}). {reason}",
+                path.display(),
+                code.id
+            ),
+            Some(
+                "Preserve the database and its sidecars. Review backups before retrying."
+                    .to_owned(),
+            ),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct DestinationInspection {
     catalog_exists: bool,
@@ -543,6 +569,7 @@ fn inspect_destinations(
             .map_err(|error| storage_error(format!("Unsafe shard root: {error:?}"), None))?;
     }
     let catalog = if destination_exists(catalog_path)? {
+        check_migration_database(catalog_path)?;
         let catalog = DbConnection::open_file_read_only(catalog_path)
             .map_err(|error| storage_error(format!("Cannot open shard catalog: {error}"), None))?;
         if !source_user_tables(&catalog)?.contains(CATALOG_TABLE) {
@@ -564,6 +591,7 @@ fn inspect_destinations(
             ShardDestination::Vacant => {}
             ShardDestination::Blocked(blocker) => inspection.blockers.push((index, blocker)),
             ShardDestination::Verified(hash) => {
+                check_migration_database(shard_path)?;
                 let target = DbConnection::open_file_read_only(shard_path).map_err(|error| {
                     storage_error(format!("Cannot verify existing shard: {error}"), None)
                 })?;
@@ -1114,15 +1142,7 @@ fn open_copy_probe(path: &Path, limit: u64) -> Option<(File, fs::Metadata)> {
     if !destination_exists(path).ok()? {
         return None;
     }
-    let mut options = File::options();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use rustix::fs::OFlags;
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
-    }
-    let file = options.open(path).ok()?;
+    let file = super::open_database_probe(path).ok()?;
     let meta = file.metadata().ok()?;
     (meta.is_file() && (1..=limit).contains(&meta.len())).then_some((file, meta))
 }
@@ -1791,7 +1811,7 @@ fn path_string(path: &Path) -> Result<String, DomainError> {
     path.to_str().map(str::to_owned).ok_or_else(|| {
         storage_error(
             format!("Path is not valid UTF-8: {}", path.display()),
-            Some("Use a UTF-8 database path for shard fan-out migration.".to_owned()),
+            Some("Use UTF-8 source and destination paths for shard fan-out migration.".to_owned()),
         )
     })
 }

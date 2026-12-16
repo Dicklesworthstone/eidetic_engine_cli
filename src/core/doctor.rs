@@ -23,6 +23,7 @@ use crate::db::{
         ShardFanoutPosture, ShardFanoutResolverInput, resolve_shard_fanout_status,
         shard_fanout_enabled_from_env_value,
     },
+    unreadable_database_file,
 };
 use crate::graph::numa_pin::{
     NUMA_PIN_DISABLE_ENV, NUMA_PIN_LINUX_NOT_IMPLEMENTED_CODE, NUMA_PIN_NODE_ENV,
@@ -3921,125 +3922,6 @@ fn probe_database_path(workspace_path: &Path) -> Result<PathBuf, (ErrorCode, Str
         return Err(failure);
     }
     Ok(database_path)
-}
-
-pub(crate) fn unreadable_database_file(database_path: &Path) -> Option<(ErrorCode, String)> {
-    use std::io::Read as _;
-
-    // Match the engine's path policy before interpreting any bytes. A
-    // redirected or unreadable path tells us nothing about store integrity.
-    let unavailable = |reason| Some((error_codes::DATABASE_UNAVAILABLE, reason));
-    match super::path_safety::path_has_symlink_component(database_path) {
-        Ok(true) => return unavailable("the database path traverses a symbolic link".to_owned()),
-        Err(error) => return unavailable(format!("cannot inspect the database path: {error}")),
-        Ok(false) => {}
-    }
-    let metadata = match std::fs::symlink_metadata(database_path) {
-        Ok(metadata) => metadata,
-        Err(error) => return unavailable(format!("cannot inspect the database file: {error}")),
-    };
-    if !metadata.is_file() {
-        return unavailable("the database path is not a regular file".to_owned());
-    }
-    let len = metadata.len();
-    if len == 0 {
-        return Some((
-            error_codes::DATABASE_EMPTY,
-            "the database is empty (0 bytes)".to_owned(),
-        ));
-    }
-    if len < 100 {
-        return Some((
-            error_codes::DATABASE_CORRUPTED,
-            format!("the database is {len} bytes, shorter than its 100-byte header"),
-        ));
-    }
-    let mut header = [0_u8; 100];
-    let mut options = std::fs::File::options();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        use rustix::fs::OFlags;
-        // A link or FIFO substituted after the metadata check must not
-        // redirect the header read or block the entire report.
-        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
-    }
-    if let Err(error) = options
-        .open(database_path)
-        .and_then(|mut file| file.read_exact(&mut header))
-    {
-        return unavailable(format!("cannot read the database header: {error}"));
-    }
-    if &header[..16] != b"SQLite format 3\0" {
-        return Some((
-            error_codes::DATABASE_CORRUPTED,
-            "the database does not start with the SQLite file header".to_owned(),
-        ));
-    }
-    let page_size = match u16::from_be_bytes([header[16], header[17]]) {
-        1 => 65_536_u32,
-        size if size >= 512 && size.is_power_of_two() => u32::from(size),
-        size => {
-            return Some((
-                error_codes::DATABASE_CORRUPTED,
-                format!("the SQLite file header encodes an invalid page size ({size})"),
-            ));
-        }
-    };
-    let word = |at: usize| {
-        u32::from_be_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
-    };
-    let (change_counter, header_pages, valid_for) = (word(24), word(28), word(92));
-    if valid_for == change_counter && u64::from(header_pages) * u64::from(page_size) > len {
-        return Some((
-            error_codes::DATABASE_CORRUPTED,
-            format!(
-                "the database is truncated: its header records {header_pages} pages of {page_size} bytes, but the file holds {len} bytes"
-            ),
-        ));
-    }
-    // Reject redirects and inconsistent WALs before an engine open can
-    // create or recover a sidecar. A partial write may be transient, so leave
-    // the store intact and do not infer corruption or recommend a reset.
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut path = database_path.as_os_str().to_owned();
-        path.push(suffix);
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if !meta.is_file() => {
-                return unavailable(format!("the {suffix} sidecar is not a regular file"));
-            }
-            Ok(meta) if suffix == "-wal" && (1..32).contains(&meta.len()) => {
-                return unavailable(format!(
-                    "the WAL sidecar has an incomplete header ({} bytes). Preserve the store and retry after writers finish",
-                    meta.len()
-                ));
-            }
-            Ok(meta) if suffix == "-wal" && meta.len() >= 32 => {
-                let mut wal_header = [0_u8; 32];
-                if let Err(error) = options
-                    .open(&path)
-                    .and_then(|mut file| file.read_exact(&mut wal_header))
-                {
-                    return unavailable(format!("cannot read the WAL header: {error}"));
-                }
-                if let Err(reason) =
-                    crate::db::validate_wal_layout(&wal_header, meta.len(), page_size)
-                {
-                    return unavailable(format!(
-                        "{reason}. Preserve the store and retry after writers finish"
-                    ));
-                }
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return unavailable(format!("cannot inspect the {suffix} sidecar: {error}"));
-            }
-        }
-    }
-    None
 }
 
 /// The search index cannot be judged while the database is empty or unreadable.
