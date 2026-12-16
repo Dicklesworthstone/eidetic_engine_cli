@@ -9,9 +9,18 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::core::perf_live_metrics::DEFAULT_PERF_LIVE_OBSERVATION_WINDOW_MS;
 use crate::core::status::{DerivedAssetStatus, StatusOptions, StatusReport};
 use crate::core::swarm_brief::{SwarmBriefCommandError, SwarmBriefCommandRunner};
 use crate::models::DomainError;
+
+pub use crate::core::perf_live_metrics::{
+    PERF_LIVE_MAX_MEMORY_BYTES, PERF_LIVE_MAX_RECENT_SAMPLES_PER_SURFACE,
+    PERF_LIVE_MAX_TRACKED_SCOPES, PerfLiveAuthPolicy, PerfLiveCollector, PerfLiveObservationStatus,
+    PerfLiveQosClass, PerfLiveScopeKey, PerfLiveSpanGuard, PerfLiveSpanObserver,
+    PerfLiveSpanOutcome, PerfLiveSurface, global_perf_live_collector,
+    is_perf_live_collection_enabled, set_perf_live_collection_enabled,
+};
 
 pub const PERF_LIVE_SCHEMA_V1: &str = "ee.perf.live.v1";
 pub const PERF_LIVE_BEAD_ID: &str = "bd-1zwi4";
@@ -26,6 +35,8 @@ pub struct PerfLiveOptions {
     pub workspace: PathBuf,
     pub interval_ms: u64,
     pub window_ms: Option<u64>,
+    pub stale_after_ms: Option<u64>,
+    pub reader_authorized: bool,
     pub command_timeout_ms: u64,
     pub timestamp_override: Option<String>,
 }
@@ -37,6 +48,8 @@ impl PerfLiveOptions {
             workspace: workspace.into(),
             interval_ms: DEFAULT_INTERVAL_MS,
             window_ms: None,
+            stale_after_ms: None,
+            reader_authorized: true,
             command_timeout_ms: DEFAULT_COMMAND_TIMEOUT_MS,
             timestamp_override: None,
         }
@@ -105,6 +118,28 @@ pub struct PerfLiveSurfaceStats {
     pub qps: Option<f64>,
     pub inflight: Option<u64>,
     pub qos_class_counts: BTreeMap<String, u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation_status: Option<PerfLiveObservationStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation_window_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completed_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub succeeded_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancelled_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lifetime_completed_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lifetime_failed_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lifetime_cancelled_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_sample_age_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_age_ms: Option<u64>,
 }
 
 impl PerfLiveSurfaceStats {
@@ -119,7 +154,35 @@ impl PerfLiveSurfaceStats {
             qps: None,
             inflight: None,
             qos_class_counts: BTreeMap::new(),
+            observation_status: None,
+            observation_window_ms: None,
+            completed_count: None,
+            succeeded_count: None,
+            failed_count: None,
+            cancelled_count: None,
+            lifetime_completed_count: None,
+            lifetime_failed_count: None,
+            lifetime_cancelled_count: None,
+            last_sample_age_ms: None,
+            stale_age_ms: None,
         }
+    }
+
+    #[must_use]
+    pub fn unavailable(surface: &'static str, window_ms: u64) -> Self {
+        let mut stats = Self::for_surface(surface);
+        stats.observation_status = Some(PerfLiveObservationStatus::Unavailable);
+        stats.observation_window_ms = Some(window_ms);
+        stats
+    }
+
+    #[must_use]
+    pub fn stale(surface: &'static str, window_ms: u64, stale_age_ms: u64) -> Self {
+        let mut stats = Self::for_surface(surface);
+        stats.observation_status = Some(PerfLiveObservationStatus::Stale);
+        stats.observation_window_ms = Some(window_ms);
+        stats.stale_age_ms = Some(stale_age_ms);
+        stats
     }
 }
 
@@ -186,11 +249,55 @@ pub struct PerfLiveGraphSnapshot {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PerfLiveHostPressure {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
     pub cpu_user_pct: Option<f64>,
     pub cpu_iowait_pct: Option<f64>,
     pub memory_rss_mb: Option<u64>,
     pub page_cache_mb: Option<u64>,
     pub fsync_latency_p99_ms: Option<u64>,
+}
+
+/// Host-pressure telemetry probe abstraction so unsupported hosts preserve
+/// machine-readable status without panicking or fabricating zero metrics.
+pub trait PerfLiveHostProbe {
+    fn probe(&self) -> PerfLiveHostPressure;
+}
+
+/// Default host-pressure probe reading real process RSS, page cache, and a
+/// bounded single-sample fsync latency measurement when supported by the OS.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemPerfLiveHostProbe;
+
+impl PerfLiveHostProbe for SystemPerfLiveHostProbe {
+    fn probe(&self) -> PerfLiveHostPressure {
+        PerfLiveHostPressure {
+            status: None,
+            cpu_user_pct: None,
+            cpu_iowait_pct: None,
+            memory_rss_mb: current_rss_mb(),
+            page_cache_mb: page_cache_mb(),
+            fsync_latency_p99_ms: measure_one_fsync_latency_ms(),
+        }
+    }
+}
+
+/// Deterministic probe representing an unsupported host where OS memory, CPU,
+/// and fsync metrics cannot be collected.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UnsupportedHostProbe;
+
+impl PerfLiveHostProbe for UnsupportedHostProbe {
+    fn probe(&self) -> PerfLiveHostPressure {
+        PerfLiveHostPressure {
+            status: Some("unsupported".to_owned()),
+            cpu_user_pct: None,
+            cpu_iowait_pct: None,
+            memory_rss_mb: None,
+            page_cache_mb: None,
+            fsync_latency_p99_ms: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
@@ -276,18 +383,41 @@ pub fn collect_perf_live_snapshot<R: SwarmBriefCommandRunner>(
     options: &PerfLiveOptions,
     runner: &R,
 ) -> PerfLiveSnapshot {
+    collect_perf_live_snapshot_with_sources(
+        options,
+        runner,
+        global_perf_live_collector(),
+        &SystemPerfLiveHostProbe,
+        Instant::now(),
+    )
+}
+
+pub fn collect_perf_live_snapshot_with_sources<R: SwarmBriefCommandRunner>(
+    options: &PerfLiveOptions,
+    runner: &R,
+    collector: &PerfLiveCollector,
+    host_probe: &dyn PerfLiveHostProbe,
+    now: Instant,
+) -> PerfLiveSnapshot {
     let status = StatusReport::gather_with_options(&StatusOptions {
         workspace_path: Some(options.workspace.clone()),
         probe_mode: crate::core::status::StatusProbeMode::Full,
     });
     let mut degraded = status_degradations(&status);
-    let surfaces = PerfLiveSurfaces::default();
-    degraded.push(PerfLiveDegradation::warning(
-        "perf_live_surface_metrics_unavailable",
-        "surfaces",
-        "Live per-surface span counters are not yet wired; unmeasured latency, QPS, and inflight fields are null.",
-        Some("Wire tracing span counters for context/search/remember/why/pack_build.".to_owned()),
-    ));
+    let scope_key = PerfLiveScopeKey::from_workspace_path(&options.workspace);
+    let effective_window_ms = options
+        .window_ms
+        .unwrap_or(DEFAULT_PERF_LIVE_OBSERVATION_WINDOW_MS);
+    let (surfaces, surface_degradation) = collector.snapshot_for_scope_at(
+        scope_key,
+        effective_window_ms,
+        options.stale_after_ms,
+        options.reader_authorized,
+        now,
+    );
+    if let Some(surface_degradation) = surface_degradation {
+        degraded.push(surface_degradation);
+    }
 
     let read_pool = PerfLiveReadPool {
         active_pins: usize_to_u64(status.read_pool.active_pins),
@@ -311,7 +441,7 @@ pub fn collect_perf_live_snapshot<R: SwarmBriefCommandRunner>(
         &mut degraded,
     );
     let graph_snapshot = graph_snapshot(&status, &mut degraded);
-    let host_pressure = host_pressure(&mut degraded);
+    let host_pressure = host_pressure_with_probe(host_probe, &mut degraded);
     let bead_activity = bead_activity(
         &options.workspace,
         options.command_timeout_ms,
@@ -619,17 +749,36 @@ fn json_collection_len(value: &Value) -> Option<usize> {
     })
 }
 
-fn host_pressure(degraded: &mut Vec<PerfLiveDegradation>) -> PerfLiveHostPressure {
-    let mut pressure = PerfLiveHostPressure::default();
-    pressure.memory_rss_mb = current_rss_mb();
-    pressure.page_cache_mb = page_cache_mb();
-    pressure.fsync_latency_p99_ms = measure_one_fsync_latency_ms();
-    if pressure.memory_rss_mb.is_none()
-        || pressure.page_cache_mb.is_none()
-        || pressure.cpu_user_pct.is_none()
-        || pressure.cpu_iowait_pct.is_none()
-        || pressure.fsync_latency_p99_ms.is_none()
-    {
+fn host_pressure_with_probe(
+    probe: &dyn PerfLiveHostProbe,
+    degraded: &mut Vec<PerfLiveDegradation>,
+) -> PerfLiveHostPressure {
+    let mut pressure = probe.probe();
+    let measured_count = usize::from(pressure.cpu_user_pct.is_some())
+        + usize::from(pressure.cpu_iowait_pct.is_some())
+        + usize::from(pressure.memory_rss_mb.is_some())
+        + usize::from(pressure.page_cache_mb.is_some())
+        + usize::from(pressure.fsync_latency_p99_ms.is_some());
+
+    if pressure.status.is_none() {
+        pressure.status = Some(
+            match measured_count {
+                0 => "unsupported",
+                5 => "supported",
+                _ => "partial",
+            }
+            .to_owned(),
+        );
+    }
+
+    if measured_count == 0 || pressure.status.as_deref() == Some("unsupported") {
+        degraded.push(PerfLiveDegradation::warning(
+            "perf_live_host_pressure_partial",
+            "hostPressure",
+            "Host-pressure probes are unsupported on this host; unmeasured host metrics are null.",
+            Some("Run on a supported host OS or supply a platform host-pressure probe.".to_owned()),
+        ));
+    } else if measured_count < 5 {
         degraded.push(PerfLiveDegradation::warning(
             "perf_live_host_pressure_partial",
             "hostPressure",
@@ -638,6 +787,11 @@ fn host_pressure(degraded: &mut Vec<PerfLiveDegradation>) -> PerfLiveHostPressur
         ));
     }
     pressure
+}
+
+#[cfg(test)]
+fn host_pressure(degraded: &mut Vec<PerfLiveDegradation>) -> PerfLiveHostPressure {
+    host_pressure_with_probe(&SystemPerfLiveHostProbe, degraded)
 }
 
 fn measure_one_fsync_latency_ms() -> Option<u64> {
@@ -1027,6 +1181,70 @@ mod tests {
 
         let encoded = serde_json::to_value(&snapshot).map_err(|error| error.to_string())?;
         assert!(encoded["refreshLockWaitMsP99"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_host_probe_preserves_machine_readable_status_and_live_surfaces()
+    -> Result<(), String> {
+        let epoch = Instant::now();
+        let collector = PerfLiveCollector::with_epoch(epoch, true);
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let scope = PerfLiveScopeKey::from_workspace_path(temp.path());
+        assert!(collector.record_completed_at(
+            scope,
+            PerfLiveSurface::Search,
+            PerfLiveQosClass::ForegroundRead,
+            true,
+            PerfLiveSpanOutcome::Succeeded,
+            Duration::from_millis(12),
+            epoch + Duration::from_millis(50),
+        ));
+
+        let mut options = PerfLiveOptions::for_workspace(temp.path());
+        options.window_ms = Some(5_000);
+        options.command_timeout_ms = 1;
+        options.timestamp_override = Some("2026-06-13T00:00:00.000Z".to_owned());
+
+        let snapshot = collect_perf_live_snapshot_with_sources(
+            &options,
+            &FakeRunner::default(),
+            &collector,
+            &UnsupportedHostProbe,
+            epoch + Duration::from_millis(100),
+        );
+        assert_eq!(
+            snapshot.host_pressure.status.as_deref(),
+            Some("unsupported")
+        );
+        assert_eq!(snapshot.host_pressure.cpu_user_pct, None);
+        assert_eq!(snapshot.host_pressure.cpu_iowait_pct, None);
+        assert_eq!(snapshot.host_pressure.memory_rss_mb, None);
+        assert_eq!(snapshot.host_pressure.page_cache_mb, None);
+        assert_eq!(snapshot.host_pressure.fsync_latency_p99_ms, None);
+        assert!(
+            snapshot
+                .degraded
+                .iter()
+                .any(|entry| entry.code == "perf_live_host_pressure_partial")
+        );
+        assert!(
+            !snapshot
+                .degraded
+                .iter()
+                .any(|entry| entry.code == "perf_live_surface_metrics_unavailable")
+        );
+        assert_eq!(snapshot.surfaces.search.completed_count, Some(1));
+        assert_eq!(snapshot.surfaces.search.p50_ms, Some(12));
+        assert_eq!(
+            snapshot.surfaces.search.observation_status,
+            Some(PerfLiveObservationStatus::Active)
+        );
+        let encoded: Value =
+            serde_json::from_str(&snapshot.to_json()).map_err(|error| error.to_string())?;
+        assert_eq!(encoded["schema"], PERF_LIVE_SCHEMA_V1);
+        assert_eq!(encoded["hostPressure"]["status"], "unsupported");
+        assert!(encoded["hostPressure"]["fsyncLatencyP99Ms"].is_null());
         Ok(())
     }
 }

@@ -9025,6 +9025,28 @@ pub fn run_search(options: &SearchOptions) -> Result<SearchReport, SearchError> 
     run_search_with_filters(options, None, &[])
 }
 
+fn begin_search_perf_live_span(
+    options: &SearchOptions,
+) -> crate::core::perf_live_metrics::PerfLiveSpanGuard<'static> {
+    crate::core::perf_live_metrics::begin_async_global_span(
+        &options.workspace_path,
+        crate::core::perf_live_metrics::PerfLiveSurface::Search,
+        crate::core::perf_live_metrics::PerfLiveQosClass::ForegroundRead,
+        true,
+    )
+}
+
+fn finish_search_perf_live_span<T>(
+    guard: crate::core::perf_live_metrics::PerfLiveSpanGuard<'static>,
+    result: &Result<T, SearchError>,
+) {
+    match result {
+        Ok(_) => guard.finish_ok(),
+        Err(SearchError::Cancelled(_)) => guard.finish_cancelled(),
+        Err(_) => guard.finish_failed(),
+    }
+}
+
 /// Search a caller-built index with its actual fast embedder. Evaluation
 /// supplies the same deterministic hash embedder used to build the fixture,
 /// so installed host models cannot change its results or trigger downloads.
@@ -9037,7 +9059,8 @@ pub fn run_search_with_embedder(
 ) -> Result<SearchReport, SearchError> {
     let request_timeout = search_request_timeout();
     crate::core::run_cli_with_cx(request_timeout, |cx| async move {
-        run_search_with_performance_and_filters_with_cx_and_reconcile_timeout(
+        let perf_live_guard = begin_search_perf_live_span(options);
+        let result = run_search_with_performance_and_filters_with_cx_and_reconcile_timeout(
             &cx,
             options,
             None,
@@ -9052,7 +9075,9 @@ pub fn run_search_with_embedder(
             false,
         )
         .await
-        .map(|run| run.report)
+        .map(|run| run.report);
+        finish_search_perf_live_span(perf_live_guard, &result);
+        result
     })
     .map_err(|error| SearchError::Index(format!("Failed to start search runtime: {error}")))?
 }
@@ -9265,7 +9290,8 @@ pub(crate) fn run_search_for_daemon_with_runtime(
     match runtime {
         Some(runtime) => {
             crate::core::run_with_runtime_cx(runtime, request_timeout, |cx| async move {
-                run_search_with_performance_and_filters_with_cx_and_reconcile_timeout(
+                let perf_live_guard = begin_search_perf_live_span(options);
+                let result = run_search_with_performance_and_filters_with_cx_and_reconcile_timeout(
                     &cx,
                     options,
                     kind_filter,
@@ -9277,11 +9303,14 @@ pub(crate) fn run_search_for_daemon_with_runtime(
                     record_retrieval_audit,
                     false,
                 )
-                .await
+                .await;
+                finish_search_perf_live_span(perf_live_guard, &result);
+                result
             })
         }
         None => crate::core::run_cli_with_cx(request_timeout, |cx| async move {
-            run_search_with_performance_and_filters_with_cx_and_reconcile_timeout(
+            let perf_live_guard = begin_search_perf_live_span(options);
+            let result = run_search_with_performance_and_filters_with_cx_and_reconcile_timeout(
                 &cx,
                 options,
                 kind_filter,
@@ -9293,7 +9322,9 @@ pub(crate) fn run_search_for_daemon_with_runtime(
                 record_retrieval_audit,
                 false,
             )
-            .await
+            .await;
+            finish_search_perf_live_span(perf_live_guard, &result);
+            result
         })
         .map_err(|error| SearchError::Index(format!("Failed to start search runtime: {error}")))?,
     }
@@ -9311,7 +9342,8 @@ pub async fn run_search_with_performance_and_filters_with_cx(
     typed_field_filters: &[TypedMemoryFieldFilter],
 ) -> Result<SearchPerformanceRun, SearchError> {
     let request_timeout = search_request_timeout();
-    run_search_with_performance_and_filters_with_cx_and_reconcile_timeout(
+    let perf_live_guard = begin_search_perf_live_span(options);
+    let result = run_search_with_performance_and_filters_with_cx_and_reconcile_timeout(
         cx,
         options,
         kind_filter,
@@ -9323,7 +9355,9 @@ pub async fn run_search_with_performance_and_filters_with_cx(
         true,
         false,
     )
-    .await
+    .await;
+    finish_search_perf_live_span(perf_live_guard, &result);
+    result
 }
 
 async fn run_search_with_performance_and_filters_with_cx_and_reconcile_timeout(
@@ -10127,8 +10161,9 @@ pub async fn run_search_seeded_with_cx(
 ) -> Result<SearchReport, SearchError> {
     // Search determinism controls ranking/output replay. Audit rows are durable
     // side effects, so they must remain unique across repeated seeded calls.
+    let perf_live_guard = begin_search_perf_live_span(options);
     let mut audit_ids = SearchAuditIdSource::Ambient;
-    run_search_inner(
+    let result = run_search_inner(
         cx,
         options,
         None,
@@ -10138,7 +10173,9 @@ pub async fn run_search_seeded_with_cx(
         true,
         None,
     )
-    .await
+    .await;
+    finish_search_perf_live_span(perf_live_guard, &result);
+    result
 }
 
 pub fn run_search_with_read_connection(
@@ -10185,9 +10222,10 @@ pub async fn run_search_with_read_connection_with_cx(
     options: &SearchOptions,
     read_connection: &DbConnection,
 ) -> Result<SearchReport, SearchError> {
+    let perf_live_guard = begin_search_perf_live_span(options);
     let determinism = Deterministic::from_seed(0);
     let mut audit_ids = SearchAuditIdSource::Ambient;
-    run_search_inner(
+    let result = run_search_inner(
         cx,
         options,
         Some(read_connection),
@@ -10197,7 +10235,9 @@ pub async fn run_search_with_read_connection_with_cx(
         true,
         None,
     )
-    .await
+    .await;
+    finish_search_perf_live_span(perf_live_guard, &result);
+    result
 }
 
 pub fn run_search_with_read_connection_seeded(
@@ -10220,8 +10260,9 @@ pub async fn run_search_with_read_connection_seeded_with_cx(
 ) -> Result<SearchReport, SearchError> {
     // Search determinism controls ranking/output replay. Audit rows are durable
     // side effects, so they must remain unique across repeated seeded calls.
+    let perf_live_guard = begin_search_perf_live_span(options);
     let mut audit_ids = SearchAuditIdSource::Ambient;
-    run_search_inner(
+    let result = run_search_inner(
         cx,
         options,
         Some(read_connection),
@@ -10231,7 +10272,9 @@ pub async fn run_search_with_read_connection_seeded_with_cx(
         true,
         None,
     )
-    .await
+    .await;
+    finish_search_perf_live_span(perf_live_guard, &result);
+    result
 }
 
 pub fn run_search_with_read_connection_seeded_and_audit_connection(
@@ -10262,8 +10305,9 @@ pub async fn run_search_with_read_connection_seeded_and_audit_connection_with_cx
 ) -> Result<SearchReport, SearchError> {
     // Search determinism controls ranking/output replay. Audit rows are durable
     // side effects, so they must remain unique across repeated seeded calls.
+    let perf_live_guard = begin_search_perf_live_span(options);
     let mut audit_ids = SearchAuditIdSource::Ambient;
-    run_search_inner(
+    let result = run_search_inner(
         cx,
         options,
         Some(read_connection),
@@ -10273,7 +10317,9 @@ pub async fn run_search_with_read_connection_seeded_and_audit_connection_with_cx
         true,
         None,
     )
-    .await
+    .await;
+    finish_search_perf_live_span(perf_live_guard, &result);
+    result
 }
 
 pub fn run_context_search_with_read_connection_seeded_and_audit_connection(

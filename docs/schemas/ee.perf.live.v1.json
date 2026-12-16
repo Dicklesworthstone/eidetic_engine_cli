@@ -79,7 +79,21 @@
         "qosClassCounts": {
           "type": "object",
           "additionalProperties": { "type": "integer", "minimum": 0 }
-        }
+        },
+        "observationStatus": {
+          "type": "string",
+          "enum": ["active", "idle", "cold_start", "stale", "unavailable"]
+        },
+        "observationWindowMs": { "type": "integer", "minimum": 1 },
+        "completedCount": { "type": "integer", "minimum": 0 },
+        "succeededCount": { "type": "integer", "minimum": 0 },
+        "failedCount": { "type": "integer", "minimum": 0 },
+        "cancelledCount": { "type": "integer", "minimum": 0 },
+        "lifetimeCompletedCount": { "type": "integer", "minimum": 0 },
+        "lifetimeFailedCount": { "type": "integer", "minimum": 0 },
+        "lifetimeCancelledCount": { "type": "integer", "minimum": 0 },
+        "lastSampleAgeMs": { "type": "integer", "minimum": 0 },
+        "staleAgeMs": { "type": "integer", "minimum": 0 }
       }
     },
     "readPool": {
@@ -150,6 +164,10 @@
       "additionalProperties": false,
       "required": ["cpuUserPct", "cpuIowaitPct", "memoryRssMb", "pageCacheMb", "fsyncLatencyP99Ms"],
       "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["supported", "partial", "unsupported"]
+        },
         "cpuUserPct": { "type": ["number", "null"], "minimum": 0 },
         "cpuIowaitPct": { "type": ["number", "null"], "minimum": 0 },
         "memoryRssMb": { "type": ["integer", "null"], "minimum": 0 },

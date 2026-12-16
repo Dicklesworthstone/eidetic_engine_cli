@@ -49706,13 +49706,18 @@ where
     };
 
     let run_pack = || {
-        run_context_pack_with_daemon_retrieval_and_profile(
-            &options,
-            PACK_COMMAND,
-            named_profile_input.as_ref(),
-            args.use_daemon,
-            args.daemon_socket.as_deref(),
-            args.mesh_mode,
+        crate::core::perf_live_metrics::with_surface_override(
+            crate::core::perf_live_metrics::PerfLiveSurface::PackBuild,
+            || {
+                run_context_pack_with_daemon_retrieval_and_profile(
+                    &options,
+                    PACK_COMMAND,
+                    named_profile_input.as_ref(),
+                    args.use_daemon,
+                    args.daemon_socket.as_deref(),
+                    args.mesh_mode,
+                )
+            },
         )
     };
     if args.explain_performance {

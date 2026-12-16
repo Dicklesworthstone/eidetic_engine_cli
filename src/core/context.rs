@@ -3529,8 +3529,77 @@ async fn run_context_pack_with_performance_inner(
     .await
 }
 
+fn resolve_context_perf_live_surface(
+    command: &str,
+    pack_record_persistence: PackRecordPersistence,
+) -> Option<crate::core::perf_live_metrics::PerfLiveSurface> {
+    if matches!(
+        pack_record_persistence,
+        PackRecordPersistence::SpeculativeL2Only
+    ) {
+        return None;
+    }
+    if let Some(override_surface) = crate::core::perf_live_metrics::current_surface_override() {
+        return Some(override_surface);
+    }
+    match command {
+        "pack_build" | "pack-build" => {
+            Some(crate::core::perf_live_metrics::PerfLiveSurface::PackBuild)
+        }
+        "context" | "pack" => Some(crate::core::perf_live_metrics::PerfLiveSurface::Context),
+        _ => None,
+    }
+}
+
 #[allow(clippy::expect_used, clippy::too_many_arguments)]
 async fn run_context_pack_attempt(
+    options: &ContextPackOptions,
+    command: &'static str,
+    determinism: &mut Deterministic<Seed>,
+    pack_record_persistence: PackRecordPersistence,
+    control: ContextPackControl<'_>,
+    fast_embedder_override: Option<Arc<dyn crate::search::Embedder>>,
+    search_provider: Option<&ContextSearchProvider<'_>>,
+    attempt: ContextPackAttempt,
+    coalesced_out: Option<&mut Option<ContextPackCoalescedMeta>>,
+) -> Result<ContextPackPerformanceRun, ContextPackError> {
+    let perf_live_guard =
+        resolve_context_perf_live_surface(command, pack_record_persistence).map(|surface| {
+            crate::core::perf_live_metrics::begin_async_global_span(
+                &options.workspace_path,
+                surface,
+                crate::core::perf_live_metrics::PerfLiveQosClass::ForegroundRead,
+                true,
+            )
+        });
+    let result = run_context_pack_attempt_inner(
+        options,
+        command,
+        determinism,
+        pack_record_persistence,
+        control,
+        fast_embedder_override,
+        search_provider,
+        attempt,
+        coalesced_out,
+    )
+    .await;
+    if let Some(guard) = perf_live_guard {
+        match &result {
+            Ok(_) => guard.finish_ok(),
+            Err(
+                ContextPackError::Cancelled(_)
+                | ContextPackError::DeadlineExceeded(_)
+                | ContextPackError::Search(SearchError::Cancelled(_)),
+            ) => guard.finish_cancelled(),
+            Err(_) => guard.finish_failed(),
+        }
+    }
+    result
+}
+
+#[allow(clippy::expect_used, clippy::too_many_arguments)]
+async fn run_context_pack_attempt_inner(
     options: &ContextPackOptions,
     command: &'static str,
     determinism: &mut Deterministic<Seed>,
@@ -3845,7 +3914,7 @@ async fn run_context_pack_attempt(
         drop(validated_handoff_feedback);
         drop(read_snapshot);
         trace.record_elapsed("daemonHandoffRejected", total_start);
-        let mut run = Box::pin(run_context_pack_attempt(
+        let mut run = Box::pin(run_context_pack_attempt_inner(
             options,
             command,
             determinism,
