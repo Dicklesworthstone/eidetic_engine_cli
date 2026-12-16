@@ -83,20 +83,24 @@ CALL_TOKEN = re.compile(
 ASSIGNMENT = re.compile(r"""([A-Za-z_]\w*)(\+?)=((?:[^\s'"\\;&|]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")*)""")
 # Match complete words here. Only env interprets them as options or
 # assignments, after shell quote removal (even in the middle of a name).
-ENV_WORD = r"""(?:[^\s'"\\;&|]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+"""
+ENV_WORD = re.compile(r"""(?!#)(?:[^\s'"\\;&|]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+\s+""")
+ENV_OPTION = re.compile(r"-(i*)([uC])(.*)|--(unset|chdir)(?:=(.*))?")
 STANDALONE = re.compile(
     rf"(?P<export>export\s+)?(?P<assignments>{ASSIGNMENT.pattern}(?:\s+{ASSIGNMENT.pattern})*)(?:\s+#.*)?"
 )
-SPAWN = re.compile(
-    r"""(?:^(?:\(\s*)?|\$\(\s*|[;&|]\s*)(?:(?:if|elif|then|else|while|until|do)\s+)*"""
-    rf"""(?:!\s+)?(?:time\s+)?(?P<assignments>(?:{ASSIGNMENT.pattern}\s+)*)"""
-    r"""(?:(?:exec|command|e2e_log_command)\s+(?:--\s+)?)?"""
-    rf"""(?:env\s+(?P<env_args>(?:{ENV_WORD}\s+)*?))?"""
-    r"""(?:\$\{env_(?:args|overrides)\[@\]\+\S+\s+)?"""
+EE_COMMAND = re.compile(
     r"""["']?(?:\$\{?(?:REAL_EE|LIVE_EE_BIN|EE_BIN(?:ARY|_RESOLVED|_ABS)?)\}?|ee|"""
     r"""harness_ee(?:_with_env|_expect_error|_timed)?|run_ee(?:_json)?(?:_env)?|ee_json|ee_workspace|"""
     r"""run_capture|capture_ee|ee_capture|invoke_ee|ee_assert_(?:ok|fail|json|exit))"""
     r"""["']?(?=[\s;&|)]|$)"""
+)
+# Require a command here. An optional prefix alone would consume the
+# start of a substitution such as result=$(ee status) as an assignment.
+COMMAND_PREFIX = re.compile(
+    r"""(?:^(?:\(\s*)?|\$\(\s*|[;&|]\s*)(?:(?:if|elif|then|else|while|until|do)\s+)*"""
+    rf"""(?:!\s+)?(?:time\s+)?(?P<assignments>(?:{ASSIGNMENT.pattern}\s+)*)"""
+    r"""(?:(?:exec|command|e2e_log_command)\s+(?:--\s+)?)?"""
+    rf"""(?:["']?(?:/usr/bin/|/bin/)?env["']?\s+|(?={EE_COMMAND.pattern}))"""
 )
 
 
@@ -125,35 +129,57 @@ def shell_lines(text: str) -> Iterator[str]:
         yield line
 
 
-def launches(line: str) -> Iterator[tuple[set[str], set[str], set[str], bool]]:
-    """Yield prefix assignments, env assignments, unsets and the clear flag."""
-    for spawn in SPAWN.finditer(line):
+def launches(line: str) -> Iterator[tuple[set[str], set[str], set[str], bool, bool]]:
+    """Yield shell and env assignments, unsets, clear flag and unknown env changes."""
+    for spawn in COMMAND_PREFIX.finditer(line):
         assigned = {name for name, _, _ in ASSIGNMENT.findall(spawn["assignments"])}
         restored: set[str] = set()
         removed: set[str] = set()
         clear = False
+        dynamic = False
         options = True
-        args = iter(shlex.split(spawn["env_args"] or ""))
-        for arg in args:
+        pos = spawn.end()
+        # Consume an option's operand before looking for the executable.
+        # In "env -u ee -u HOME ee", only the second ee is a command.
+        while not EE_COMMAND.match(line, pos):
+            word = ENV_WORD.match(line, pos)
+            if not word:
+                break
+            pos = word.end()
+            arg = shlex.split(word[0])[0]
             if options and arg == "--":
                 options = False
-            elif options and arg in ("-i", "--ignore-environment", "-"):
+            elif options and (arg in ("--ignore-environment", "-") or re.fullmatch("-i+", arg)):
                 clear = True
-            elif options and arg in ("-u", "--unset"):
-                name = next(args, None)
-                if name is None:
-                    break
-                removed.add(name)
-            elif options and arg.startswith(("-u", "--unset=")):
-                removed.add(arg[2:] if arg.startswith("-u") else arg.removeprefix("--unset="))
+            elif options and (option := ENV_OPTION.fullmatch(arg)):
+                flags, short, attached, long_name, value = option.groups()
+                clear |= bool(flags)
+                if short:
+                    value = attached or None
+                if value is None:
+                    operand = ENV_WORD.match(line, pos)
+                    if not operand:
+                        break
+                    pos = operand.end()
+                    value = shlex.split(operand[0])[0]
+                if short == "C" or long_name == "chdir":
+                    # Changing directory can redirect workspace discovery.
+                    dynamic = True
+                else:
+                    dynamic |= "$" in value
+                    removed.add(value)
             elif "=" in arg and not arg.startswith("-"):
                 options = False
-                restored.add(arg.partition("=")[0])
+                name = arg.partition("=")[0]
+                dynamic |= "$" in name
+                restored.add(name)
+            elif "$" in arg:
+                dynamic = True
             else:
                 # "env echo ee" runs echo, not ee.
                 break
         else:
-            yield assigned, restored, removed, clear
+            yield assigned, restored, removed, clear, dynamic
 
 
 def spawns_ee(text: str) -> bool:
@@ -375,8 +401,10 @@ def check_commands(
                     trusted.add(name)
                 elif word != "export" or unexport or "=" in arg or name in REDIRECTS:
                     trusted.discard(name)
-        for assigned, restored, removed, clear in spawns:
+        for assigned, restored, removed, clear, dynamic in spawns:
             dispatched = True
+            if dynamic:
+                overrides.add("env")
             if not ROOTS <= trusted or (clear and not ROOTS <= restored):
                 return "unisolated"
             if (removed & ROOTS) - restored:
@@ -752,6 +780,14 @@ def self_test() -> int:
     arm("a log description alone is not a launch", not spawns_ee('command="resolve ee binary"'))
     for command in (
         "env -u HOME ee status",
+        "/usr/bin/env -u HOME ee status",
+        'command "/bin/env" -u HOME ee status',
+        "'env' -u HOME ee status",
+        "env -iuEE_AGENT_NAME ee status",
+        "env -iu HOME ee status",
+        "env -u ee -u HOME ee status",
+        'env -C "$root" -u HOME ee status',
+        "env --chdir=ee -u HOME ee status",
         'env "-u" HOME ee status',
         "env -u'HOM'E ee status",
         'env "--unset=XDG_STATE_HOME" ee status',
@@ -772,6 +808,11 @@ def self_test() -> int:
             isolation_status(source + setup + spawn + command) == "unisolated")
     for command in (
         "env -u HOME HOME=/other ee status",
+        '"/usr/bin/env" EE_DATABASE_PATH=/other ee status',
+        'env "$name=$value" ee status',
+        'env -u "$name" ee status',
+        'env "${args[@]}" ee status',
+        'env -C "$other" ee status',
         "env -u EE_AGENT_NAME EE_DATABASE_PATH=/other ee status",
         'env "EE_DATABASE_PATH"=/other ee status',
         'env EE_"DATABASE_PATH"=/other ee status',
@@ -785,6 +826,15 @@ def self_test() -> int:
         isolation_status(source + setup + "env -u EE_AGENT_NAME \\\n  ee status") == "isolated")
     arm("env prose is inert", not spawns_ee('echo "env -i ee status"'))
     arm("env command arguments are inert", not spawns_ee('env NOTE=a echo ee status'))
+    arm("absolute env command arguments are inert", not spawns_ee('/usr/bin/env echo ee status'))
+    arm("env operand is inert", not spawns_ee('env -u ee echo sample'))
+    arm("unquoted capture counts as a launch",
+        isolation_status(source + setup + 'result=$(ee_workspace status)') == "isolated")
+    arm("unquoted capture loses HOME",
+        isolation_status(source + setup + spawn + 'result=$(/usr/bin/env -u HOME ee status)')
+        == "unisolated")
+    arm("a dynamic value cannot change a literal name",
+        isolation_status(source + setup + '/usr/bin/env NOTE="$text" ee status') == "isolated")
     arm("env unsets a temporary storage override",
         isolation_status(source + setup + 'EE_DATABASE_PATH=/other env "-u" EE_DATABASE_PATH ' + spawn)
         == "isolated")
