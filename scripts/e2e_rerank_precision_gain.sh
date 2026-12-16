@@ -66,15 +66,13 @@ fi
 
 REQUIRE_RERANK="${EE_E2E_REQUIRE_RERANK:-0}"
 
-ROOT_BASE="${EE_E2E_TMPDIR:-${TMPDIR:-/tmp}}"
-ROOT="$(mktemp -d "${ROOT_BASE%/}/ee-rerank-precision-e2e.XXXXXX")"
+ROOT_BASE="$(e2e_temp_root)" || exit 3
+ROOT="$(mktemp -d "${ROOT_BASE%/}/ee-rerank-precision-e2e.XXXXXX")" || exit 3
 WORKSPACE="${ROOT}/workspace"
-HOME_DIR="${ROOT}/home"
 LOG_DIR="${ROOT}/logs"
 EVENT_LOG="${LOG_DIR}/events.jsonl"
-mkdir -p "${WORKSPACE}" "${HOME_DIR}" "${LOG_DIR}"
+mkdir -p "${WORKSPACE}" "${LOG_DIR}"
 ee_isolate_data_dirs "${ROOT}"
-export HOME="${HOME_DIR}"
 : >"${EVENT_LOG}"
 
 TEST_ID="rerank_precision_gain_e2e"
@@ -130,7 +128,7 @@ run_ee_json() {
     log_step "${label}"
     local exit_code
     set +e
-    env HOME="${HOME_DIR}" NO_COLOR=1 "${REAL_EE}" --workspace "${WORKSPACE}" "$@" >"${stdout_file}" 2>"${stderr_file}"
+    env NO_COLOR=1 "${REAL_EE}" --workspace "${WORKSPACE}" "$@" >"${stdout_file}" 2>"${stderr_file}"
     exit_code=$?
     set -e
     emit_event "command_end" "$(jq -cn --arg bead "${BEAD}" --arg label "${label}" \

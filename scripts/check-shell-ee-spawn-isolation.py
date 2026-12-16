@@ -56,12 +56,15 @@ FUNCTION = re.compile(r"^(?:function\s+)?(\w+)\s*\(\s*\)\s*\{")
 CAPTURE = re.compile(
     r'^(?:(?:local|export|readonly|declare)\s+)?[A-Za-z_]\w*="?\$\(\s*(\w+)(?=[\s)])'
 )
-CHILD_CALL = re.compile(r"^(\w+)(?:\s+[^;&|#]*)?(?:(?<![<>])&(?![&>])|\|(?!\|))")
+# Skip quoted words, escapes and descriptor redirections before looking for
+# the operator that ends the first command. A helper in "prep 2>&1 &" runs
+# in a child just as "prep &" does.
+CALL_TOKEN = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.|(?<!\S)\#.*|[<>]&|&>>?|&&|\|\||[;&|]""")
 CONDITION_CALL = re.compile(r"^(?:if|elif|while|until)\s+(?:!\s+)?(\w+)(?=[\s;]|$)")
 CASE_CALL = re.compile(r"^[\w.*?|/-]+\)\s+(\w+)(?:\s+[^;&|]*)?\s*;;(?:\s*#.*)?$")
 SPAWN = re.compile(
     r"""(?:^|\$\(|[;&|]\s*|\b(?:if|then|exec|command|env|e2e_log_command)\s+)"""
-    r"""(?:!\s+)?(?:[A-Za-z_]\w*=\S+\s+)*"""
+    r"""(?:!\s+)?(?P<assignments>(?:[A-Za-z_]\w*=\S+\s+)*)"""
     r"""(?:\$\{env_(?:args|overrides)\[@\]\+\S+\s+)?"""
     r"""["']?(?:\$\{?(?:REAL_EE|LIVE_EE_BIN|EE_BIN(?:ARY|_RESOLVED|_ABS)?)\}?|ee|"""
     r"""harness_ee(?:_with_env|_expect_error|_timed)?|run_ee(?:_json)?(?:_env)?|ee_json|ee_workspace|"""
@@ -87,6 +90,14 @@ def spawns_ee(text: str) -> bool:
     )
 
 
+def child_command(line: str) -> bool:
+    for match in CALL_TOKEN.finditer(line):
+        token = match[0]
+        if token in ("&", "|", "&&", "||", ";"):
+            return token in ("&", "|")
+    return False
+
+
 def isolation_status(text: str) -> str:
     """Follow straight-line setup, including the common main -> setup idiom."""
     functions: dict[str, list[str]] = {}
@@ -106,7 +117,7 @@ def isolation_status(text: str) -> str:
         if header := FUNCTION.match(line):
             body = functions[header[1]] = []
             line = line[header.end() :].strip()
-            if line.endswith("}"):
+            if re.search(r"(?:^|[;\s])\}$", line):
                 body.append(line[:-1].rstrip(" ;"))
                 body = commands
             elif line:
@@ -117,12 +128,14 @@ def isolation_status(text: str) -> str:
             continue
         body.append(line)
 
-    return check_commands(commands, functions, set(), set(), ())
+    overrides: set[str] = set()
+    status = check_commands(commands, functions, set(), set(), (), overrides)
+    return "unresolved" if overrides and status == "isolated" else status
 
 
 def check_commands(
     commands: list[str], functions: dict[str, list[str]], loaded: set[str],
-    exported: set[str], ancestors: tuple[str, ...],
+    exported: set[str], ancestors: tuple[str, ...], overrides: set[str],
 ) -> str:
     branches: list[tuple[set[str], set[str]]] = []
     dispatched = False
@@ -136,6 +149,10 @@ def check_commands(
         if not line:
             continue
         word = line.split()[0]
+        # Bash permits a control operator immediately after a function name.
+        adjacent = re.match(r"^(\w+)[&|]", word)
+        if adjacent and adjacent[1] in functions:
+            word = adjacent[1]
         if word in ("if", "case", "for", "while", "until"):
             branches.append((loaded.copy(), exported.copy()))
         if word in ("else", "elif", "fi", "esac", "done") and branches:
@@ -160,13 +177,14 @@ def check_commands(
         branch = CONDITION_CALL.match(line) or CASE_CALL.match(line)
         # Background jobs and the first command of a pipeline also run
         # with a copy of the invoking shell's environment.
-        subshell = None if branch else CAPTURE.match(line) or CHILD_CALL.match(line)
-        call = branch or subshell
-        if call and call[1] in functions and call[1] not in callers:
-            name = call[1]
+        capture = CAPTURE.match(line)
+        subshell = not branch and (capture is not None or (word in functions and child_command(line)))
+        call = branch or capture
+        name = call[1] if call else word
+        if (branch or subshell) and name in functions and name not in callers:
             child_loaded, child_exported = loaded.copy(), exported.copy()
             child = check_commands(
-                functions[name], functions, child_loaded, child_exported, (*callers, name)
+                functions[name], functions, child_loaded, child_exported, (*callers, name), overrides
             )
             if child == "unisolated":
                 return child
@@ -175,7 +193,8 @@ def check_commands(
                 loaded.intersection_update(child_loaded)
                 exported.intersection_update(child_exported)
         # Substitutions in a setup argument execute before the helper.
-        if SPAWN.search(line) and "$(" in line and not ROOTS <= exported:
+        spawn = SPAWN.search(line)
+        if spawn and "$(" in line and not ROOTS <= exported:
             return "unisolated"
         if source := SOURCE.fullmatch(line):
             path = source[1]
@@ -197,7 +216,7 @@ def check_commands(
                 (command, (*callers, word)) for command in reversed(functions[word])
             )
             continue
-        if match := re.fullmatch(r"(export\s+)?(\w+)=(\S+)", line):
+        if match := re.fullmatch(r"(export\s+)?(\w+)=(\S+)(?:\s+#.*)?", line):
             export, name, value = match.groups()
             if name in ROOTS:
                 exported.discard(name)
@@ -209,10 +228,14 @@ def check_commands(
                     exported.add(name)
         if word == "unset":
             exported.difference_update(line.split()[1:])
-        if SPAWN.search(line):
+        if spawn:
             dispatched = True
             if not ROOTS <= exported:
                 return "unisolated"
+            # Per-command roots may be intentional fixtures, but prior
+            # exports alone cannot establish where the child reads.
+            assigned = set(re.findall(r"(?:^|\s)(\w+)=", spawn["assignments"]))
+            overrides.update(assigned & (ROOTS | {"EE_DATABASE_PATH", "EE_INDEX_DIR", "XDG_RUNTIME_DIR"}))
     return "isolated" if dispatched else "unresolved"
 
 
@@ -438,8 +461,15 @@ def self_test() -> int:
         ("no argument", source + "ee_isolate_data_dirs # scratch\n" + spawn),
         ("background setup", source + "ee_isolate_data_dirs tmp &\n" + spawn),
         ("background helper", prepare + "prepare &\n" + spawn),
+        ("redirected background helper", prepare + "prepare 2>&1 &\n" + spawn),
+        ("redirected pipeline", prepare + "prepare >out 2>&1 | cat\n" + spawn),
+        ("quoted argument before background", prepare + "prepare '#tag' &\n" + spawn),
+        ("commented inherited export", source + setup + 'export HOME="$HOME" # inherited\n' + spawn),
+        ("expansion on function header", 'run() { echo ${HOME}\nee status\n}\nrun\n' + source + setup + spawn),
         ("piped helper", prepare + "prepare tmp | cat\n" + spawn),
         ("piped reader", reader + "read_pack | cat\n" + source + setup + spawn),
+        ("adjacent pipeline", reader + "read_pack|cat\n" + source + setup + spawn),
+        ("adjacent background", reader + "read_pack&\n" + source + setup + spawn),
         ("first command on function header", 'run() { ee status\n}\nrun\n' + source + setup + spawn),
         ("sourcing the harness alone", 'source "$DIR/lib/e2e_harness.sh"\n' + spawn),
         (
@@ -476,6 +506,8 @@ def self_test() -> int:
         ("called function", source + "prepare() {\n" + setup + "}\nprepare\n" + spawn),
         ("foreground helper", prepare + "prepare || exit 3\n" + spawn),
         ("redirected helper", prepare + "prepare 2>&1\n" + spawn),
+        ("quoted control characters", prepare + "prepare '&' \"|\" # &\n" + spawn),
+        ("escaped ampersand", prepare + "prepare \\&\n" + spawn),
         ("background unset", source + setup + "clear_root() { unset HOME; }\nclear_root &\n" + spawn),
         ("harness storage helper", 'source "$DIR/lib/e2e_harness.sh"\n' + setup + spawn),
         (
@@ -489,6 +521,17 @@ def self_test() -> int:
         "indirect invocation stays unresolved",
         isolation_status('runner "$EE_BIN"') == "unresolved",
     )
+    for key in ("HOME", "XDG_DATA_HOME", "EE_DATABASE_PATH", "EE_INDEX_DIR"):
+        override = f'env {key}="$alternate" '
+        arm(f"command override of {key} needs inspection",
+            isolation_status(source + setup + override + spawn) == "unresolved")
+        arm(f"nested override of {key} needs inspection",
+            isolation_status(reader.replace('"$EE_BIN"', override + '"$EE_BIN"') + source + setup + capture)
+            == "unresolved")
+    arm("unrelated command settings preserve the isolated store",
+        isolation_status(source + setup + "env NO_COLOR=1 " + spawn) == "isolated")
+    arm("override cannot mask an earlier unsafe command",
+        isolation_status(spawn + source + setup + 'HOME="$alternate" ' + spawn) == "unisolated")
 
     arm(
         "a file ABOVE its baseline row fails",

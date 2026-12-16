@@ -60,19 +60,17 @@ if ! ee_require_current_binary "${REAL_EE}" "e2e_similar_scope"; then
     exit 3
 fi
 
-ROOT_BASE="${EE_E2E_TMPDIR:-${TMPDIR:-/tmp}}"
-ROOT="$(mktemp -d "${ROOT_BASE%/}/ee-similar-scope-e2e.XXXXXX")"
+ROOT_BASE="$(e2e_temp_root)" || exit 3
+ROOT="$(mktemp -d "${ROOT_BASE%/}/ee-similar-scope-e2e.XXXXXX")" || exit 3
 SHARED_DB="${ROOT}/shared/ee.db"
 WS_A="${ROOT}/ws_a"
 WS_B="${ROOT}/ws_b"
 IDX_A="${ROOT}/idx_a"
 IDX_B="${ROOT}/idx_b"
-HOME_DIR="${ROOT}/home"
 LOG_DIR="${ROOT}/logs"
 EVENT_LOG="${LOG_DIR}/events.jsonl"
-mkdir -p "${ROOT}/shared" "${WS_A}" "${WS_B}" "${IDX_A}" "${IDX_B}" "${HOME_DIR}" "${LOG_DIR}"
+mkdir -p "${ROOT}/shared" "${WS_A}" "${WS_B}" "${IDX_A}" "${IDX_B}" "${LOG_DIR}"
 ee_isolate_data_dirs "${ROOT}"
-export HOME="${HOME_DIR}"
 : >"${EVENT_LOG}"
 
 TEST_ID="similar_scope_e2e"
@@ -134,7 +132,7 @@ run_ee() {
     errfile="${outfile%.json}.stderr.txt"
     log_step "${label}"
     set +e
-    env HOME="${HOME_DIR}" NO_COLOR=1 EE_DATABASE_PATH="${SHARED_DB}" "${REAL_EE}" "$@" >"${outfile}" 2>"${errfile}"
+    env NO_COLOR=1 EE_DATABASE_PATH="${SHARED_DB}" "${REAL_EE}" "$@" >"${outfile}" 2>"${errfile}"
     LAST_EXIT=$?
     set -e
     LAST_STDOUT_FILE="${outfile}"

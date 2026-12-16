@@ -189,11 +189,11 @@ fi
     source scripts/lib/e2e_harness.sh
     HARNESS_TEST_NAME="relative"
     cd -P "$WORK" || exit 1
-    mkdir "temp parent" || exit 1
-    export EE_E2E_TMPDIR="temp parent//./" EE_E2E_KEEP=1
+    mkdir -p "temp parent/child" || exit 1
+    export EE_E2E_TMPDIR="temp parent//./child/./" EE_E2E_KEEP=1
     ws=
     with_temp_workspace ws
-    [[ "$ws" == "$PWD/temp parent/"* ]] || exit 1
+    [[ "${ws%/*}" == "$PWD/temp parent/child" ]] || exit 1
     cd "$ws" || exit 1
     [[ "$ws" -ef . && "$HOME" -ef home && "$EE_INDEX_DIR" -ef index ]] || exit 1
     [[ "$EE_DATABASE_PATH" == "$ws/db/ee.db" && "${EE_DATABASE_PATH%/*}" -ef db ]] || exit 1
@@ -236,6 +236,57 @@ else
     FAILURES=$((FAILURES + 1))
 fi
 
+# The overhaul setup writes diagnostics even when workspace creation fails.
+# A refusal alone cannot establish that none escaped through a linked parent.
+(
+    export EE_AGENT_BUILD_ROOT="$WORK/unused" EE_BINARY="$WORK/no-binary"
+    export EE_E2E_KEEP_WORKSPACE=1 EE_E2E_WORKSPACE_CREATE_FAKE_HANG=1
+    export EE_E2E_WORKSPACE_CREATE_TIMEOUT_SECONDS=0.1 EE_TEST_LOG_PATH=""
+    unset EE_E2E_SETUP_META_DIR EE_E2E_RETENTION_MANIFEST
+    # shellcheck source=scripts/e2e_overhaul/lib/shared.sh
+    source "$REPO_ROOT/scripts/e2e_overhaul/lib/shared.sh" || exit 1
+    cd -P "$WORK" || exit 1
+    mkdir external || exit 1
+    ln -s external alias || exit 1
+    export EE_E2E_TMPDIR="scratch"
+    for dest in workspace metadata manifest name; do
+        (
+            case "$dest" in
+                workspace) export EE_E2E_TMPDIR="alias/tmp" ;;
+                metadata) export EE_E2E_SETUP_META_DIR="alias/meta" ;;
+                manifest) export EE_E2E_RETENTION_MANIFEST="alias/manifest" ;;
+                name) epic_setup "../unexpected"; exit 1 ;;
+            esac
+            epic_setup linked
+        ) 2>"$dest-refusal.err"
+        [ "$?" = 3 ] || exit 1
+    done
+    entries="$(find external -mindepth 1 -print)" || exit 1
+    [[ -z "$entries" && ! -e scratch ]] || exit 1
+    (epic_setup timeout) 2>timeout.err
+    [ "$?" = 3 ] || exit 1
+    python3 - "$PWD/scratch" <<'PY' || exit 1
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+manifest, = root.glob("ee-e2e-timeout-setup-*/e2e_retention_manifest.json")
+report = json.loads(manifest.read_text(encoding="utf-8"))
+meta = Path(report["workspace_meta_path"])
+result = json.loads(meta.read_text(encoding="utf-8"))
+if (report["phase"] != "workspace_create_failed" or meta.parent != manifest.parent
+        or result["tmpRoot"] != str(root) or result["timedOut"] is not True):
+    sys.exit("setup timeout lost its diagnostic files")
+PY
+)
+if [ "$?" = 0 ]; then
+    printf '  ok    overhaul setup confines workspace and timeout diagnostics\n'
+else
+    printf '  FAIL  overhaul setup isolation or timeout diagnostics\n'
+    FAILURES=$((FAILURES + 1))
+fi
+
 # Exercise the shared verifier without a CLI. The missing-writer case has
 # exactly as many hits as writers, including one from the seed.
 (
@@ -245,7 +296,7 @@ import json
 from pathlib import Path
 import sys
 
-for case in ("ok", "missing", "duplicate", "foreign", "reader", "count"):
+for case in ("ok", "missing", "duplicate", "foreign", "reader", "count", "unseeded", "workspace"):
     root = Path(sys.argv[1]) / case
     root.mkdir()
     db = str(root / "workspace" / ".ee" / "ee.db")
@@ -262,15 +313,17 @@ for case in ("ok", "missing", "duplicate", "foreign", "reader", "count"):
         memory = f"mem_{i:026d}"
         emit("seed.json" if i == 0 else f"remember-{i}.json", "remember", persisted=True, dry_run=False,
              memoryId=memory, memory_id=memory, content=content,
+             workspace_id="wsp_wrong" if case == "workspace" and i == 2 else "wsp_test",
              database_path="outside" if case == "foreign" and i == 2 else db)
         hits.append(dict(memoryId=memory, docId=memory, content=content))
-    emit("read-1.json", "search", status="success", query="sample seed", results=hits[:1],
+    emit("read-1.json", "search", status="success", query="sample seed", errors=[],
+         results=hits[1:2] if case == "unseeded" else hits[:1],
          resultCount=0 if case == "reader" else 1)
     if case == "missing":
         hits.pop()
     if case == "duplicate":
         hits[-1] = hits[1]
-    emit("search.json", "search", status="success", query="sample", results=hits, resultCount=len(hits))
+    emit("search.json", "search", status="success", query="sample", errors=[], results=hits, resultCount=len(hits))
 PY
     count="$(ee_index_memory_count "$WORK/ok/status.json" "$WORK/ok/workspace")" || exit 1
     [ "$count" = 3 ] || exit 1
@@ -279,7 +332,7 @@ PY
     fi
     hits="$(ee_verify_concurrent_writes "$WORK/ok" sample 2 1)" || exit 1
     [ "$hits" = 3 ] || exit 1
-    for invalid in missing duplicate foreign reader; do
+    for invalid in missing duplicate foreign reader unseeded workspace; do
         if ee_verify_concurrent_writes "$WORK/$invalid" sample 2 1 2>"$WORK/$invalid.err"; then
             exit 1
         fi
@@ -297,5 +350,5 @@ if [ "$FAILURES" -ne 0 ]; then
     printf 'e2e_harness_test: %d arm(s) FAILED (work kept at %s)\n' "$FAILURES" "$WORK"
     exit 1
 fi
-printf 'e2e_harness_test: 13/13 arms passed\n'
+printf 'e2e_harness_test: 14/14 arms passed\n'
 exit 0

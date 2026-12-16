@@ -480,20 +480,25 @@ def load(name, command):
     return data
 
 expected = {}
+workspaces = set()
 def record(name, content):
     data = load(name, "remember")
     memory = data.get("memoryId")
+    workspace = data.get("workspace_id")
     if (data.get("database_path") != str(root / "workspace" / ".ee" / "ee.db")
+            or not isinstance(workspace, str) or not workspace or (workspaces and workspace not in workspaces)
             or data.get("persisted") is not True or data.get("dry_run") is not False
             or data.get("content") != content or not isinstance(memory, str) or not memory
             or data.get("memory_id") != memory or memory in expected):
         sys.exit(f"{name}: wrong store, content or duplicate memory")
+    workspaces.add(workspace)
     expected[memory] = content
+    return memory
 
 def search(name, query):
     data = load(name, "search")
     rows = data.get("results")
-    if (data.get("query") != query or data.get("status") != "success" or data.get("errors")
+    if (data.get("query") != query or data.get("status") != "success" or data.get("errors") != []
             or not isinstance(rows, list) or not rows or type(data.get("resultCount")) is not int
             or data["resultCount"] != len(rows)):
         sys.exit(f"{name}: unsuccessful or incomplete search")
@@ -511,9 +516,11 @@ for i in range(1, writers + 1):
     record(f"remember-{i}.json", f"{sentinel} concurrent {workload} record {i} durable-under-load")
 required = set(expected)
 if readers is not None:
-    record("seed.json", f"{sentinel} seed record for read coalescing")
+    seed = record("seed.json", f"{sentinel} seed record for read coalescing")
     for i in range(1, readers + 1):
-        search(f"read-{i}.json", f"{sentinel} seed")
+        matches = search(f"read-{i}.json", f"{sentinel} seed")
+        if seed not in matches or len(matches) > 4:
+            sys.exit(f"read-{i}.json: missing seed or exceeded reader limit")
 hits = search("search.json", sentinel)
 if missing := required - hits:
     sys.exit(f"search.json: missing {len(missing)} concurrent writes")

@@ -225,18 +225,7 @@ _epic_create_workspace_with_timeout() {
         return 2
     fi
 
-    if [ -z "${EPIC_WORKSPACE_META:-}" ]; then
-        local meta_root
-        meta_root="${EE_E2E_SETUP_META_DIR:-${EE_E2E_TMPDIR:-${TMPDIR:-/tmp}}}"
-        mkdir -p "$meta_root"
-        # Predictable PID-suffixed meta path is a symlink-attack surface on
-        # a shared /tmp: an attacker who pre-stages a symlink at the
-        # guessable name redirects the python setup child's write. Mint an
-        # unguessable real file with mktemp (0600) so the write target is
-        # never an attacker-controlled link. bd-25lyv.
-        EPIC_WORKSPACE_META="$(mktemp "${meta_root%/}/ee-e2e-${EPIC_NAME}-workspace-create-XXXXXX")"
-        export EPIC_WORKSPACE_META
-    fi
+    [ -n "${EPIC_WORKSPACE_META:-}" ] || return 3
 
     python3 - "$EPIC_NAME" "$EPIC_TMP_ROOT" "$EPIC_WORKSPACE_META" \
         "${EE_E2E_WORKSPACE_CREATE_TIMEOUT_SECONDS:-${EE_E2E_SETUP_TIMEOUT_SECONDS:-15}}" <<'PY'
@@ -545,17 +534,31 @@ PY
 epic_setup() {
     EPIC_NAME="${1:?epic name required}"
     EPIC_SETUP_BASHPID="${BASHPID:-$$}"
+    if [[ "$EPIC_NAME" == */* || "$EPIC_NAME" == *$'\n'* ]]; then
+        echo "j3: expected a single-line epic name without path separators" >&2
+        exit 3
+    fi
+
+    # Workspace creation itself writes logs, even when it times out. Check
+    # every destination before the first mkdir and keep the setup files
+    # together in a private directory instead of predictable PID paths.
+    local workspace_meta_root setup_dir
+    EPIC_TMP_ROOT="$(ee_storage_root "${EE_E2E_TMPDIR:-${TMPDIR:-/tmp}}")" || exit 3
+    workspace_meta_root="$(ee_storage_root "${EE_E2E_SETUP_META_DIR:-$EPIC_TMP_ROOT}")" || exit 3
+    if [[ -n "${EE_E2E_RETENTION_MANIFEST:-}" ]]; then
+        EPIC_RETENTION_MANIFEST="$(ee_storage_root "$EE_E2E_RETENTION_MANIFEST")" || exit 3
+    fi
 
     e2e_log_start "$EPIC_NAME"
     e2e_log_note "epic_setup_begin binary=$EE_BINARY"
 
-    EPIC_TMP_ROOT="${EE_E2E_TMPDIR:-${TMPDIR:-/tmp}}"
     e2e_log_note "epic_setup_tmp_root tmp_root=$EPIC_TMP_ROOT"
-    local workspace_meta_root
-    workspace_meta_root="${EE_E2E_SETUP_META_DIR:-$EPIC_TMP_ROOT}"
-    mkdir -p "$workspace_meta_root"
-    EPIC_WORKSPACE_META="$workspace_meta_root/ee-e2e-${EPIC_NAME}-workspace-create-${EPIC_SETUP_BASHPID:-$$}.json"
-    EPIC_RETENTION_MANIFEST="${EE_E2E_RETENTION_MANIFEST:-$workspace_meta_root/ee-e2e-${EPIC_NAME}-retention-${EPIC_SETUP_BASHPID:-$$}.json}"
+    mkdir -p "$workspace_meta_root" || exit 3
+    setup_dir="$(mktemp -d "$workspace_meta_root/ee-e2e-${EPIC_NAME}-setup-XXXXXX")" || exit 3
+    EPIC_WORKSPACE_META="$setup_dir/workspace-create.json"
+    if [[ -z "${EE_E2E_RETENTION_MANIFEST:-}" ]]; then
+        EPIC_RETENTION_MANIFEST="$setup_dir/e2e_retention_manifest.json"
+    fi
     export EPIC_WORKSPACE_META
     export EPIC_RETENTION_MANIFEST
     e2e_log_note "epic_workspace_meta path=$EPIC_WORKSPACE_META retention_manifest=$EPIC_RETENTION_MANIFEST"
@@ -569,8 +572,9 @@ epic_setup() {
         _epic_write_retention_manifest "retained_after_workspace_create_failure" "workspace_create_failed"
         exit 3
     fi
-    EPIC_RETENTION_MANIFEST="${EE_E2E_RETENTION_MANIFEST:-$EPIC_WORKSPACE/e2e_retention_manifest.json}"
-    export EPIC_RETENTION_MANIFEST
+    if [[ -z "${EE_E2E_RETENTION_MANIFEST:-}" ]]; then
+        EPIC_RETENTION_MANIFEST="$EPIC_WORKSPACE/e2e_retention_manifest.json"
+    fi
 
     # bd-xuznt: Isolate HOME and XDG_* inside EPIC_WORKSPACE before any `ee`
     # invocation (including _epic_init_workspace_with_timeout) so no overhaul

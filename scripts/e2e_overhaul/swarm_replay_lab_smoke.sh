@@ -14,9 +14,9 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 source "$REPO_ROOT/scripts/lib/ee_binary_resolution.sh"
 
 EE_BIN="$(ee_resolve_binary debug)"
-RUN_ROOT="${TMPDIR:-/tmp}/ee-swarm-replay-lab-smoke.${BASHPID:-$$}"
+ROOT_BASE="$(e2e_temp_root)" || exit 3
+RUN_ROOT="$(mktemp -d "$ROOT_BASE/ee-swarm-replay-lab-smoke.XXXXXX")" || exit 3
 WORKSPACE="$RUN_ROOT/workspace"
-RUN_HOME="$RUN_ROOT/home"
 ARTIFACT_DIR="$RUN_ROOT/artifacts"
 EVENT_LOG="$ARTIFACT_DIR/events.jsonl"
 TRACE_PATH="$ARTIFACT_DIR/smoke-swarm-workload.json"
@@ -25,9 +25,8 @@ SETUP_STDOUT="$ARTIFACT_DIR/setup.stdout.txt"
 SETUP_STDERR="$ARTIFACT_DIR/setup.stderr.txt"
 VALIDATION_STDERR="$ARTIFACT_DIR/validation.stderr.txt"
 
-mkdir -p "$WORKSPACE" "$RUN_HOME" "$ARTIFACT_DIR"
 ee_isolate_data_dirs "$RUN_ROOT"
-export HOME="$RUN_HOME"
+mkdir -p "$WORKSPACE" "$ARTIFACT_DIR" || exit 3
 : >"$EVENT_LOG"
 : >"$SETUP_STDOUT"
 : >"$SETUP_STDERR"
@@ -366,7 +365,7 @@ run_ee() {
     start="$(now_ms)"
     local exit_code=0
     set +e
-    env HOME="$RUN_HOME" NO_COLOR=1 "$EE_BIN" "$@" >"$stdout_file" 2>"$stderr_file"
+    env NO_COLOR=1 "$EE_BIN" "$@" >"$stdout_file" 2>"$stderr_file"
     exit_code=$?
     set -e
     local end

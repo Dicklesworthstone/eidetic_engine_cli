@@ -48,15 +48,13 @@ if ! ee_require_current_binary "${REAL_EE}" "e2e_rerank"; then
     exit 3
 fi
 
-ROOT_BASE="${EE_E2E_TMPDIR:-${TMPDIR:-/tmp}}"
-ROOT="$(mktemp -d "${ROOT_BASE%/}/ee-rerank-e2e.XXXXXX")"
+ROOT_BASE="$(e2e_temp_root)" || exit 3
+ROOT="$(mktemp -d "${ROOT_BASE%/}/ee-rerank-e2e.XXXXXX")" || exit 3
 WORKSPACE="${ROOT}/workspace"
-HOME_DIR="${ROOT}/home"
 LOG_DIR="${ROOT}/logs"
 EVENT_LOG="${LOG_DIR}/events.jsonl"
-mkdir -p "${WORKSPACE}" "${HOME_DIR}" "${LOG_DIR}"
+mkdir -p "${WORKSPACE}" "${LOG_DIR}"
 ee_isolate_data_dirs "${ROOT}"
-export HOME="${HOME_DIR}"
 : >"${EVENT_LOG}"
 
 TEST_ID="rerank_e2e"
@@ -135,8 +133,10 @@ record_pass() {
 run_ee_json() {
     local label="${1:?label required}"
     shift
-    local stdout_file="${LOG_DIR}/step_$(printf '%02d' "$((STEP + 1))")_${label//[^A-Za-z0-9_]/_}.stdout.json"
-    local stderr_file="${LOG_DIR}/step_$(printf '%02d' "$((STEP + 1))")_${label//[^A-Za-z0-9_]/_}.stderr.txt"
+    local prefix stdout_file stderr_file
+    printf -v prefix '%s/step_%02d_%s' "$LOG_DIR" "$((STEP + 1))" "${label//[^A-Za-z0-9_]/_}"
+    stdout_file="$prefix.stdout.json"
+    stderr_file="$prefix.stderr.txt"
     local args
     args="$(args_json "$@")"
 
@@ -153,7 +153,7 @@ run_ee_json() {
     local start_ms end_ms elapsed_ms exit_code
     start_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
     set +e
-    env HOME="${HOME_DIR}" NO_COLOR=1 "${REAL_EE}" --workspace "${WORKSPACE}" "$@" >"${stdout_file}" 2>"${stderr_file}"
+    env NO_COLOR=1 "${REAL_EE}" --workspace "${WORKSPACE}" "$@" >"${stdout_file}" 2>"${stderr_file}"
     exit_code=$?
     set -e
     end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"

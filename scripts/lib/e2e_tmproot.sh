@@ -93,22 +93,23 @@ ee_storage_root() {
         fi
         root="${PWD%/}/$root"
     fi
-    # A link followed by /.. selects the parent of its target. Collapsing
-    # components lexically or testing the final path with -L misses that hop.
-    if [[ "$root/" == */../* ]]; then
-        printf 'Cannot isolate ee test storage through a parent component.\n' >&2
-        return 3
-    fi
-    # Both a trailing slash and a final /. force a directory lookup before
-    # -L sees the root. Strip only these no-op suffixes, never resolve links.
-    while [[ "$root" != / ]]; do
-        case "$root" in
-            */) root="${root%/}" ;;
-            */.) root="${root%.}" ;;
-            *) break ;;
+    # Match the CLI's spelling of the DB path even with interior // and /./.
+    # Never collapse .. across a possible link, or follow it with realpath.
+    local rest="${root#/}/" part
+    root=""
+    while [[ -n "$rest" ]]; do
+        part="${rest%%/*}"
+        rest="${rest#*/}"
+        case "$part" in
+            ""|.) continue ;;
+            ..)
+                printf 'Cannot isolate ee test storage through a parent component.\n' >&2
+                return 3
+                ;;
+            *) root="$root/$part" ;;
         esac
     done
-    if [[ "$root" == / ]]; then
+    if [[ -z "$root" ]]; then
         printf 'Cannot use the filesystem root for ee test storage.\n' >&2
         return 3
     fi

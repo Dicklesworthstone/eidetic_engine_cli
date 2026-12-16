@@ -73,12 +73,10 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/e2e_tmproot.sh"
 ROOT_BASE="$(e2e_temp_root)" || exit 3
 ROOT="$(mktemp -d "${ROOT_BASE%/}/ee-read-coalescing-e2e.XXXXXX")" || exit 3
 WORKSPACE="${ROOT}/workspace"
-HOME_DIR="${ROOT}/home"
 LOG_DIR="${ROOT}/logs"
 EVENT_LOG="${LOG_DIR}/events.jsonl"
-mkdir -p "${WORKSPACE}" "${HOME_DIR}" "${LOG_DIR}"
+mkdir -p "${WORKSPACE}" "${LOG_DIR}"
 ee_isolate_data_dirs "${ROOT}"
-export HOME="${HOME_DIR}"
 : >"${EVENT_LOG}"
 
 TEST_ID="read_coalescing_e2e"
@@ -139,7 +137,7 @@ run_ee() {
     errfile="${outfile%.json}.stderr.txt"
     log_step "${label}"
     set +e
-    env HOME="${HOME_DIR}" NO_COLOR=1 "${REAL_EE}" --workspace "${WORKSPACE}" "$@" >"${outfile}" 2>"${errfile}"
+    env NO_COLOR=1 "${REAL_EE}" --workspace "${WORKSPACE}" "$@" >"${outfile}" 2>"${errfile}"
     LAST_EXIT=$?
     set -e
     LAST_STDOUT_FILE="${outfile}"
