@@ -84,8 +84,17 @@ pub fn isolated_ee_command(root: &Path) -> Result<Command, String> {
     let config = root.join("xdg-config");
     let cache = root.join("xdg-cache");
     let state = root.join("xdg-state");
-    for dir in [&home, &data, &config, &cache, &state] {
-        std::fs::create_dir_all(dir)
+    let runtime = root.join("xdg-runtime");
+    let tmp = root.join("tmp");
+    let mut dirs = std::fs::DirBuilder::new();
+    dirs.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        dirs.mode(0o700);
+    }
+    for dir in [&home, &data, &config, &cache, &state, &runtime, &tmp] {
+        dirs.create(dir)
             .map_err(|error| format!("create isolated ee dir {}: {error}", dir.display()))?;
     }
     let mut command = Command::new(env!("CARGO_BIN_EXE_ee"));
@@ -96,12 +105,30 @@ pub fn isolated_ee_command(root: &Path) -> Result<Command, String> {
         .env("XDG_CONFIG_HOME", &config)
         .env("XDG_CACHE_HOME", &cache)
         .env("XDG_STATE_HOME", &state)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("TMPDIR", &tmp)
         .env("EE_EMBED_DOWNLOAD", "off")
         .env("NO_COLOR", "1");
     // Explicit storage paths outrank the isolated defaults. Keep this in
     // sync with ee_clear_storage_overrides in scripts/lib/e2e_tmproot.sh.
     // A fixture can still opt in by setting its own paths on the command.
     for key in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_PREFIX",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_GRAFT_FILE",
+        "GIT_SHALLOW_FILE",
+        "GIT_CONFIG",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_TEMPLATE_DIR",
         "EE_WORKSPACE",
         "EE_DATABASE_PATH",
         "EE_INDEX_DIR",

@@ -362,6 +362,8 @@ fn isolated_helper_points_every_data_dir_under_its_root() {
         "XDG_CONFIG_HOME",
         "XDG_CACHE_HOME",
         "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR",
+        "TMPDIR",
     ] {
         let value = envs
             .get(key)
@@ -373,8 +375,26 @@ fn isolated_helper_points_every_data_dir_under_its_root() {
             root.display()
         );
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for key in ["XDG_RUNTIME_DIR", "TMPDIR"] {
+            let dir = envs[key].as_deref().expect("isolated directory");
+            let mode = fs::metadata(dir)
+                .expect("directory metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0, "{key} must be private");
+        }
+    }
     assert_eq!(envs.get("EE_EMBED_DOWNLOAD"), Some(&Some("off".to_owned())));
     for key in [
+        "GIT_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_WORK_TREE",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
         "EE_WORKSPACE",
         "EE_WORKSPACE_REGISTRY",
         "EE_DATABASE_PATH",
