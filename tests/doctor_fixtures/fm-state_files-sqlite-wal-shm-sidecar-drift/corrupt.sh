@@ -6,6 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/../../../scripts/lib/e2e_tmproot.sh"
 
 FM="fm-state_files-sqlite-wal-shm-sidecar-drift"
+trap 'printf "%s setup failed at line %s\n" "$FM" "$LINENO" >&2' ERR
 target="$(doctor_fixture_target)"
 ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
 doctor_fixture_prepare_target "$target"
@@ -21,7 +22,9 @@ run_ee() {
 }
 run_ee init --skip-boilerplate > "$base/init.json"
 run_ee remember "Check every ledger receipt before publication." > "$base/first.json"
-test "$(wc -c < "$EE_DATABASE_PATH-wal")" -gt 32
+wal_bytes="$(wc -c < "$EE_DATABASE_PATH-wal")"
+printf '%s first WAL bytes=%s\n' "$FM" "$wal_bytes" >&2
+test "$wal_bytes" -gt 32
 cp "$EE_DATABASE_PATH-wal" "$base/first.wal"
 run_ee maintenance wal-checkpoint --database "$EE_DATABASE_PATH" --mode truncate > "$base/checkpoint.json"
 run_ee remember "Keep transaction journals adjacent to their source database." > "$base/second.json"
@@ -40,6 +43,8 @@ run_ee memory list > "$base/both.json"
 unset EE_DATABASE_PATH
 run_ee index status > "$base/drift.json"
 run_ee memory list > "$base/visible.json"
+jq -c '.data | {health,dbGeneration,indexGeneration}' "$base/ready.json" "$base/drift.json" >&2
+jq -c '.data | {total_count, visible: (.memories | length)}' "$base/both.json" "$base/visible.json" >&2
 jq -es '
     length == 2 and all(.[]; .success == true) and
     (.[0].data | .health == "ready" and (.indexGeneration | type == "number") and
@@ -49,8 +54,8 @@ jq -es '
     .[1].data.indexGeneration == .[0].data.indexGeneration
 ' "$base/ready.json" "$base/drift.json" >/dev/null
 jq -es '
-    length == 4 and all(.[]; .success == true) and
     .[0].data.memoryId as $first | .[1].data.memoryId as $second |
+    length == 4 and all(.[]; .success == true) and
     ($first | type == "string") and ($second | type == "string") and $first != $second and
     ([.[2].data.memories[].id] | sort) == ([$first, $second] | sort) and
     [.[3].data.memories[].id] == [$first]

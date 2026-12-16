@@ -6,6 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/../../../scripts/lib/e2e_tmproot.sh"
 
 FM="fm-state_files-sqlite-wal-shm-sidecar-drift"
+trap 'printf "%s assertion failed at line %s\n" "$FM" "$LINENO" >&2' ERR
 target="$(doctor_fixture_target)"
 base="$target/.fixture_baseline"
 ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
@@ -18,6 +19,7 @@ ee_isolate_data_dirs "$base"
 export EE_EMBED_DOWNLOAD=off
 
 assert_conflict() {
+    jq -c '.data | {posture, healthy, checks: [.actionable[]? | [.name, .errorCode]]}' "$1" >&2
     jq -es '
         length == 1 and (.[0] |
             .schema == "ee.response.v2" and .success == true and
@@ -36,6 +38,8 @@ cmp "$base/before.sha256" "$base/before-fix.sha256"
 doctor_fixture_assert_guidance_only "$FM" database_unavailable database EE-E207 \
     ".ee/index-rebuild-request.json"
 assert_conflict "$base/doctor-after.json"
+jq -c '.data | {status, guidanceOnlyFixerCount, results: [.fixerResults[]? | [.findingCode, .operation, .outcome]]}' \
+    "$base/doctor-fix.json" >&2
 jq -es '
     length == 1 and (.[0].data |
         .guidanceOnlyFixerCount == 1 and (.fixerResults | length == 1) and
