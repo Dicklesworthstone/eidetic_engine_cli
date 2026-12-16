@@ -497,6 +497,7 @@ fn pack_delta_uses_its_own_database_and_agent_baselines() {
     let parent = temp.path().canonicalize().expect("parent");
     let output = shell_driver(&parent, "e2e_pack_delta.sh")
         .env("EE_AGENT_NAME", "AgentOne")
+        .env("EE_PROFILE", "invalid-parent-profile")
         .env("EE_INDEX_DIR", parent.join("parent-index"))
         .output()
         .expect("run pack delta");

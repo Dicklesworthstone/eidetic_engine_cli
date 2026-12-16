@@ -69,8 +69,13 @@ declare init_out seed_out pack1 added_out expire_out delta_json delta_md
 declare other anon nbw replay after written next
 
 with_temp_workspace WS
-export EE_DATABASE_PATH="$WS/.ee/pack-delta.db"
-unset EE_AGENT_NAME
+# Compare agents under the same default profile, regardless of caller settings.
+unset EE_AGENT_NAME EE_PROFILE
+if [[ "${EE_DATABASE_PATH:-}" != "$WS/db/ee.db" ]]; then
+    _harness_fail "expected the temporary workspace database before initialization"
+    harness_summary
+    exit 1
+fi
 
 step "init + seed a small corpus"
 ee_json init_out init
