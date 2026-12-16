@@ -53,6 +53,10 @@ SETUP = {
     "lib/e2e_tmproot.sh": ("ee_isolate_data_dirs",),
 }
 ROOTS = {"HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"}
+REDIRECTS = {
+    "EE_DATABASE_PATH", "EE_INDEX_DIR", "EE_WORKSPACE", "EE_WORKSPACE_REGISTRY",
+    "EE_SHARDS_DIR", "XDG_RUNTIME_DIR",
+}
 SOURCE = re.compile(
     r"""^(?:source|\.)\s+(.+?\.sh)["']?(?:\s+\|\|\s+exit\s+\d+)?(?:\s+#.*)?$"""
 )
@@ -188,13 +192,15 @@ def isolation_status(text: str) -> str:
         body.append(line)
 
     overrides: set[str] = set()
-    status = check_commands(commands, functions, set(), set(), (), overrides)
+    # The five roots need explicit setup. Optional redirects start with no
+    # observed assignment, but an export can supersede even a valid setup.
+    status = check_commands(commands, functions, set(), REDIRECTS.copy(), (), overrides)
     return "unresolved" if overrides and status == "isolated" else status
 
 
 def check_commands(
     commands: list[str], functions: dict[str, list[str]], loaded: set[str],
-    exported: set[str], ancestors: tuple[str, ...], overrides: set[str],
+    trusted: set[str], ancestors: tuple[str, ...], overrides: set[str],
 ) -> str:
     branches: list[tuple[set[str], set[str]]] = []
     case_entries: list[tuple[set[str], set[str]]] = []
@@ -217,30 +223,30 @@ def check_commands(
         parts = line.split(maxsplit=1)
         word = parts[0]
         if word in ("if", "case", "for", "while", "until"):
-            branches.append((loaded.copy(), exported.copy()))
+            branches.append((loaded.copy(), trusted.copy()))
             if word == "case":
-                case_entries.append((loaded.copy(), exported.copy()))
+                case_entries.append((loaded.copy(), trusted.copy()))
         if word in (";;", ";&", ";;&") and case_entries and branches:
             # Each arm starts from the same environment. Save its losses
             # for esac, but never let its setup authorize a sibling arm.
             branches[-1][0].intersection_update(loaded)
-            branches[-1][1].intersection_update(exported)
+            branches[-1][1].intersection_update(trusted)
             # With ;;& Bash resumes pattern matching. It can skip any
             # number of arms, including their ;; terminators, so losses
             # must also reach every later direct entry in this case.
             if word == ";;&":
                 case_entries[-1][0].intersection_update(loaded)
-                case_entries[-1][1].intersection_update(exported)
+                case_entries[-1][1].intersection_update(trusted)
             # Bash fallthrough may carry a loss into the next arm, which
             # might also be entered directly without any earlier setup.
             if word == ";;":
                 loaded.clear()
                 loaded.update(case_entries[-1][0])
-                exported.clear()
-                exported.update(case_entries[-1][1])
+                trusted.clear()
+                trusted.update(case_entries[-1][1])
             else:
                 loaded.intersection_update(case_entries[-1][0])
-                exported.intersection_update(case_entries[-1][1])
+                trusted.intersection_update(case_entries[-1][1])
             continue
         if word == "esac" and case_entries:
             case_entries.pop()
@@ -248,11 +254,11 @@ def check_commands(
             # A skipped branch cannot contribute setup. A taken branch can
             # invalidate setup that preceded it.
             branches[-1][0].intersection_update(loaded)
-            branches[-1][1].intersection_update(exported)
+            branches[-1][1].intersection_update(trusted)
             # Keep the caller's sets alive across nested branch joins.
             # Rebinding here would lose a later unset when the call returns.
             loaded.intersection_update(branches[-1][0])
-            exported.intersection_update(branches[-1][1])
+            trusted.intersection_update(branches[-1][1])
             if word not in ("else", "elif"):
                 branches.pop()
         # An inline condition or body can run any command, including
@@ -265,30 +271,30 @@ def check_commands(
                 pending.append((parts[1], callers, scope))
             continue
         if scope != "parent":
-            child_loaded, child_exported = loaded.copy(), exported.copy()
-            child = check_commands([line], functions, child_loaded, child_exported, callers, overrides)
+            child_loaded, child_trusted = loaded.copy(), trusted.copy()
+            child = check_commands([line], functions, child_loaded, child_trusted, callers, overrides)
             if child == "unisolated":
                 return child
             dispatched |= child == "isolated"
             if scope == "conditional":
                 loaded.intersection_update(child_loaded)
-                exported.intersection_update(child_exported)
+                trusted.intersection_update(child_trusted)
             continue
         # In result="$(read_pack ...)" the function runs now, with a copy
         # of the current environment. Its exports cannot protect later calls
         # in the parent. A quoted literal such as '$(read_pack)' does not run.
         if (call := CAPTURE.match(line)) and call[1] in functions and call[1] not in callers:
             name = call[1]
-            child_loaded, child_exported = loaded.copy(), exported.copy()
+            child_loaded, child_trusted = loaded.copy(), trusted.copy()
             child = check_commands(
-                functions[name], functions, child_loaded, child_exported, (*callers, name), overrides
+                functions[name], functions, child_loaded, child_trusted, (*callers, name), overrides
             )
             if child == "unisolated":
                 return child
             dispatched |= child == "isolated"
         # Substitutions in a setup argument execute before the helper.
         spawns = list(SPAWN.finditer(line))
-        if spawns and "$(" in line and not ROOTS <= exported:
+        if spawns and "$(" in line and not ROOTS <= trusted:
             return "unisolated"
         if source := SOURCE.fullmatch(line):
             path = source[1]
@@ -296,29 +302,29 @@ def check_commands(
                 if path.endswith("/" + library):
                     loaded.update(helpers)
             if path.endswith("/e2e_lib/agent_ergonomics_lib.sh"):
-                exported.update(ROOTS)
+                trusted.update(ROOTS, REDIRECTS)
             continue
         if (
             word in loaded
             and word not in functions
             and re.fullmatch(r"\w+\s+[^#;&|\s]+(?:\s+[^#;&|\s]+)*(?:\s+#.*)?", line)
         ):
-            exported.update(ROOTS)
+            trusted.update(ROOTS, REDIRECTS)
             continue
         if word in functions and word not in callers:
             enqueue(functions[word], (*callers, word))
             continue
         if match := STANDALONE.fullmatch(line):
             for name, value in ASSIGNMENT.findall(match["assignments"]):
+                trusted.discard(name)
                 if name not in ROOTS:
                     continue
-                exported.discard(name)
                 if (
                     match["export"]
                     and value.strip("\"'")
                     and not re.search(r"\$\{?(?:HOME|XDG_\w+_HOME)\b", value)
                 ):
-                    exported.add(name)
+                    trusted.add(name)
         elif word in ("unset", "local", "declare", "typeset", "readonly", "export"):
             # Quoting a name does not protect its binding. Declarations
             # can shadow an exported root, and export -n removes it.
@@ -328,14 +334,20 @@ def check_commands(
                 args = line.split()[1:]
             # A bare export preserves an existing value. Assignments missed
             # by STANDALONE (e.g. export "HOME=") cannot establish safety.
-            unexport = any(arg.startswith("-") and "n" in arg for arg in args)
+            flags = [arg for arg in args if arg.startswith("-")]
+            unexport = any("n" in flag for flag in flags)
+            unset_variable = word == "unset" and all(flag in ("-v", "--") for flag in flags)
             for arg in args:
-                if word != "export" or unexport or "=" in arg:
-                    exported.discard(arg.partition("=")[0])
+                name = arg.partition("=")[0]
+                if name in REDIRECTS and unset_variable and name != "XDG_RUNTIME_DIR":
+                    trusted.add(name)
+                elif word != "export" or unexport or "=" in arg or name in REDIRECTS:
+                    trusted.discard(name)
         for spawn in spawns:
             dispatched = True
-            if not ROOTS <= exported:
+            if not ROOTS <= trusted:
                 return "unisolated"
+            redirects = REDIRECTS - trusted
             # Per-command roots may be intentional fixtures, but prior
             # exports alone cannot establish where the child reads.
             assigned = {name for name, _ in ASSIGNMENT.findall(spawn["assignments"])}
@@ -349,8 +361,12 @@ def check_commands(
                     key = option.removeprefix("--unset=").removeprefix("-u")
                     if key in ROOTS and key not in restored:
                         return "unisolated"
+                    if key == "XDG_RUNTIME_DIR":
+                        redirects.add(key)
+                    else:
+                        redirects.discard(key)
                 assigned.update(restored)
-            overrides.update(assigned & (ROOTS | {"EE_DATABASE_PATH", "EE_INDEX_DIR", "XDG_RUNTIME_DIR"}))
+            overrides.update(redirects, assigned & (ROOTS | REDIRECTS))
     return "isolated" if dispatched else "unresolved"
 
 
@@ -766,6 +782,27 @@ def self_test() -> int:
             isolation_status(source + setup + spawn + prefix + spawn) == "unresolved")
     arm("override cannot mask an earlier unsafe command",
         isolation_status(spawn + source + setup + 'HOME="$alternate" ' + spawn) == "unisolated")
+    redirect = 'export EE_DATABASE_PATH="$external/store.db"\n'
+    for key in sorted(REDIRECTS):
+        arm(f"exported {key} can redirect a later launch",
+            isolation_status(source + setup + f'export {key}="$other"\n' + spawn) == "unresolved")
+    for label, body in (
+        ("conditional redirect", "if test -n x; then " + redirect + "fi\n" + spawn),
+        ("captured redirect", reader + redirect + capture),
+        ("unset function leaves exported path", redirect + "unset -f EE_DATABASE_PATH\n" + spawn),
+        ("temporary unset leaves parent path", redirect + "env -u EE_DATABASE_PATH " + spawn + spawn),
+        ("later unset cannot erase use", redirect + spawn + "unset EE_DATABASE_PATH\n"),
+        ("default runtime can be shared", "env -u XDG_RUNTIME_DIR " + spawn),
+    ):
+        arm(label, isolation_status(source + setup + body) == "unresolved")
+    for label, body in (
+        ("helper clears prior redirect", redirect + setup + spawn),
+        ("explicit unset", redirect + "unset -v EE_DATABASE_PATH\n" + spawn),
+        ("child-only unset", redirect + "env -u EE_DATABASE_PATH " + spawn),
+        ("later export has no child", spawn + redirect),
+        ("background redirect stays local", redirect.rstrip() + " &\n" + spawn),
+    ):
+        arm(label, isolation_status(source + setup + body) == "isolated")
 
     arm(
         "a file ABOVE its baseline row fails",
