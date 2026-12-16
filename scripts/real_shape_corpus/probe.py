@@ -945,6 +945,36 @@ def check_pack_receipt(payload, seconds, seen):
     seen.add(ledger)
 
 
+def check_measurement_receipt(command, payload, seconds, workspace, workspace_id, seen):
+    """Apply the same workload checks during collection and private replay."""
+    if command[0] == "remember":
+        check_write_receipt(payload, workspace, workspace_id, seen)
+        return
+    # Performance explanations have their own schema, checked in read_profiles.
+    if "--explain-performance" in command[2:]:
+        return
+    data = payload["data"]
+    request = data.get("request")
+    if command[0] == "pack":
+        pack = data.get("pack")
+        if (not isinstance(request, dict) or request.get("query") != command[1]
+                or not isinstance(pack, dict) or pack.get("query") != command[1]
+                or type(request.get("maxTokens")) is not int or str(request["maxTokens"]) != command[-1]):
+            raise Harness("pack task or budget differs from measured workload")
+        check_pack_receipt(payload, seconds, seen)
+    elif command[0] == "search":
+        elapsed = data.get("elapsedMs")
+        # sourceMode records the request. A reported fallback is a separate
+        # observation and does not change which workload was requested.
+        mode = "hybrid"
+        if "--source-mode" in command[2:]:
+            mode = command[command.index("--source-mode", 2) + 1]
+        if (not isinstance(request, dict) or request.get("sourceMode") != mode
+                or data.get("query") != command[1] or type(elapsed) not in (int, float)
+                or not 0 <= elapsed <= seconds * 1000):
+            raise Harness("search request or elapsed time differs from measured workload")
+
+
 def checked_write(data, index):
     # A queued write omits indexing costs and cannot be compared with a
     # synchronous publication at another corpus size.
@@ -1148,8 +1178,7 @@ def retained_measurements(report):
             or not isinstance(workspace_id, str) or not workspace_id
             or any(row.get("workspace_id") != workspace_id for row in sessions)):
         raise Harness("missing or inconsistent imported workspace")
-    seen_writes = set()
-    seen_packs = set()
+    seen_receipts = set()
 
     def measure(name, command):
         sample = samples.pop(name)
@@ -1159,10 +1188,8 @@ def retained_measurements(report):
                 or type(seconds) not in (int, float) or not 0 < seconds < math.inf):
             raise Harness("invalid command or wall time in retained observation")
         measured_data(command[0], sample["exit"], sample["payload"], "")
-        if command[0] == "remember":
-            check_write_receipt(sample["payload"], report["workspace"], workspace_id, seen_writes)
-        elif command[0] == "pack" and command[-1] != "--explain-performance":
-            check_pack_receipt(sample["payload"], seconds, seen_packs)
+        check_measurement_receipt(command, sample["payload"], seconds, report["workspace"],
+                                  workspace_id, seen_receipts)
         return sample["exit"], sample["payload"], seconds
 
     return measure, samples
@@ -1283,10 +1310,11 @@ def search_outcome_ok(payload):
     # lane can produce the same empty list, so also inspect the diagnostics.
     data = payload["data"]
     hits = data.get("results")
-    return (isinstance(hits, list) and type(data.get("resultCount")) is int
+    return (payload.get("schema") == "ee.response.v2" and data.get("command") == "search"
+            and isinstance(hits, list) and type(data.get("resultCount")) is int
             and data["resultCount"] == len(hits)
             and data.get("status") == ("success" if hits else "no_results")
-            and data.get("errors", []) == []
+            and data.get("errors") == []
             and "search_unavailable" not in degraded_codes([payload.get("degraded"), data.get("degraded")]))
 
 
@@ -2511,8 +2539,7 @@ def measure_retention(measure, snapshot):
         hit = next((row for row in hits if row["docId"] == memory), {})
         metadata = hit.get("metadata")
         sources = hit.get("provenance")
-        if (payload.get("schema") != "ee.response.v2" or data.get("command") != "search"
-                or data.get("query") != content or len(hits) > 5
+        if (data.get("query") != content or len(hits) > 5
                 or not isinstance(request, dict) or request.get("sourceMode") != "lexical_only"
                 or hit.get("memoryId") != memory or hit.get("source") != "lexical"
                 or hit.get("content") != content or not isinstance(metadata, dict)
@@ -2970,17 +2997,13 @@ def main():
         pack_relevant_queries = 0
         per_query = []
 
-        seen_writes = set()
-        seen_packs = set()
+        seen_receipts = set()
 
         def measure(name, command):
             argv = measurement_argv(command, workspace)
             code, payload, seconds, err = run_ee(ee, argv, env, workspace)
             measured_data(command[0], code, payload, err)
-            if command[0] == "remember":
-                check_write_receipt(payload, workspace, workspace_id, seen_writes)
-            elif command[0] == "pack" and command[-1] != "--explain-performance":
-                check_pack_receipt(payload, seconds, seen_packs)
+            check_measurement_receipt(command, payload, seconds, workspace, workspace_id, seen_receipts)
             if args.keep:
                 samples[name] = dict(argv=argv, exit=code, seconds=seconds, payload=payload)
             return code, payload, seconds
@@ -3796,11 +3819,12 @@ def self_test(ee=None, keep=False):
         limits = dict(request=request, pack=dict(query="task", snapshotIdentity=snapshot,
                       budget=dict(maxTokens=1600, usedTokens=130), selectionAudit=dict(budgetUsed=130)))
         profile = dict(activeProfile="workstation", source="workspace_config")
-        search_data = dict(status="success", profileRuntime=profile, query="task",
+        search_data = dict(command="search", errors=[], status="success", profileRuntime=profile, query="task",
                            resultCount=1, results=[dict(docId="ev_a", score=1, relevanceScore=1)])
 
         def observation(phase, payload):
-            return recovery_observation(phase, 0, dict(success=True, data=payload), 1.0, clock=clock, query="task")
+            body = dict(schema="ee.response.v2", success=True, data=payload)
+            return recovery_observation(phase, 0, body, 1.0, clock=clock, query="task")
 
         for phase, payload, expected in (
             ("source.pack.q00.1", limits, dict(candidate_pool=96, pack_tokens=1600, **clock)),
@@ -4122,8 +4146,8 @@ def self_test(ee=None, keep=False):
         for label, hits in [("duplicate", [hit, hit]), ("invalid", [dict(hit, score=float("nan"))]),
                             ("incomplete", [{"docId": "a", "score": 1}])]:
             try:
-                measured_rows("search", 0, {"success": True, "data": dict(
-                    status="success", results=hits, resultCount=len(hits))}, "")
+                measured_rows("search", 0, {"schema": "ee.response.v2", "success": True, "data": dict(
+                    command="search", status="success", errors=[], results=hits, resultCount=len(hits))}, "")
             except Harness:
                 arm(f"recovery search rejects {label} results", True)
             else:
@@ -4400,10 +4424,12 @@ def self_test(ee=None, keep=False):
 
         first_id, repeat_id = "pack_" + "1" * 26, "pack_" + "2" * 26
 
-        def pack_receipt(ledger=repeat_id, seconds=0.5, elapsed=500, command="pack", schema="ee.response.v2"):
-            pack = dict(hash="same-selection", slo=dict(actuals=dict(elapsedMs=elapsed)))
-            data = dict(command=command, ledgerPackId=ledger, pack=pack)
-            check_pack_receipt(dict(schema=schema, data=data), seconds, seen_packs)
+        def pack_receipt(ledger=repeat_id, seconds=0.5, elapsed=500, command="pack", schema="ee.response.v2",
+                         task="task", packed="task", maximum=40):
+            pack = dict(query=packed, hash="same-selection", slo=dict(actuals=dict(elapsedMs=elapsed)))
+            data = dict(command=command, ledgerPackId=ledger, pack=pack, request=dict(query=task, maxTokens=maximum))
+            check_measurement_receipt(["pack", "task", "--max-tokens", "40"], dict(schema=schema, data=data),
+                                      seconds, "ws", "corpus", seen_packs)
 
         pack_receipt(first_id)
         for label, changes in (
@@ -4413,6 +4439,9 @@ def self_test(ee=None, keep=False):
             ("overflowing ledger ID", dict(ledger="pack_" + "8" * 26)),
             ("wrong pack schema", dict(schema="other")),
             ("wrong pack command", dict(command="context")),
+            ("different task requested", dict(task="other")),
+            ("different task packed", dict(packed="other")),
+            ("different requested token budget", dict(maximum=41)),
             ("impossible internal time", dict(seconds=0.499)),
             ("negative internal time", dict(elapsed=-1)),
             ("boolean internal time", dict(elapsed=False)),
@@ -4426,6 +4455,30 @@ def self_test(ee=None, keep=False):
                 arm("reject " + label, False)
         pack_receipt(repeat_id, elapsed=0)
         arm("distinct invocations can select identical packs", seen_packs == {first_id, repeat_id})
+
+        def search_receipt(options, **changes):
+            data = dict({"request": dict(sourceMode="hybrid"), "elapsedMs": 100.5, "query": "task"}, **changes)
+            check_measurement_receipt(["search", "task", *options], dict(data=data), 0.101,
+                                      "ws", "corpus", seen_packs)
+
+        lexical = ["--source-mode", "lexical_only", "--limit", "5"]
+        search_receipt(["--limit", "10"])
+        search_receipt(lexical, request=dict(sourceMode="lexical_only"))
+        for label, options, changes in (
+            ("substituted lexical mode", [], dict(request=dict(sourceMode="lexical_only"))),
+            ("hybrid retention read", lexical, {}),
+            ("missing search request", [], dict(request=None)),
+            ("other search task", [], dict(query="other")),
+            ("boolean search time", [], dict(elapsedMs=True)),
+            ("negative search time", [], dict(elapsedMs=-1)),
+            ("search longer than process", [], dict(elapsedMs=101.01)),
+        ):
+            try:
+                search_receipt(options, **changes)
+            except Harness:
+                arm("reject " + label, True)
+            else:
+                arm("reject " + label, False)
         for label, invalid in (
             ("missing token costs", lambda: pack_token_counts(budget, [plain, {}], 40)),
             ("boolean token costs", lambda: pack_token_counts(budget, [plain, dict(noisy, estimatedTokens=True)], 40)),
@@ -4585,7 +4638,8 @@ def self_test(ee=None, keep=False):
             rejected = evaluate_enforced_metrics(altered, 123, 40)["failures"]
             arm(f"grade 100/{count} before rounding",
                 [f["check"] for f in rejected] == (["real_corpus_" + failed] if failed else []))
-        empty = {"success": True, "data": {"status": "no_results", "results": [], "resultCount": 0}}
+        empty = {"schema": "ee.response.v2", "success": True, "data": {
+            "command": "search", "status": "no_results", "results": [], "errors": [], "resultCount": 0}}
         arm("an explicit empty search is valid", measured_rows("search", 0, empty, "") == [])
         quote = dict(index=1, span=dict(byteStart=2, byteEnd=7), text="café")
         other = dict(index=1, span=dict(byteStart=0, byteEnd=3), text="tea")
@@ -4661,6 +4715,10 @@ def self_test(ee=None, keep=False):
                 arm("reject Ask " + label, False)
         for label, command, code, payload in (
             ("failed search", "search", 1, empty),
+            ("wrong search envelope", "search", 0, dict(empty, schema="other")),
+            ("wrong search command", "search", 0, dict(empty, data=dict(empty["data"], command="ask"))),
+            ("absent search errors", "search", 0, dict(empty, data={
+                k: v for k, v in empty["data"].items() if k != "errors"})),
             ("boolean count", "search", 0, dict(empty, data=dict(empty["data"], resultCount=False))),
             ("no retrieval lane", "search", 0, dict(empty, degraded=[dict(code="search_unavailable")])),
             ("missing search results", "search", 0, {"success": True, "data": {}}),
@@ -4719,7 +4777,7 @@ def self_test(ee=None, keep=False):
                         hit["memoryId"] = "mem_" + "0" * 26
                     if altered_hit:
                         hit.update(altered_hit)
-                    data = dict(command="search", query=command[1], status="success",
+                    data = dict(command="search", query=command[1], status="success", errors=[],
                                 request=dict(sourceMode=read_mode), resultCount=1, results=[hit])
                     return 0, dict(schema="ee.response.v2", success=True, data=data), 0.1
                 number = 1 if duplicate else int(name.split(".")[1])
