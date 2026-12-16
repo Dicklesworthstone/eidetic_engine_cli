@@ -3259,7 +3259,7 @@ pub struct MaintenanceGraphWitnessesPruneArgs {
 /// Arguments for `ee maintenance wal-checkpoint`.
 #[derive(Clone, Debug, Parser, PartialEq)]
 pub struct MaintenanceWalCheckpointArgs {
-    /// Database path. Defaults to <workspace>/.ee/ee.db.
+    /// Override EE_DATABASE_PATH, storage.database_path or <workspace>/.ee/ee.db.
     #[arg(long, value_name = "PATH")]
     pub database: Option<PathBuf>,
 
@@ -70050,19 +70050,14 @@ where
     W: Write,
     E: Write,
 {
-    let (workspace_path, workspace_source) = cli.resolve_workspace_with_source();
-    let selected_workspace = selected_maintenance_workspace_path(
-        workspace_path,
-        workspace_source,
-        args.database.is_some(),
-    );
-    let database_path = args.database.clone().unwrap_or_else(|| {
-        selected_workspace
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".ee")
-            .join("ee.db")
-    });
+    let workspace_path = cli.resolve_workspace();
+    // Doctor measures WAL pressure on the selected store. Its suggested
+    // checkpoint and the dry run must use that same store, even when a
+    // second, perfectly usable database exists at the default path.
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
     let threshold = wal_checkpoint_bytes_threshold();
     if !database_path.exists() {
         // A missing addressed store is an addressing failure, not a
@@ -70084,9 +70079,9 @@ where
     );
     let _lock = if args.dry_run {
         None
-    } else if let Some(workspace_path) = selected_workspace.as_ref() {
+    } else {
         Some(
-            match crate::steward::try_acquire_maintenance_job_lock(workspace_path, &lock_holder) {
+            match crate::steward::try_acquire_maintenance_job_lock(&workspace_path, &lock_holder) {
                 Ok(lock) => lock,
                 Err(error) => {
                     let data = serde_json::json!({
@@ -70111,8 +70106,6 @@ where
                 }
             },
         )
-    } else {
-        None
     };
 
     let connection = if args.dry_run {
@@ -70127,9 +70120,7 @@ where
                 "schema": MAINTENANCE_RUN_SCHEMA_V1,
                 "command": "maintenance wal-checkpoint",
                 "requestedJob": "wal_checkpoint",
-                "workspace": selected_workspace
-                    .as_deref()
-                    .map(|workspace_path| workspace_path.display().to_string()),
+                "workspace": workspace_path.display().to_string(),
                 "databasePath": database_path.display().to_string(),
                 "dryRun": args.dry_run,
                 "mode": args.mode.as_str(),
@@ -70159,9 +70150,7 @@ where
                     "schema": MAINTENANCE_RUN_SCHEMA_V1,
                     "command": "maintenance wal-checkpoint",
                     "requestedJob": "wal_checkpoint",
-                    "workspace": selected_workspace
-                        .as_deref()
-                        .map(|workspace_path| workspace_path.display().to_string()),
+                    "workspace": workspace_path.display().to_string(),
                     "databasePath": database_path.display().to_string(),
                     "dryRun": true,
                     "mode": args.mode.as_str(),
@@ -70188,9 +70177,7 @@ where
             "schema": MAINTENANCE_RUN_SCHEMA_V1,
             "command": "maintenance wal-checkpoint",
             "requestedJob": "wal_checkpoint",
-            "workspace": selected_workspace
-                .as_deref()
-                .map(|workspace_path| workspace_path.display().to_string()),
+            "workspace": workspace_path.display().to_string(),
             "databasePath": database_path.display().to_string(),
             "dryRun": true,
             "mode": args.mode.as_str(),
@@ -70229,9 +70216,7 @@ where
                 "schema": MAINTENANCE_RUN_SCHEMA_V1,
                 "command": "maintenance wal-checkpoint",
                 "requestedJob": "wal_checkpoint",
-                "workspace": selected_workspace
-                    .as_deref()
-                    .map(|workspace_path| workspace_path.display().to_string()),
+                "workspace": workspace_path.display().to_string(),
                 "databasePath": database_path.display().to_string(),
                 "dryRun": false,
                 "mode": args.mode.as_str(),
@@ -70267,7 +70252,7 @@ where
     let checkpoint_blocked_by = checkpoint_outcome
         .blocker
         .as_ref()
-        .map(|blocker| checkpoint_blocker_json(blocker, selected_workspace.as_deref()));
+        .map(|blocker| checkpoint_blocker_json(blocker, Some(&workspace_path)));
     let checkpoint_blocker_visibility = checkpoint_blocker_visibility_json(
         true,
         checkpoint.busy,
@@ -70278,9 +70263,7 @@ where
         "schema": MAINTENANCE_RUN_SCHEMA_V1,
         "command": "maintenance wal-checkpoint",
         "requestedJob": "wal_checkpoint",
-        "workspace": selected_workspace
-            .as_deref()
-            .map(|workspace_path| workspace_path.display().to_string()),
+        "workspace": workspace_path.display().to_string(),
         "databasePath": database_path.display().to_string(),
         "dryRun": false,
         "mode": checkpoint.mode.as_str(),
@@ -89296,6 +89279,81 @@ mod tests {
             });
             super::append_maintenance_job_history(&history, &row, false)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn maintenance_wal_checkpoint_targets_only_the_selected_store() -> TestResult {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = root.path().canonicalize().map_err(|e| e.to_string())?;
+        let dir = workspace.join(".ee");
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let default = dir.join("ee.db");
+        let selected = dir.join("chosen.db");
+        let path = workspace.to_str().ok_or("invalid workspace path")?;
+        for database in [&default, &selected] {
+            let db = crate::db::DbConnection::open_file(database).map_err(|e| e.to_string())?;
+            db.migrate().map_err(|e| e.to_string())?;
+            db.insert_workspace(
+                &crate::core::curate::stable_workspace_id(&workspace),
+                &crate::db::CreateWorkspaceInput {
+                    path: path.to_owned(),
+                    name: None,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            db.close().map_err(|e| e.to_string())?;
+        }
+        let read_wal = |database: &Path| {
+            fs::read(super::wal_sidecar_path(database)).map_err(|e| e.to_string())
+        };
+        let original = read_wal(&default)?;
+        let chosen = read_wal(&selected)?;
+        assert!(original.len() > 32 && chosen.len() > 32);
+        let run = |extra: &[&str]| {
+            let mut argv = vec![
+                "ee",
+                "--workspace",
+                path,
+                "--json",
+                "maintenance",
+                "wal-checkpoint",
+                "--mode",
+                "truncate",
+            ];
+            argv.extend_from_slice(extra);
+            invoke(&argv)
+        };
+        let _config = crate::core::config_surface::install_test_user_config(
+            &workspace,
+            "[storage]\ndatabase_path = \".ee/chosen.db\"\n",
+        )
+        .map_err(|e| e.to_string())?;
+        let default_path = default.to_str().ok_or("invalid database path")?;
+        for (args, expected) in [
+            (&["--dry-run"][..], &selected),
+            (&["--dry-run", "--database", default_path][..], &default),
+            (&[][..], &selected),
+        ] {
+            let (exit, stdout, stderr) = run(args);
+            assert_eq!(exit, ProcessExitCode::Success, "{stdout} {stderr}");
+            let output: serde_json::Value =
+                serde_json::from_str(&stdout).map_err(|e| e.to_string())?;
+            assert_eq!(output["data"]["databasePath"], serde_json::json!(expected));
+            assert_eq!(read_wal(&default)?, original);
+            if args.is_empty() {
+                assert!(read_wal(&selected)?.len() <= 32);
+            } else {
+                assert_eq!(read_wal(&selected)?, chosen);
+            }
+        }
+        let _invalid = crate::core::config_surface::install_test_user_config(
+            &workspace,
+            "[storage]\ndatabase_path = \"\"\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(run(&[]).0, ProcessExitCode::Configuration);
+        assert_eq!(read_wal(&default)?, original);
         Ok(())
     }
 
