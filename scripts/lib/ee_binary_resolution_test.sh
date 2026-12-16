@@ -38,7 +38,8 @@ assert_silent() {
     printf 'ok %s\n' "$label"
 }
 
-SCRATCH_ROOT="$(cd "${TMPDIR:-/tmp}" && pwd -P)/ee-binary-resolution-test.$$"
+SCRATCH_PARENT="$(cd "${TMPDIR:-/tmp}" && pwd -P)"
+SCRATCH_ROOT="$(mktemp -d "$SCRATCH_PARENT/ee-binary-resolution-test.XXXXXXXX")"
 FAKE_BIN="$SCRATCH_ROOT/bin"
 mkdir -p "$FAKE_BIN"
 
@@ -55,6 +56,8 @@ mkdir -p "$FAKE_BIN"
     export EE_EMBED_REMOTE_MODEL=synthetic EE_EMBED_REMOTE_DIMENSION=128
     export EE_EMBED_REMOTE_API_KEY=synthetic EE_EMBED_DOWNLOAD=auto
     export EE_EMBED_MODEL_PATH="$SCRATCH_ROOT/host-fault" XDG_RUNTIME_DIR="$SCRATCH_ROOT/host-runtime"
+    export GIT_DIR=parent GIT_COMMON_DIR=parent GIT_WORK_TREE=parent GIT_OBJECT_DIRECTORY=parent
+    export GIT_CONFIG_GLOBAL=parent GIT_CONFIG_PARAMETERS=parent GIT_CONFIG_COUNT=1
     unset EE_EMBED_MODEL_DIR
     ee_isolate_data_dirs "$SCRATCH_ROOT/child"
     assert_eq "$USERPROFILE" "$HOME" "isolate the platform home"
@@ -63,6 +66,7 @@ mkdir -p "$FAKE_BIN"
         [[ "$dir" == "$SCRATCH_ROOT/child/"* && -d "$dir" ]] || exit 1
     done
     for var in EE_WORKSPACE EE_DATABASE_PATH EE_INDEX_DIR EE_WORKSPACE_REGISTRY EE_SHARDS_DIR \
+        GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_OBJECT_DIRECTORY GIT_CONFIG_GLOBAL GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT \
         EE_ALLOW_TRACKED_STORE EE_REFLECTION_HMAC_KEY_PATH EE_REFLECTION_HMAC_KEY_ID \
         EE_FLIGHT_RECORDER_DIR EE_L2_PACK_CACHE_DIR EE_AMBIENT_CONTEXT_STATE_DIR \
         EE_EMBED_BACKEND EE_EMBED_REMOTE_URL EE_EMBED_REMOTE_MODEL \
@@ -82,6 +86,19 @@ mkdir -p "$FAKE_BIN"
     assert_eq "$HOME" "$SCRATCH_ROOT/epic/.home" "overhaul hidden home"
     assert_eq "$XDG_CONFIG_HOME" "$SCRATCH_ROOT/epic/.xdg/config" "overhaul hidden config"
     assert_eq "$XDG_RUNTIME_DIR" "$SCRATCH_ROOT/epic/.xdg/run" "overhaul hidden runtime"
+)
+
+# A hook can export an absolute index path. Exercise the same Git calls as
+# the freshness fixtures and verify where the staged file actually lands.
+(
+    repo="$SCRATCH_ROOT/git-fixture"
+    export GIT_INDEX_FILE="$SCRATCH_ROOT/parent.index"
+    ee_isolate_data_dirs "$repo"
+    git -C "$repo" init -q -b main
+    printf 'fixture\n' > "$repo/README.md"
+    git -C "$repo" add README.md
+    [[ ! -e "$SCRATCH_ROOT/parent.index" && -f "$repo/.git/index" ]] || exit 1
+    assert_eq "$(git -C "$repo" ls-files)" README.md "fixture Git writes only its own index"
 )
 
 if [[ -L /tmp && /tmp -ef /private/tmp ]]; then
@@ -113,7 +130,7 @@ if command -v zsh >/dev/null 2>&1; then
 fi
 
 for var in HOME USERPROFILE XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME EE_WORKSPACE EE_DATABASE_PATH EE_INDEX_DIR \
-    XDG_RUNTIME_DIR EE_EMBED_BACKEND EE_EMBED_REMOTE_API_KEY EE_EMBED_MODEL_PATH EE_EMBED_DOWNLOAD; do
+    GIT_INDEX_FILE XDG_RUNTIME_DIR EE_EMBED_BACKEND EE_EMBED_REMOTE_API_KEY EE_EMBED_MODEL_PATH EE_EMBED_DOWNLOAD; do
     rc=0
     (
         set +e

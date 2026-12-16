@@ -282,8 +282,10 @@ def isolated_env(sandbox_root, extra=None):
     xdg_data = sandbox_root / "xdg-data"
     xdg_cache = sandbox_root / "xdg-cache"
     xdg_state = sandbox_root / "xdg-state"
-    for d in (home, xdg_cfg, xdg_data, xdg_cache, xdg_state):
-        d.mkdir(parents=True, exist_ok=True)
+    runtime = sandbox_root / "run"
+    tmp = sandbox_root / "tmp"
+    for d in (home, xdg_cfg, xdg_data, xdg_cache, xdg_state, runtime, tmp):
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
     env = dict(
         PATH=os.environ.get("PATH", "/usr/bin:/bin"),
         HOME=str(home),
@@ -291,6 +293,8 @@ def isolated_env(sandbox_root, extra=None):
         XDG_DATA_HOME=str(xdg_data),
         XDG_CACHE_HOME=str(xdg_cache),
         XDG_STATE_HOME=str(xdg_state),
+        XDG_RUNTIME_DIR=str(runtime),
+        TMPDIR=str(tmp),
         EE_EMBED_DOWNLOAD="off",
         EE_FS_BOUNDARY=str(sandbox_root),
     )
@@ -357,11 +361,14 @@ def run_part2_cli_e2e(ee_bin):
         sandbox = pathlib.Path(raw_tmp).resolve()
         ws = sandbox / "ws"
         ws.mkdir(parents=True, exist_ok=True)
+        # Git -C still honors inherited GIT_DIR, GIT_INDEX_FILE and user
+        # configuration. Isolate the baseline commit before touching Git.
+        env = isolated_env(sandbox)
         # Initialize ws as a real git repo with one baseline commit so
         # freshness_sweep's bounded-to-git-changed precondition runs live.
         (ws / "README.md").write_text("# rc101 workspace\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(ws), "init", "-q"], check=True)
-        subprocess.run(["git", "-C", str(ws), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(ws), "init", "-q", "-b", "main"], env=env, check=True)
+        subprocess.run(["git", "-C", str(ws), "add", "README.md"], env=env, check=True)
         subprocess.run(
             [
                 "git",
@@ -377,9 +384,9 @@ def run_part2_cli_e2e(ee_bin):
                 "-qm",
                 "rc101 baseline",
             ],
+            env=env,
             check=True,
         )
-        env = isolated_env(sandbox)
 
         # 2a. Init + Remember + Pack + Recorder links + Backup/Restore
         run_ee_json(

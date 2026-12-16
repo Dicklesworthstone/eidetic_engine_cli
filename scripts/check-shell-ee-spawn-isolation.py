@@ -24,6 +24,7 @@ import json
 import re
 import shlex
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 BASELINE = "tests/fixtures/ee_shell_spawn_isolation_baseline.tsv"
@@ -78,10 +79,15 @@ ASSIGNMENT = re.compile(r"""([A-Za-z_]\w*)=((?:[^\s'"\\;&|]|\\.|'[^']*'|"(?:[^"\
 STANDALONE = re.compile(
     rf"(?P<export>export\s+)?(?P<assignments>{ASSIGNMENT.pattern}(?:\s+{ASSIGNMENT.pattern})*)(?:\s+#.*)?"
 )
+ENV_OPTIONS = (
+    r"""(?P<options>(?:(?:-i|--ignore-environment|-|"""
+    r"""(?:-u\s*|--unset[=\s])(?:\w+|'\w+'|"\w+"))\s+)*(?:--\s+)?)"""
+)
 SPAWN = re.compile(
-    r"""(?:(?:^(?:\(\s*)?|\$\(|[;&|]\s*)(?:(?:if|elif|then|else|while|until|do)\s+)*"""
-    r"""|\b(?:exec|command|env|e2e_log_command)\s+)"""
-    rf"""(?:!\s+)?(?P<assignments>(?:{ASSIGNMENT.pattern}\s+)*)"""
+    r"""(?:^(?:\(\s*)?|\$\(\s*|[;&|]\s*)(?:(?:if|elif|then|else|while|until|do)\s+)*"""
+    rf"""(?:!\s+)?(?:time\s+)?(?P<assignments>(?:{ASSIGNMENT.pattern}\s+)*)"""
+    r"""(?:(?:exec|command|e2e_log_command)\s+(?:--\s+)?)?"""
+    rf"""(?:env\s+{ENV_OPTIONS}(?P<env_assignments>(?:{ASSIGNMENT.pattern}\s+)*))?"""
     r"""(?:\$\{env_(?:args|overrides)\[@\]\+\S+\s+)?"""
     r"""["']?(?:\$\{?(?:REAL_EE|LIVE_EE_BIN|EE_BIN(?:ARY|_RESOLVED|_ABS)?)\}?|ee|"""
     r"""harness_ee(?:_with_env|_expect_error|_timed)?|run_ee(?:_json)?(?:_env)?|ee_json|ee_workspace|"""
@@ -90,21 +96,36 @@ SPAWN = re.compile(
 )
 
 
-def strip_comments(text: str) -> str:
-    lines: list[str] = []
-    for line in text.splitlines():
-        stripped = line.lstrip()
-        if stripped.startswith("#"):
+def shell_lines(text: str) -> Iterator[str]:
+    """Keep continued assignments and options with the command they modify."""
+    pending = ""
+    heredoc = ""
+    for raw in text.splitlines():
+        if heredoc:
+            if raw.strip() == heredoc:
+                heredoc = ""
             continue
-        lines.append(line)
-    return "\n".join(lines)
+        line = pending + raw
+        pending = ""
+        if line.endswith("\\"):
+            # A quoted backslash pair or a comment cannot escape a newline.
+            tokens = re.finditer(r"""'[^']*(?:'|$)|"(?:[^"\\]|\\.)*"|\\.|(?<!\S)#.*|\\$""", line)
+            if any(token[0] == "\\" for token in tokens):
+                pending = line[:-1]
+                continue
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if marker := re.search(r"""(?<!<)<<-?\s*['"]?(\w+)['"]?\s*$""", line):
+            heredoc = marker[1]
+        yield line
 
 
 def spawns_ee(text: str) -> bool:
-    code = strip_comments(text)
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
     return any(pattern.search(code) for pattern in SPAWN_PATTERNS) or any(
-        SPAWN.search(part) for line in code.splitlines()
-        for part, _ in command_parts(FUNCTION.sub("", line.strip()).lstrip())
+        SPAWN.search(part) for line in shell_lines(text)
+        for part, _ in command_parts(FUNCTION.sub("", line).lstrip())
     )
 
 
@@ -151,17 +172,7 @@ def isolation_status(text: str) -> str:
     functions: dict[str, list[str]] = {}
     commands: list[str] = []
     body = commands
-    heredoc = ""
-    for raw in text.splitlines():
-        line = raw.strip()
-        if heredoc:
-            if line == heredoc:
-                heredoc = ""
-            continue
-        if not line or line.startswith("#"):
-            continue
-        if marker := re.search(r"""(?<!<)<<-?\s*['"]?(\w+)['"]?\s*$""", line):
-            heredoc = marker[1]
+    for line in shell_lines(text):
         if header := FUNCTION.match(line):
             body = functions[header[1]] = []
             line = line[header.end() :].strip()
@@ -328,6 +339,17 @@ def check_commands(
             # Per-command roots may be intentional fixtures, but prior
             # exports alone cannot establish where the child reads.
             assigned = {name for name, _ in ASSIGNMENT.findall(spawn["assignments"])}
+            if spawn["options"] is not None:
+                # env unsets names after shell prefix assignments, then
+                # applies its own assignments before the child starts.
+                restored = {name for name, _ in ASSIGNMENT.findall(spawn["env_assignments"])}
+                for option in shlex.split(spawn["options"]):
+                    if option in ("-i", "--ignore-environment", "-") and not ROOTS <= restored:
+                        return "unisolated"
+                    key = option.removeprefix("--unset=").removeprefix("-u")
+                    if key in ROOTS and key not in restored:
+                        return "unisolated"
+                assigned.update(restored)
             overrides.update(assigned & (ROOTS | {"EE_DATABASE_PATH", "EE_INDEX_DIR", "XDG_RUNTIME_DIR"}))
     return "isolated" if dispatched else "unresolved"
 
@@ -689,6 +711,38 @@ def self_test() -> int:
     arm("Python binary handoff stays in inventory",
         spawns_ee(driver) and isolation_status(driver) == "unresolved")
     arm("a log description alone is not a launch", not spawns_ee('command="resolve ee binary"'))
+    for command in (
+        "env -u HOME ee status",
+        "env -i ee status",
+        "command env --ignore-environment ee status",
+        "env --unset=XDG_STATE_HOME -- ee status",
+        "env -u EE_AGENT_NAME -u 'XDG_CONFIG_HOME' ee status",
+        "HOME=/other env -uHOME ee status",
+        "if ! env -u HOME ee status; then true; fi",
+        'result="$(env -u HOME ee status)"',
+        "env -u \\\n  XDG_DATA_HOME \\\n  ee status",
+        "unset \\\n  XDG_CACHE_HOME\nee status",
+        "unse\\\nt HOME\nee status",
+    ):
+        arm(f"root lost at {command!r}", spawns_ee(command) and
+            isolation_status(source + setup + spawn + command) == "unisolated")
+    for command in (
+        "env -u HOME HOME=/other ee status",
+        "env -u EE_AGENT_NAME EE_DATABASE_PATH=/other ee status",
+        "env HOME=/other \\\n  ee status",
+        "EE_INDEX_DIR=/other \\\n  command env -- ee status",
+    ):
+        arm(f"review redirected launch {command!r}",
+            isolation_status(source + setup + spawn + command) == "unresolved")
+    arm("unrelated env option preserves roots",
+        isolation_status(source + setup + "env -u EE_AGENT_NAME \\\n  ee status") == "isolated")
+    arm("env prose is inert", not spawns_ee('echo "env -i ee status"'))
+    arm("a comment cannot continue over an unset",
+        isolation_status(source + setup + "echo ok # \\\nunset HOME\n" + spawn) == "unisolated")
+    arm("escaped backslash cannot continue over an unset",
+        isolation_status(source + setup + "echo \\\\\nunset HOME\n" + spawn) == "unisolated")
+    arm("heredoc text cannot continue through its delimiter",
+        isolation_status(source + setup + "cat <<'EOF'\ntext \\\nEOF\nunset HOME\n" + spawn) == "unisolated")
     for key in ("HOME", "XDG_DATA_HOME", "EE_DATABASE_PATH", "EE_INDEX_DIR"):
         override = f'env {key}="$alternate" '
         arm(f"command override of {key} needs inspection",

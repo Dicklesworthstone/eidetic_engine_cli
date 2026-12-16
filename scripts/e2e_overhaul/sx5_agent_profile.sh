@@ -93,10 +93,12 @@ run_ee_json() {
     local label="${2:?label required}"
     shift 2
     json_event "command_start" "label" "$label" "agent" "$agent_name" "command" "$EE_BINARY $* --workspace $WORKSPACE"
-    local output
+    # The storage engine can emit JSON diagnostics even on success. Mixing
+    # streams would run every jq assertion once per diagnostic as well.
+    local output diagnostics="$WORKSPACE/$label.stderr"
     local rc
     set +e
-    output="$(env EE_AGENT_NAME="$agent_name" "$EE_BINARY" "$@" --workspace "$WORKSPACE" 2>&1)"
+    output="$(env EE_AGENT_NAME="$agent_name" "$EE_BINARY" "$@" --workspace "$WORKSPACE" 2>"$diagnostics")"
     rc=$?
     set -e
     if [ "$rc" -eq 0 ]; then
@@ -104,7 +106,8 @@ run_ee_json() {
         printf '%s\n' "$output"
         return 0
     fi
-    json_event "command_end" "label" "$label" "agent" "$agent_name" "exit_code" "$rc" "stderr_excerpt" "$output"
+    json_event "command_end" "label" "$label" "agent" "$agent_name" "exit_code" "$rc" "stderr_excerpt" "$(head -c 1024 "$diagnostics")"
+    cat "$diagnostics" >&2
     printf '%s\n' "$output" >&2
     return "$rc"
 }
@@ -167,6 +170,12 @@ record_outcomes() {
 
 require_jq
 EE_BINARY="$(resolve_ee_binary)"
+# Establish the same private roots for the version probe and data commands.
+# shellcheck source=scripts/lib/e2e_tmproot.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib/e2e_tmproot.sh"
+TMP_ROOT="$(e2e_temp_root)"
+WORKSPACE="$(mktemp -d "$TMP_ROOT/ee-e2e-sx5-agent-profile.XXXXXXXX")"
+ee_isolate_data_dirs "$WORKSPACE"
 validate_ee_binary
 # This epic does not source lib/shared.sh and resolves its own binary above, so
 # it reports its own witness to the parent's attestation gate
@@ -177,15 +186,6 @@ if [ -n "${EE_BINARY_WITNESS:-}" ]; then
 fi
 ASSERTS_PASS=0
 ASSERTS_FAIL=0
-TMP_ROOT="${EE_E2E_TMPDIR:-${TMPDIR:-/tmp}}"
-case "$TMP_ROOT" in
-    /Volumes/*) TMP_ROOT="/tmp" ;;
-esac
-WORKSPACE="${TMP_ROOT%/}/ee-e2e-sx5-agent-profile.$$"
-mkdir -p "$WORKSPACE"
-# shellcheck source=scripts/lib/ee_binary_resolution.sh
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/scripts/lib/ee_binary_resolution.sh"
-ee_isolate_data_dirs "$WORKSPACE"
 export EE_TEST_LOG_PATH="${EE_TEST_LOG_PATH:-$WORKSPACE/sx5_agent_profile.jsonl}"
 
 AGENT_ALPHA="AgentProfileAlpha"
@@ -209,13 +209,13 @@ record_outcomes "$AGENT_ALPHA" "$BETA_MEMORY" harmful beta
 record_outcomes "$AGENT_BETA" "$ALPHA_MEMORY" harmful alpha
 record_outcomes "$AGENT_BETA" "$BETA_MEMORY" helpful beta
 
-ALPHA_CONTEXT="$(run_ee_json "$AGENT_ALPHA" "context_alpha" context "$QUERY" --max-tokens 1000 --explain --json)"
-BETA_CONTEXT="$(run_ee_json "$AGENT_BETA" "context_beta" context "$QUERY" --max-tokens 1000 --explain --json)"
-GAMMA_CONTEXT="$(run_ee_json "$AGENT_GAMMA" "context_gamma" context "$QUERY" --max-tokens 1000 --explain --json)"
+ALPHA_CONTEXT="$(run_ee_json "$AGENT_ALPHA" "pack_alpha" pack "$QUERY" --max-tokens 1000 --explain --json)"
+BETA_CONTEXT="$(run_ee_json "$AGENT_BETA" "pack_beta" pack "$QUERY" --max-tokens 1000 --explain --json)"
+GAMMA_CONTEXT="$(run_ee_json "$AGENT_GAMMA" "pack_gamma" pack "$QUERY" --max-tokens 1000 --explain --json)"
 
 ALPHA_FIRST="$(jq_required "$ALPHA_CONTEXT" '.data.pack.items[0].memoryId // empty' "sx5_alpha_first_memory_json")"
 BETA_FIRST="$(jq_required "$BETA_CONTEXT" '.data.pack.items[0].memoryId // empty' "sx5_beta_first_memory_json")"
-GAMMA_PROFILE_PRESENT="$(jq_required "$GAMMA_CONTEXT" 'has("data") and (.data.pack | has("agentProfile"))' "sx5_gamma_profile_presence_json")"
+GAMMA_PROFILE_PRESENT="$(jq_required "$GAMMA_CONTEXT" 'select(.success == true) | .data.pack | objects | select(.items | length > 0) | has("agentProfile")' "sx5_gamma_profile_presence_json")"
 ALPHA_BIAS="$(jq_required "$ALPHA_CONTEXT" '.data.pack.agentProfile.biasMagnitude // empty' "sx5_alpha_bias_json")"
 BETA_BIAS="$(jq_required "$BETA_CONTEXT" '.data.pack.agentProfile.biasMagnitude // empty' "sx5_beta_bias_json")"
 

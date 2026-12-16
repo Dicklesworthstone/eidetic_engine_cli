@@ -304,8 +304,10 @@ def isolated_env(sandbox_root: Path, extra=None):
     xdg_data = sandbox_root / "xdg-data"
     xdg_cache = sandbox_root / "xdg-cache"
     xdg_state = sandbox_root / "xdg-state"
-    for d in (home, xdg_cfg, xdg_data, xdg_cache, xdg_state):
-        d.mkdir(parents=True, exist_ok=True)
+    runtime = sandbox_root / "run"
+    tmp = sandbox_root / "tmp"
+    for d in (home, xdg_cfg, xdg_data, xdg_cache, xdg_state, runtime, tmp):
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(home),
@@ -313,6 +315,8 @@ def isolated_env(sandbox_root: Path, extra=None):
         "XDG_DATA_HOME": str(xdg_data),
         "XDG_CACHE_HOME": str(xdg_cache),
         "XDG_STATE_HOME": str(xdg_state),
+        "XDG_RUNTIME_DIR": str(runtime),
+        "TMPDIR": str(tmp),
         "EE_EMBED_DOWNLOAD": "off",
         "EE_FS_BOUNDARY": str(sandbox_root),
     }
