@@ -3574,6 +3574,11 @@ fn check_database(workspace_path: Option<&Path>) -> CheckResult {
             }
             match connection.needs_migration() {
                 Ok(true) => {
+                    // Pending migrations can write to the store. A damaged
+                    // B-tree takes precedence over any suggestion to migrate.
+                    if let Some(issue) = database_integrity_issue(&connection) {
+                        return issue;
+                    }
                     let current_version = connection.schema_version().ok().flatten().unwrap_or(0);
                     let target_version = crate::db::MIGRATIONS
                         .last()
@@ -3625,7 +3630,7 @@ fn check_database(workspace_path: Option<&Path>) -> CheckResult {
     }
 }
 
-fn check_current_database(connection: &DbConnection, database_path: &Path) -> CheckResult {
+fn database_integrity_issue(connection: &DbConnection) -> Option<CheckResult> {
     // A ping, the registry and the schema can all be readable while a
     // secondary B-tree is damaged. Reuse the read-only `ee db check` probe.
     // Issue text can contain stored values, so report only the count.
@@ -3633,18 +3638,22 @@ fn check_current_database(connection: &DbConnection, database_path: &Path) -> Ch
         Ok(IntegrityCheckResult {
             passed: false,
             issues,
-        }) => {
-            return CheckResult::error(
-                "database",
-                format!(
-                    "SQLite quick_check reported {} integrity issue(s). Preserve the database and its sidecars and inspect backups before recovery.",
-                    issues.len()
-                ),
-                error_codes::DATABASE_CORRUPTED,
-            );
-        }
-        Err(error) => return database_failure::check(&error),
-        Ok(_) => {}
+        }) => Some(CheckResult::error(
+            "database",
+            format!(
+                "SQLite quick_check reported {} integrity issue(s). Preserve the database and its sidecars and inspect backups before recovery.",
+                issues.len()
+            ),
+            error_codes::DATABASE_CORRUPTED,
+        )),
+        Err(error) => Some(database_failure::check(&error)),
+        Ok(_) => None,
+    }
+}
+
+fn check_current_database(connection: &DbConnection, database_path: &Path) -> CheckResult {
+    if let Some(issue) = database_integrity_issue(connection) {
+        return issue;
     }
 
     match connection.check_sqlite_master_row_order() {

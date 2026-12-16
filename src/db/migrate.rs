@@ -191,6 +191,16 @@ pub fn plan_shard_fanout_migration_from_database(
     source_database_path: PathBuf,
     shards_dir_override: Option<PathBuf>,
 ) -> Result<ShardFanoutMigrationPlan, DomainError> {
+    inventory_migration(source_database_path, shards_dir_override, None)
+}
+
+// Rebuild the complete inventory before apply. A caller-provided plan can
+// omit an entire workspace or a count without changing the source digest.
+fn inventory_migration(
+    source_database_path: PathBuf,
+    shards_dir_override: Option<PathBuf>,
+    requested: Option<&ShardFanoutMigrationPlan>,
+) -> Result<ShardFanoutMigrationPlan, DomainError> {
     // The plan, rollback path and catalog receipts must all be representable
     // before acquiring a write lock or opening an engine.
     path_string(&source_database_path)?;
@@ -237,6 +247,7 @@ pub fn plan_shard_fanout_migration_from_database(
                 Some("ee doctor".to_owned()),
             )
         })?;
+        check_migration_integrity(&conn, "source")?;
         workspaces = conn
             .list_workspaces()
             .map_err(|error| {
@@ -262,6 +273,9 @@ pub fn plan_shard_fanout_migration_from_database(
         workspaces,
     });
 
+    // The public layout planner does not annotate counts. Accept that exact
+    // layout too, but always use freshly measured counts for the copy.
+    let matches_layout = requested == Some(&plan);
     if let Some(source) = source.as_ref() {
         if plan.source_database_hash.is_none() {
             return Err(storage_error(
@@ -270,7 +284,8 @@ pub fn plan_shard_fanout_migration_from_database(
             ));
         }
         annotate_workspace_row_counts(source, &mut plan)?;
-        if shard::inspect_rollback_image(&plan).is_err() {
+        // Apply checks the rollback image under the preservation lock.
+        if requested.is_none() && shard::inspect_rollback_image(&plan).is_err() {
             plan.blockers.push(shard::ShardFanoutDegradation::new(
                 "shard_fanout_rollback_conflict",
                 "high",
@@ -290,6 +305,15 @@ pub fn plan_shard_fanout_migration_from_database(
         ));
     }
     drop(plan_guard);
+    if let Some(requested) = requested {
+        if !plan.blockers.is_empty() || (!matches_layout && requested != &plan) {
+            return Err(storage_error(
+                "Shard migration plan does not match the current source inventory.".to_owned(),
+                Some("Regenerate the migration preview before applying it.".to_owned()),
+            ));
+        }
+        return Ok(plan);
+    }
     for (index, blocker) in inspect_destinations(&plan)?.blockers {
         plan.workspaces[index].blockers.push(blocker.clone());
         if !plan.blockers.iter().any(|entry| entry.code == blocker.code) {
@@ -368,6 +392,12 @@ pub fn apply_shard_fanout_migration(
             ),
         )
     })?;
+    let inventory = inventory_migration(
+        plan.source_database_path.clone(),
+        Some(shard_root.clone()),
+        Some(plan),
+    )?;
+    let plan = &inventory;
     let catalog_path = plan.catalog_path.as_ref().ok_or_else(|| {
         storage_error(
             "Shard fan-out migration cannot apply without a resolved catalog path.".to_owned(),
@@ -379,7 +409,6 @@ pub fn apply_shard_fanout_migration(
 
     // A dry-run may be stale. Check *all* targets before creating the
     // rollback image, catalog or first shard, including late conflicts.
-    check_migration_database(&plan.source_database_path)?;
     let mut destinations = inspect_destinations(plan)?;
     if let Some((_, blocker)) = destinations.blockers.first() {
         return Err(storage_error(
@@ -567,6 +596,23 @@ fn check_migration_database(path: &Path) -> Result<(), DomainError> {
     Ok(())
 }
 
+fn check_migration_integrity(db: &DbConnection, role: &str) -> Result<(), DomainError> {
+    // A valid header and matching row counts can conceal damaged secondary
+    // indexes. Keep raw issue text and stored values out of CLI errors.
+    let code = match db.quick_check() {
+        Ok(result) if result.passed => return Ok(()),
+        Ok(_) => crate::models::error_codes::DATABASE_CORRUPTED,
+        Err(_) => crate::models::error_codes::DATABASE_UNAVAILABLE,
+    };
+    Err(storage_error(
+        format!(
+            "Shard migration withheld. The {role} did not pass SQLite quick_check ({}).",
+            code.id
+        ),
+        Some("Preserve the database and its sidecars. Review backups before retrying.".to_owned()),
+    ))
+}
+
 #[derive(Default)]
 struct DestinationInspection {
     catalog_exists: bool,
@@ -583,18 +629,6 @@ fn check_migration_layout(
 ) -> Result<(), DomainError> {
     let root = shard::normalize_shard_root(root)
         .map_err(|error| storage_error(format!("Unsafe shard root: {error:?}"), None))?;
-    let inconsistent = || {
-        storage_error(
-            "Shard migration paths or source identity disagree with the plan.".to_owned(),
-            Some("Regenerate the migration preview before applying it.".to_owned()),
-        )
-    };
-    if catalog != shard::catalog_path_for_shard_root(&root)
-        || plan.preserved_source_database_path
-            != shard::preserved_legacy_database_path(&plan.source_database_path)
-    {
-        return Err(inconsistent());
-    }
     let conflict = || {
         storage_error(
             "Shard destination conflicts with another path required by the migration.".to_owned(),
@@ -619,28 +653,10 @@ fn check_migration_layout(
             }
         }
     }
-    // A library caller can pass a modified plan. Derive each target again
-    // before inspecting any file named by the plan, including on replay.
-    for workspace in &plan.workspaces {
-        if !plan.blockers.is_empty()
-            && !workspace.blockers.is_empty()
-            && workspace.shard_path.is_none()
-        {
-            // Invalid IDs already have a structured blocker and no path.
-            continue;
-        }
-        let id = shard::shard_id_for_workspace_id(&workspace.workspace_id)
-            .map_err(|_| inconsistent())?;
-        let target = shard::shard_file_path(&root, &id);
-        if workspace.shard_id.as_ref() != Some(&id)
-            || workspace.shard_path.as_ref() != Some(&target)
-            || workspace.source_database_path != plan.source_database_path
-            || workspace.source_hash != plan.source_database_hash
-            || !workspace.blockers.is_empty()
-        {
-            return Err(inconsistent());
-        }
-        if !reserved.insert(target) {
+    // Both callers use the freshly derived inventory. Distinct workspace
+    // IDs may still map to the same path after normalization.
+    for target in plan.workspaces.iter().filter_map(|w| w.shard_path.as_ref()) {
+        if !reserved.insert(target.clone()) {
             return Err(conflict());
         }
     }
@@ -669,6 +685,7 @@ fn inspect_destinations(
         check_migration_database(catalog_path)?;
         let catalog = DbConnection::open_file_read_only(catalog_path)
             .map_err(|error| storage_error(format!("Cannot open shard catalog: {error}"), None))?;
+        check_migration_integrity(&catalog, "catalog")?;
         if !source_user_tables(&catalog)?.contains(CATALOG_TABLE) {
             return Err(storage_error(
                 format!("Expected a shard catalog at {}.", catalog_path.display()),
@@ -692,6 +709,7 @@ fn inspect_destinations(
                 let target = DbConnection::open_file_read_only(shard_path).map_err(|error| {
                     storage_error(format!("Cannot verify existing shard: {error}"), None)
                 })?;
+                check_migration_integrity(&target, "existing shard")?;
                 let counts = workspace_row_counts_excluding_migration_audit(
                     &target,
                     &source_user_tables(&target)?,
@@ -843,6 +861,9 @@ fn copy_workspace_to_shard(
                 None,
             )
         })?;
+    check_migration_integrity(&target, "new shard")?;
+    shard::ensure_standalone_database(shard_path)
+        .map_err(|error| storage_error(error.to_string(), None))?;
     let (target_hash, _) = blake3_file_hash(shard_path).map_err(|error| {
         storage_error(
             format!(
@@ -2185,6 +2206,26 @@ mod tests {
         let mut changed = plan.clone();
         changed.catalog_schema_version += 1;
         refused(&changed);
+        // A genuine layout-only plan remains usable. The inventory must
+        // supply all the missing counts before the first write.
+        let layout = shard::plan_shard_fanout_migration(ShardFanoutMigrationPlanInput {
+            source_database_path: source.clone(),
+            shards_dir_override: plan.shard_root.clone(),
+            workspaces: plan
+                .workspaces
+                .iter()
+                .map(|workspace| ShardFanoutMigrationWorkspaceInput {
+                    workspace_id: workspace.workspace_id.clone(),
+                    workspace_root: workspace.workspace_root.clone(),
+                })
+                .collect(),
+        });
+        assert_ne!(layout, plan);
+        assert_eq!(
+            inventory_migration(source.clone(), plan.shard_root.clone(), Some(&layout))
+                .map_err(|e| e.to_string())?,
+            plan
+        );
         assert_eq!(
             blake3_file_hash(&source).map_err(|e| e.to_string())?.0,
             plan.source_database_hash.ok_or("missing source digest")?
