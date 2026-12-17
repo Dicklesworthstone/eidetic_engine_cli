@@ -57,10 +57,10 @@ pub mod read_pool;
 mod search_index_job_posture;
 pub mod shard;
 
+pub(crate) use evidence_lifecycle::{CassEvidenceWithdrawal, CassEvidenceWithdrawalError};
 pub use evidence_lifecycle::{
     StoredSessionExclusion, cass_session_source_identity_hash, stored_session_source_identity_hash,
 };
-pub(crate) use evidence_lifecycle::{CassEvidenceWithdrawal, CassEvidenceWithdrawalError};
 pub use evidence_reader_projection::EvidenceReaderProjection;
 pub(crate) use search_index_job_posture::SearchIndexJobPosture;
 
@@ -836,9 +836,31 @@ fn read_flock_gate_epoch(lock_file: &mut File) -> std::io::Result<Option<u64>> {
 
 #[cfg(unix)]
 fn advance_flock_gate_epoch(lock_file: &mut File) -> std::io::Result<()> {
-    use std::io::{Seek as _, Write as _};
+    use std::io::{Error, ErrorKind, Read as _, Seek as _, Write as _};
+    use std::os::unix::fs::MetadataExt as _;
 
-    let current = read_flock_gate_epoch(lock_file)?.unwrap_or(0);
+    // A regular file can still alias a database. Check the locked handle
+    // before repairing a malformed epoch, which truncates the file.
+    let metadata = lock_file.metadata()?;
+    if metadata.nlink() != 1 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "database write lock must have exactly one link",
+        ));
+    }
+    let epoch = read_flock_gate_epoch(lock_file)?;
+    if epoch.is_none() && metadata.len() >= 16 {
+        let mut header = [0_u8; 16];
+        lock_file.rewind()?;
+        lock_file.read_exact(&mut header)?;
+        if &header == b"SQLite format 3\0" {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "refusing to overwrite a SQLite database as a write lock",
+            ));
+        }
+    }
+    let current = epoch.unwrap_or(0);
     let next = current.wrapping_add(1).max(1);
     let encoded = format!("{next:020}\n");
     lock_file.seek(std::io::SeekFrom::Start(0))?;
@@ -894,6 +916,10 @@ pub(crate) fn write_lock_deadline_error(
     }
 }
 
+fn database_write_lock_path(database_path: &Path) -> PathBuf {
+    database_path.with_extension("write.lock")
+}
+
 /// Unix-only: the body takes the advisory `flock` and publishes the holder
 /// epoch. The `#[cfg(unix)]` here is load-bearing — `edeef7838` once inserted a
 /// block between this attribute and this function, which silently made the
@@ -905,7 +931,7 @@ fn lock_database_write_file_with_wait_observer(
     max_wait: Duration,
     mut on_contention: impl FnMut(Option<u64>),
 ) -> Result<File> {
-    let lock_path = database_path.with_extension("write.lock");
+    let lock_path = database_write_lock_path(database_path);
     ensure_database_write_lock_path_has_no_symlink_components(&lock_path)?;
     ensure_database_write_lock_path_is_regular_or_missing(&lock_path)?;
 
@@ -1002,7 +1028,7 @@ fn lock_database_write_file(database_path: &Path) -> Result<File> {
 
 #[cfg(not(unix))]
 fn lock_database_write_file(database_path: &Path) -> Result<File> {
-    let lock_path = database_path.with_extension("write.lock");
+    let lock_path = database_write_lock_path(database_path);
     ensure_database_write_lock_path_has_no_symlink_components(&lock_path)?;
     ensure_database_write_lock_path_is_regular_or_missing(&lock_path)?;
     let lock_file =
@@ -18900,8 +18926,10 @@ impl DbConnection {
         const CHUNK: usize = 128;
 
         let mut loaded = Vec::with_capacity(ids.len());
-        let mut exclusions_by_workspace =
-            std::collections::BTreeMap::<String, evidence_lifecycle::WorkspaceSessionExclusionSet>::new();
+        let mut exclusions_by_workspace = std::collections::BTreeMap::<
+            String,
+            evidence_lifecycle::WorkspaceSessionExclusionSet,
+        >::new();
         for chunk in ids.chunks(CHUNK) {
             if chunk.is_empty() {
                 continue;
@@ -77180,6 +77208,30 @@ UPDATE memories
             &21,
             "epoch publication truncates oversized malformed content",
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_write_lock_preserves_database_headers_and_hard_links() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let database = temp.path().join("catalog.db");
+        let lock = temp.path().join("catalog.write.lock");
+        let original = b"SQLite format 3\0preserve this database";
+        std::fs::write(&lock, original)?;
+        let error = super::lock_database_write_file(&database).expect_err("database at lock path");
+        assert!(error.to_string().contains("SQLite database"), "{error}");
+        assert_eq!(std::fs::read(&lock)?, original);
+        assert!(!database.exists());
+
+        let other = temp.path().join("other.db");
+        let shared = temp.path().join("shared");
+        let original = b"00000000000000000007\n";
+        std::fs::write(&shared, original)?;
+        std::fs::hard_link(&shared, temp.path().join("other.write.lock"))?;
+        let error = super::lock_database_write_file(&other).expect_err("aliased write lock");
+        assert!(error.to_string().contains("exactly one link"), "{error}");
+        assert_eq!(std::fs::read(&shared)?, original);
+        Ok(())
     }
 
     #[cfg(unix)]

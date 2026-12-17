@@ -466,17 +466,10 @@ pub fn apply_shard_fanout_migration(
     let mut catalog_rows_written = 0;
     let mut outcomes = Vec::with_capacity(plan.workspaces.len());
     let catalog = if needs_catalog_write {
-        let catalog = DbConnection::open_file(catalog_path).map_err(|error| {
-            storage_error(
-                format!(
-                    "Failed to open shard fan-out catalog {}: {error}",
-                    catalog_path.display()
-                ),
-                Some("Inspect catalog directory permissions and rerun the migration.".to_owned()),
-            )
-        })?;
-        ensure_catalog_schema(&catalog)?;
-        Some(catalog)
+        Some(open_migration_catalog(
+            catalog_path,
+            destinations.catalog_exists,
+        )?)
     } else {
         None
     };
@@ -597,6 +590,38 @@ fn destination_exists(path: &Path) -> Result<bool, DomainError> {
     }
 }
 
+fn fence_destination(path: &Path) -> Result<super::WriteOwnerGuard<'static>, DomainError> {
+    super::lock_file_write_owner_gate(&super::DatabaseLocation::File(path.to_owned())).map_err(
+        |error| storage_error(format!("Cannot fence migration destination: {error}"), None),
+    )
+}
+
+fn open_migration_catalog(path: &Path, existed: bool) -> Result<DbConnection, DomainError> {
+    let _guard = fence_destination(path)?;
+    if destination_exists(path)? != existed {
+        return Err(storage_error(
+            "Catalog destination changed during migration.".to_owned(),
+            Some("Inspect the catalog and rerun the migration plan.".to_owned()),
+        ));
+    }
+    if existed {
+        check_migration_database(path)?;
+    }
+    let catalog = DbConnection::open_file(path).map_err(|error| {
+        storage_error(
+            format!(
+                "Failed to open shard fan-out catalog {}: {error}",
+                path.display()
+            ),
+            Some("Inspect catalog directory permissions and rerun the migration.".to_owned()),
+        )
+    })?;
+    if !existed {
+        ensure_catalog_schema(&catalog)?;
+    }
+    Ok(catalog)
+}
+
 fn check_migration_database(path: &Path) -> Result<(), DomainError> {
     if let Some((code, reason)) = super::unreadable_database_file(path) {
         return Err(storage_error(
@@ -654,14 +679,25 @@ fn check_migration_layout(
         )
     };
     let mut reserved = BTreeSet::new();
-    for database in [
+    let databases = [
         plan.source_database_path.as_path(),
         plan.preserved_source_database_path.as_path(),
         catalog,
-    ] {
+    ];
+    let shards = plan
+        .workspaces
+        .iter()
+        .filter_map(|w| w.shard_path.as_deref());
+    for database in databases.into_iter().chain(shards) {
         let path = std::path::absolute(database)
             .map_err(|error| storage_error(error.to_string(), None))?;
         let path = super::normalized_write_owner_file_key(&path);
+        // The writer publishes a fixed-width epoch here. A source named
+        // catalog.write.lock must never double as the catalog's lock file.
+        let lock = super::database_write_lock_path(&path);
+        if root.starts_with(&lock) || !reserved.insert(lock) {
+            return Err(conflict());
+        }
         for suffix in std::iter::once("").chain(shard::DATABASE_SIDECAR_SUFFIXES) {
             let mut file = path.as_os_str().to_owned();
             file.push(suffix);
@@ -669,13 +705,6 @@ fn check_migration_layout(
             if root.starts_with(&file) || !reserved.insert(file) {
                 return Err(conflict());
             }
-        }
-    }
-    // Both callers use the freshly derived inventory. Distinct workspace
-    // IDs may still map to the same path after normalization.
-    for target in plan.workspaces.iter().filter_map(|w| w.shard_path.as_ref()) {
-        if !reserved.insert(target.clone()) {
-            return Err(conflict());
         }
     }
     match fs::symlink_metadata(&root) {
@@ -793,6 +822,9 @@ fn copy_workspace_to_shard(
         create_dir_all(parent)?;
     }
 
+    // A competing migration can pass the same preview. Keep the last
+    // vacancy check and the replacement of schema defaults under one lock.
+    let guard = fence_destination(shard_path)?;
     if !matches!(
         inspect_shard_destination(Some(catalog), workspace, shard_path)?,
         ShardDestination::Vacant
@@ -901,6 +933,9 @@ fn copy_workspace_to_shard(
         )
     })?;
 
+    // ee does not permit nested write ownership across databases.
+    drop(target);
+    drop(guard);
     write_catalog_row(catalog, plan, workspace, shard_id, shard_path, &target_hash)?;
 
     Ok(workspace_outcome(
@@ -2183,6 +2218,7 @@ mod tests {
             root.join("new/catalog.db"),
             root.join("new/catalog.db-wal"),
             root.join("new/catalog.db-journal"),
+            root.join("new/catalog.write.lock"),
             image.clone(),
             root.join(".pre-shard-fanout.db-shm/nested"),
         ] {
@@ -2198,6 +2234,42 @@ mod tests {
         assert!(error.to_string().contains("conflicts"), "{error}");
         assert!(!image.exists() && !root.join("catalog.db").exists());
         assert_eq!(fs::read(dir).map_err(|e| e.to_string())?, b"unrelated");
+        Ok(())
+    }
+
+    #[test]
+    fn migration_refuses_a_source_at_the_catalog_lock_path() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let root = temp.path().canonicalize().map_err(|e| e.to_string())?;
+        let source = root.join("catalog.write.lock");
+        let db = DbConnection::open_file(&source).map_err(|e| e.to_string())?;
+        apply_schema_migrations_deterministically(&db).map_err(|e| e.to_string())?;
+        db.wal_checkpoint(WalCheckpointMode::Truncate)
+            .map_err(|e| e.to_string())?;
+        drop(db);
+        let before = blake3_file_hash(&source).map_err(|e| e.to_string())?;
+        let error =
+            plan_shard_fanout_migration_from_database(source.clone(), Some(root.join("shards")))
+                .expect_err("the catalog lock would overwrite the source");
+        assert!(error.to_string().contains("conflicts"), "{error}");
+        assert_eq!(
+            blake3_file_hash(&source).map_err(|e| e.to_string())?,
+            before
+        );
+        assert!(!root.join("catalog.db").exists());
+        assert!(!shard::preserved_legacy_database_path(&source).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_open_preserves_a_file_created_after_inspection() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("catalog.db");
+        assert!(!destination_exists(&path).expect("empty destination"));
+        fs::write(&path, b"other writer")?;
+        let result = open_migration_catalog(&path, false);
+        assert!(matches!(result, Err(error) if error.to_string().contains("destination changed")));
+        assert_eq!(fs::read(&path)?, b"other writer");
         Ok(())
     }
 
@@ -2844,7 +2916,10 @@ mod tests {
         assert_shard_audit_chain(&shard_a, WSP_A, MEM_A)?;
         assert_shard_audit_chain(&shard_b, WSP_B, MEM_B)?;
         let mut different = policies.clone();
-        different[0].auto_promote_enabled = !different[0].auto_promote_enabled;
+        let changed = different
+            .first_mut()
+            .ok_or("missing test curation policy")?;
+        changed.auto_promote_enabled = !changed.auto_promote_enabled;
         let error = verify_shard_inventory(&shard_a, workspace_a, Some(&different))
             .expect_err("an old copy with the same policy count must fail verification");
         assert!(error.to_string().contains("curation policies"));
