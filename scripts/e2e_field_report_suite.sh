@@ -7,8 +7,8 @@
 #
 # One throwaway workspace per arm (the ee analogue of transaction isolation),
 # created under a timestamped suite root and RETAINED by default so a red is
-# diagnosable from the artifacts alone. Export EE_E2E_KEEP=0 to let the shared
-# harness reclaim them.
+# diagnosable from the artifacts alone. The semantic rebuild case needs a
+# local model supplied via EE_EMBED_MODEL_FIXTURE_DIR or EE_EMBED_MODEL_DIR.
 #
 # Evidence: each arm emits ee.test_event.v1 rows carrying the bead_id join key
 # consumed by the cross-repo matrix (hfdt zu12ia.48), the phase, the host, and
@@ -48,12 +48,32 @@ export EE_E2E_KEEP="${EE_E2E_KEEP:-1}"
 # shellcheck disable=SC1091
 source "$SUITE_DIR/e2e_lib.sh"
 
+# Record the caller's directory presence before harness_init replaces HOME
+# and XDG. An empty or relative XDG root follows ee's HOME fallback.
+SUITE_HOST_MODEL=unknown
+SUITE_HOST_GLOBAL=unknown
+host_data=""
+if [[ "${XDG_DATA_HOME:-}" == /* ]]; then
+    host_data="$XDG_DATA_HOME/ee"
+elif [ -n "${HOME:-}" ]; then
+    host_data="$HOME/.local/share/ee"
+fi
+if [ -n "$host_data" ]; then
+    SUITE_HOST_MODEL=absent
+    SUITE_HOST_GLOBAL=absent
+    [ ! -d "$host_data/models" ] || SUITE_HOST_MODEL=present
+    [ ! -d "$host_data/global" ] || SUITE_HOST_GLOBAL=present
+fi
+unset host_data
+
 harness_init "field_report_suite"
 
 SUITE_HOST="$(uname -n)"
 SUITE_OS="$(uname -s)"
-SUITE_ROOT="${EE_E2E_TMPDIR:-${TMPDIR:-/tmp}}/ee-field-report-suite-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-mkdir -p "$SUITE_ROOT"
+SUITE_BASE="$(e2e_temp_root)" || exit 3
+SUITE_BASE="$(ee_storage_root "$SUITE_BASE")" || exit 3
+SUITE_TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)" || exit 3
+SUITE_ROOT="$(mktemp -d "$SUITE_BASE/ee-field-report-suite-$SUITE_TIMESTAMP-XXXXXXXX")" || exit 3
 # Record WHICH binary produced every verdict below. Without this a reader cannot
 # tell a pre-fix run from a post-fix one, and "executed" becomes an unfalsifiable
 # claim. EE_BIN is resolved by the harness ahead of EE_BINARY and ahead of the
@@ -81,7 +101,7 @@ arm_workspace() {
     printf '%s' "$ws"
 }
 
-# ee_in <workspace> <args...> — run the real binary against one workspace.
+# ee_in <workspace> [--with-model|--missing-model] <args...>
 # stderr is deliberately NOT silenced: this output is cited as evidence.
 #
 # bd-rvrj2: every spawn gets its own ee data dir. ee keeps its model cache and
@@ -95,14 +115,19 @@ ee_in() {
     local ws="${1:?ee_in: workspace required}"
     shift
     local iso="${ws}.ee-data"
-    mkdir -p "$iso/home" "$iso/xdg-data" "$iso/xdg-config" "$iso/xdg-cache" "$iso/xdg-state"
+    local -a model_env=()
+    case "${1:-}" in
+        --with-model) model_env=("EE_EMBED_MODEL_DIR=${EE_EMBED_MODEL_DIR:?model fixture required}"); shift ;;
+        --missing-model) model_env=("EE_EMBED_MODEL_PATH=$ws/missing-model"); shift ;;
+    esac
+    mkdir -p "$iso/home" "$iso/xdg-data" "$iso/xdg-config" "$iso/xdg-cache" "$iso/xdg-state" || return 1
     env -u EE_WORKSPACE -u EE_WORKSPACE_REGISTRY \
         -u EE_EMBED_BACKEND -u EE_EMBED_MODEL_DIR -u EE_EMBED_MODEL_PATH \
         -u EE_EMBED_MODEL_FIXTURE_DIR -u EE_EMBED_REMOTE_URL -u EE_EMBED_REMOTE_API_KEY \
         -u EE_EMBED_REMOTE_MODEL -u EE_EMBED_REMOTE_DIMENSION \
         HOME="$iso/home" XDG_DATA_HOME="$iso/xdg-data" XDG_CONFIG_HOME="$iso/xdg-config" \
         XDG_CACHE_HOME="$iso/xdg-cache" XDG_STATE_HOME="$iso/xdg-state" \
-        EE_EMBED_DOWNLOAD=off \
+        EE_EMBED_DOWNLOAD=off ${model_env[@]+"${model_env[@]}"} \
         "$EE_BIN" --workspace "$ws" "$@"
 }
 
@@ -119,16 +144,9 @@ now_ms() { python3 -c 'import time; print(int(time.time()*1000))'; }
 # describes the run, it does not grade it.
 # ---------------------------------------------------------------------------
 SUITE_DATA_ISOLATION="isolated"
-SUITE_HOST_MODEL="unknown"
-SUITE_HOST_GLOBAL="unknown"
 SUITE_PROBE_CODES="unknown"
 suite_environment_probe() {
-    local host_data ws pack_json
-    host_data="${XDG_DATA_HOME:-$HOME/.local/share}/ee"
-    SUITE_HOST_MODEL="absent"
-    [ -d "$host_data/models" ] && SUITE_HOST_MODEL="present"
-    SUITE_HOST_GLOBAL="absent"
-    [ -d "$host_data/global" ] && SUITE_HOST_GLOBAL="present"
+    local ws pack_json
     ws="$(arm_workspace bd-rvrj2 environment_probe)"
     ee_in "$ws" init --json >/dev/null 2>&1
     ee_in "$ws" remember "Environment probe memory for the field report suite." \
@@ -168,15 +186,11 @@ arm_status_lexical_honesty() {
     ee_in "$ws" remember "Cargo workspace uses Rust nightly." \
         --level semantic --kind fact --json >/dev/null
 
-    # Subshell, not a `VAR=val func` prefix: in bash an assignment prefixed to a
-    # FUNCTION call persists after the call returns, which would silently leak
-    # EE_EMBED_DOWNLOAD=off into every later arm and change what they measure.
+    # Apply the deliberate missing-model fault to these two invocations only.
     local status_json
     status_json="$(
-        export EE_EMBED_DOWNLOAD=off
-        export EE_EMBED_MODEL_PATH="$ws/missing-model"
-        ee_in "$ws" index rebuild --json >/dev/null
-        ee_in "$ws" status --json
+        ee_in "$ws" --missing-model index rebuild --json >/dev/null
+        ee_in "$ws" --missing-model status --json
     )"
 
     log_event arm_act bead_id "$bead" phase act check status_probe \
@@ -311,70 +325,32 @@ arm_auto_index_rebuild_request() {
 # ---------------------------------------------------------------------------
 arm_auto_index_rebuild_when_index_missing() {
     local bead="bd-z83nl"
-    local ws ws_fail started marker fail_marker empty_index fail_index pack1_json pack2_json fail_pack1_json fail_pack2_json model_path
+    local ws ws_fail started marker fail_marker empty_index fail_index pack1_json pack2_json fail_pack1_json fail_pack2_json
     ws="$(arm_workspace "$bead" auto_index_rebuild_when_index_missing)"
     ws_fail="$(arm_workspace "$bead" auto_index_rebuild_forced_failure)"
     started="$(now_ms)"
 
-    model_path="${EE_EMBED_MODEL_PATH:-}"
-    if [ -z "$model_path" ]; then
-        for candidate in \
-            "/root/.local/share/frankensearch/models/potion-multilingual-128M" \
-            "${HOME:-}/.local/share/frankensearch/models/potion-multilingual-128M" \
-            "/Users/jemanuel/.local/share/frankensearch/models/potion-multilingual-128M"; do
-            if [ -d "$candidate" ]; then
-                model_path="$candidate"
-                break
-            fi
-        done
+    # The shared harness maps an explicit model fixture to EE_EMBED_MODEL_DIR.
+    # A missing model cannot exercise the automatic semantic rebuild.
+    if [ ! -d "${EE_EMBED_MODEL_DIR:-}" ]; then
+        _harness_fail "$bead: set EE_EMBED_MODEL_FIXTURE_DIR or EE_EMBED_MODEL_DIR to a local model for the semantic rebuild test"
+        log_event arm_done bead_id "$bead" phase setup check auto_index_rebuild_when_index_missing \
+            verdict missing_model_fixture workspace "$ws" host "$SUITE_HOST"
+        return 1
     fi
-
-    if [ -n "$model_path" ]; then
-        for target_ws in "$ws" "$ws_fail"; do
-            local iso="${target_ws}.ee-data"
-            mkdir -p \
-                "$iso/xdg-data/frankensearch/models" \
-                "$iso/xdg-data/ee/models" \
-                "$iso/home/.local/share/frankensearch/models" \
-                "$iso/home/.local/share/ee/models"
-            ln -sfn "$model_path" "$iso/xdg-data/frankensearch/models/potion-multilingual-128M"
-            ln -sfn "$model_path" "$iso/xdg-data/ee/models/potion-multilingual-128M"
-            ln -sfn "$model_path" "$iso/home/.local/share/frankensearch/models/potion-multilingual-128M"
-            ln -sfn "$model_path" "$iso/home/.local/share/ee/models/potion-multilingual-128M"
-        done
-    fi
-
-    ee_in_model() {
-        local target_ws="$1"
-        shift
-        if [ -n "$model_path" ]; then
-            local iso="${target_ws}.ee-data"
-            mkdir -p "$iso/home" "$iso/xdg-data" "$iso/xdg-config" "$iso/xdg-cache" "$iso/xdg-state"
-            env -u EE_WORKSPACE -u EE_WORKSPACE_REGISTRY \
-                -u EE_EMBED_BACKEND -u EE_EMBED_MODEL_DIR \
-                -u EE_EMBED_MODEL_FIXTURE_DIR -u EE_EMBED_REMOTE_URL -u EE_EMBED_REMOTE_API_KEY \
-                -u EE_EMBED_REMOTE_MODEL -u EE_EMBED_REMOTE_DIMENSION \
-                HOME="$iso/home" XDG_DATA_HOME="$iso/xdg-data" XDG_CONFIG_HOME="$iso/xdg-config" \
-                XDG_CACHE_HOME="$iso/xdg-cache" XDG_STATE_HOME="$iso/xdg-state" \
-                EE_EMBED_DOWNLOAD=off EE_EMBED_MODEL_PATH="$model_path" \
-                "$EE_BIN" --workspace "$target_ws" "$@"
-        else
-            ee_in "$target_ws" "$@"
-        fi
-    }
 
     step "[$bead] model-present pack #1 records rebuild request, pack #2 auto-rebuilds and serves semantically, and forced rebuild failure retains repair hint"
-    ee_in_model "$ws" init --json >/dev/null
-    ee_in_model "$ws" remember "Run cargo fmt --check before cutting a release." \
+    ee_in "$ws" --with-model init --json >/dev/null
+    ee_in "$ws" --with-model remember "Run cargo fmt --check before cutting a release." \
         --level procedural --kind rule --json >/dev/null
-    ee_in_model "$ws" remember "A prior release failed because clippy was skipped." \
+    ee_in "$ws" --with-model remember "A prior release failed because clippy was skipped." \
         --level episodic --kind failure --json >/dev/null
 
     empty_index="$ws/empty-index"
     mkdir -p "$empty_index"
     marker="$ws/.ee/index-rebuild-request.json"
 
-    pack1_json="$(ee_in_model "$ws" pack "release checklist" --index-dir "$empty_index" --max-tokens 2000 --json)"
+    pack1_json="$(ee_in "$ws" --with-model pack "release checklist" --index-dir "$empty_index" --max-tokens 2000 --json)"
     assert_jq "$pack1_json" \
         '[(.degraded // .data.degraded // [])[]? | select(.code == "search_live_snapshot_lexical" or .code == "context_lexical_fallback")] | length >= 1' \
         "$bead: pack #1 against an empty index directory degrades to lexical retrieval"
@@ -386,35 +362,35 @@ arm_auto_index_rebuild_when_index_missing() {
             "$bead: rebuild request marker records schema, trigger=index_missing, and pending state"
     fi
 
-    pack2_json="$(ee_in_model "$ws" pack "release checklist" --index-dir "$empty_index" --max-tokens 2000 --json)"
-    if [ -n "$model_path" ]; then
-        if [ -f "$marker" ]; then
-            assert_jq "$(cat "$marker")" \
-                '.satisfiedAt != null' \
-                "$bead: pack #2 auto-rebuilds the index and marks the pending rebuild request satisfied"
-        fi
-        assert_jq "$pack2_json" \
-            '.data.embed_backend == "neural_local" and ([(.degraded // .data.degraded // [])[]? | select(.code == "context_lexical_fallback" or .code == "search_live_snapshot_lexical" or .code == "index_missing")] | length == 0)' \
-            "$bead: pack #2 serves semantically (neural_local) without lexical-fallback degradation"
-    fi
+    pack2_json="$(ee_in "$ws" --with-model pack "release checklist" --index-dir "$empty_index" --max-tokens 2000 --json)"
+    assert_jq "$(cat "$marker")" \
+        '.satisfiedAt != null' \
+        "$bead: pack #2 auto-rebuilds the index and marks the pending rebuild request satisfied"
+    assert_jq "$pack2_json" \
+        '.data.embed_backend == "neural_local" and ([(.degraded // .data.degraded // [])[]? | select(.code == "context_lexical_fallback" or .code == "search_live_snapshot_lexical" or .code == "index_missing")] | length == 0)' \
+        "$bead: pack #2 serves semantically (neural_local) without lexical-fallback degradation"
 
     # Forced rebuild failure twin: make .ee/index-rebuild-attempt a directory so
     # Pack #2's synchronous auto-rebuild fails closed while Pack #2 still serves
     # with honest degradation and retained repair hint.
-    ee_in_model "$ws_fail" init --json >/dev/null
-    ee_in_model "$ws_fail" remember "Run cargo fmt --check before cutting a release." \
+    ee_in "$ws_fail" --with-model init --json >/dev/null
+    ee_in "$ws_fail" --with-model remember "Run cargo fmt --check before cutting a release." \
         --level procedural --kind rule --json >/dev/null
     fail_index="$ws_fail/fail-index"
     mkdir -p "$fail_index"
     fail_marker="$ws_fail/.ee/index-rebuild-request.json"
-    fail_pack1_json="$(ee_in_model "$ws_fail" pack "release checklist" --index-dir "$fail_index" --max-tokens 2000 --json)"
-    mkdir -p "$ws_fail/.ee/index-rebuild-attempt"
-    fail_pack2_json="$(ee_in_model "$ws_fail" pack "release checklist" --index-dir "$fail_index" --max-tokens 2000 --json)"
-    if [ -f "$fail_marker" ]; then
-        assert_jq "$(cat "$fail_marker")" \
-            '.satisfiedAt == null' \
-            "$bead: forced rebuild failure leaves .ee/index-rebuild-request.json unsatisfied"
-    fi
+    fail_pack1_json="$(ee_in "$ws_fail" --with-model pack "release checklist" --index-dir "$fail_index" --max-tokens 2000 --json)"
+    assert_jq "$fail_pack1_json" \
+        '.success and .data.embed_backend == "hash_fallback"' \
+        "$bead: the forced failure starts from a successful lexical pack"
+    assert_jq "$(cat "$fail_marker")" \
+        '.trigger == "index_missing" and .requestCount == 1 and has("satisfiedAt") and .satisfiedAt == null' \
+        "$bead: a pending rebuild request exists before forcing failure"
+    mkdir "$ws_fail/.ee/index-rebuild-attempt" || { _harness_fail "$bead: could not inject rebuild failure"; return 1; }
+    fail_pack2_json="$(ee_in "$ws_fail" --with-model pack "release checklist" --index-dir "$fail_index" --max-tokens 2000 --json)"
+    assert_jq "$(cat "$fail_marker")" \
+        'has("satisfiedAt") and .satisfiedAt == null' \
+        "$bead: forced rebuild failure leaves .ee/index-rebuild-request.json unsatisfied"
     assert_jq "$fail_pack2_json" \
         '[(.degraded // .data.degraded // [])[]? | select((.code == "context_lexical_fallback" or .code == "search_live_snapshot_lexical") and ((.repair // "") | contains("ee index rebuild")))] | length >= 1' \
         "$bead: forced rebuild failure pack emits honest degradation with retained ee index rebuild repair hint"
