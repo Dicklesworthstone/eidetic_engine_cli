@@ -18,9 +18,7 @@
 //!    the bd-orient-store-discovery-ft1z5 scan) when the addressed store
 //!    has nothing episodic to resume from.
 
-use std::collections::BTreeMap;
-#[cfg(test)]
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -28,12 +26,20 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlmodel_core::Value as SqlValue;
 
+use crate::core::evidence_scope::ScopeRecordDecision;
+pub use crate::core::evidence_scope::{
+    AuthorizedSourceKind, AuthorizedSources, ContinuityState, EVIDENCE_LEDGER_SCHEMA_V1,
+    EVIDENCE_SCOPE_SCHEMA_V1, EvidenceCitation, EvidenceClass, EvidenceEntry, EvidenceLedger,
+    EvidenceScope, EvidenceTimeCut, PrincipalMatchPolicy, SCOPE_ENFORCEMENT_SCHEMA_V1,
+    ScopeEnforcementSummary, ScopeExecutionMode, read_local_git_branch_no_crawl,
+};
 use crate::core::memory_scope::MemoryScopeContext;
 use crate::core::orient::{
     NEARBY_STORE_REPORT_LIMIT, NearbyStoreScanAssessment, NearbyStoreScanOutcome,
     discover_nearby_stores_for_database,
 };
-use crate::db::{DbConnection, StoredMemory};
+use crate::core::task_frame::TaskFrameRecord;
+use crate::db::{DbConnection, StoredEvidenceSpan, StoredMemory};
 use crate::models::memory::typed_memory_fields_from_json;
 use crate::models::{
     DomainError, MemoryId, MemoryKind, MemoryLevel, MemoryScope, ProvenanceUri, TrustClass,
@@ -52,7 +58,10 @@ mod transcripts;
 pub use tasks::{
     ResumeTaskBlockers, ResumeTaskFrame, ResumeTaskFrames, ResumeTaskStatus, ResumeTaskSubgoal,
 };
-pub use transcripts::{ResumeTranscriptHistory, ResumeTranscriptItem, ResumeTranscriptSession};
+pub use transcripts::{
+    ExplicitTranscriptSession, ResumeTranscriptHistory, ResumeTranscriptItem,
+    ResumeTranscriptSession,
+};
 
 /// Wire schema id for the resume report.
 pub const RESUME_SCHEMA_V1: &str = "ee.resume.v1";
@@ -194,6 +203,18 @@ pub struct ResumeReport {
     #[serde(serialize_with = "serialize_nearby_stores_with_provenance")]
     pub nearby_stores: Option<NearbyStoreScanAssessment>,
     pub next_commands: Vec<String>,
+    /// Distinct epistemic state of resumed continuity (`observed`,
+    /// `inferred_only`, `conflicting`, `missing`, `empty`, `stale`, `unknown`).
+    pub continuity_state: ContinuityState,
+    /// Structured ledger preserving observed, inferred, missing, and
+    /// conflicting evidence as distinct lanes with deterministic citations.
+    pub evidence_ledger: EvidenceLedger,
+    /// Explicit record of scope enforcement, ambient discovery posture,
+    /// branch/generation checks, and time cut.
+    pub scope_enforcement: ScopeEnforcementSummary,
+    /// Caller-supplied strict evidence scope when bound.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence_scope: Option<EvidenceScope>,
 }
 
 /// Resume-surface wire shape for nearby-store discovery: the shared
@@ -290,6 +311,21 @@ impl ResumeAdmissionBoundary {
         Self {
             scope: MemoryScopeContext::for_workspace(workspace_path, MemoryScope::Workspace, false),
             workspace_id,
+        }
+    }
+
+    /// Pure in-memory admission boundary for strict scoped and embedded resumes.
+    /// Performs zero filesystem reads and zero environment variable lookups.
+    fn for_evidence_scope(evidence_scope: &EvidenceScope) -> Self {
+        Self {
+            scope: MemoryScopeContext {
+                scope: MemoryScope::Workspace,
+                strict_scope: true,
+                current_agent: Some(evidence_scope.principal.clone()),
+                team_members: BTreeSet::new(),
+                team_roster_read_error: None,
+            },
+            workspace_id: evidence_scope.workspace_id.clone(),
         }
     }
 
@@ -732,6 +768,14 @@ fn collect_revisit_decisions(
     Ok((decisions, total, total > OPEN_LOOP_CAP))
 }
 
+/// Explicit contradiction edge between two memories for scoped resume evaluation.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct ExplicitConflictEdge {
+    pub memory_a: String,
+    pub memory_b: String,
+    pub reason: String,
+}
+
 /// Options for [`build_resume_report`].
 #[derive(Clone, Debug)]
 pub struct ResumeOptions<'a> {
@@ -741,28 +785,68 @@ pub struct ResumeOptions<'a> {
     pub sessions: usize,
 }
 
-/// Assemble the resume bundle. Read-only.
-pub fn build_resume_report(options: &ResumeOptions<'_>) -> Result<ResumeReport, DomainError> {
-    if options.sessions == 0 {
+/// Options for [`build_scoped_resume_report`], binding resume to an explicit
+/// caller-supplied [`EvidenceScope`].
+#[derive(Clone, Debug)]
+pub struct ScopedResumeOptions<'a> {
+    pub workspace_path: &'a Path,
+    pub database_path: &'a Path,
+    /// How many recent sessions to include.
+    pub sessions: usize,
+    /// Strict caller-supplied evidence scope.
+    pub evidence_scope: EvidenceScope,
+    /// Optional caller-supplied observed git branch override.
+    pub observed_branch: Option<String>,
+    /// Optional caller-supplied observed workspace generation override.
+    pub observed_generation: Option<u64>,
+}
+
+/// Caller-supplied explicit input records for zero-I/O deterministic resume
+/// evaluation via [`build_resume_report_from_records`].
+#[derive(Clone, Debug, Default)]
+pub struct ExplicitResumeInputs {
+    pub store_initialized: bool,
+    pub workspace_initialized: bool,
+    pub observed_branch: Option<String>,
+    pub observed_generation: Option<u64>,
+    pub evidence_withdrawn: bool,
+    pub memories: Vec<StoredMemory>,
+    pub tags: BTreeMap<String, Vec<String>>,
+    pub typed_decision_fields: BTreeMap<String, String>,
+    pub transcript_sessions: Vec<ExplicitTranscriptSession>,
+    pub evidence_spans: Vec<StoredEvidenceSpan>,
+    pub task_frames: Vec<TaskFrameRecord>,
+    pub conflict_edges: Vec<ExplicitConflictEdge>,
+    pub workspace_roots: Vec<String>,
+}
+
+fn validate_session_count(sessions: usize) -> Result<(), DomainError> {
+    if sessions == 0 {
         return Err(DomainError::Usage {
             message: "`--sessions` must be at least 1; received 0.".to_owned(),
             repair: Some("ee resume --sessions 1 --workspace . --json".to_owned()),
         });
     }
-    if options.sessions > RESUME_SESSION_CAP {
+    if sessions > RESUME_SESSION_CAP {
         return Err(DomainError::Usage {
             message: format!(
-                "`--sessions` cannot exceed {RESUME_SESSION_CAP}; received {}.",
-                options.sessions
+                "`--sessions` cannot exceed {RESUME_SESSION_CAP}; received {sessions}."
             ),
             repair: Some(format!(
                 "ee resume --sessions {RESUME_SESSION_CAP} --workspace . --json"
             )),
         });
     }
+    Ok(())
+}
+
+/// Assemble the resume bundle. Read-only.
+pub fn build_resume_report(options: &ResumeOptions<'_>) -> Result<ResumeReport, DomainError> {
+    validate_session_count(options.sessions)?;
+    let now = Utc::now();
     match std::fs::symlink_metadata(options.database_path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(empty_resume_report(options));
+            return Ok(empty_resume_report(options, now));
         }
         Err(error) => {
             return Err(DomainError::Storage {
@@ -800,60 +884,17 @@ pub fn build_resume_report(options: &ResumeOptions<'_>) -> Result<ResumeReport, 
         .workspace_path
         .canonicalize()
         .unwrap_or_else(|_| options.workspace_path.to_path_buf());
-    let now = Utc::now();
-    let snapshot::ResumeState {
-        workspace_id,
-        all_live,
-        tags,
-        typed_decision_fields,
-        transcript_history,
-    } = snapshot::load(&connection, options, &canonical_workspace, now)?;
+    let state = snapshot::load(&connection, options, &canonical_workspace, now)?;
     // Projection and optional nearby-store discovery do not hold a database
     // reader open. All dependent source rows are owned by the same snapshot.
     drop(connection);
 
     let task_frames = tasks::load(options.workspace_path);
-    // Recent end-state: episodic memories, newest first (created_at desc, id
-    // desc as the deterministic tie-break).
-    let mut episodic: Vec<&StoredMemory> = all_live
-        .iter()
-        .filter(|memory| memory.level == "episodic")
-        .collect();
-    projection::sort_newest_first(&mut episodic);
-    let episodic_total = episodic.len();
-
-    let mut sessions = group_sessions(&episodic, &tags, options.sessions);
-
-    // Open loops: all current revisit-conditioned decisions, then a bounded
-    // public page with exact total/truncation posture.
-    let (revisit_decisions, revisit_decisions_total, revisit_decisions_truncated) =
-        collect_revisit_decisions(&all_live, &typed_decision_fields, now)?;
-
-    let mut tagged_memories: Vec<&StoredMemory> = all_live
-        .iter()
-        .filter(|memory| {
-            tags.get(&memory.id).is_some_and(|memory_tags| {
-                memory_tags
-                    .iter()
-                    .any(|tag| OPEN_LOOP_TAGS.contains(&tag.as_str()))
-            })
-        })
-        .collect();
-    projection::sort_newest_first(&mut tagged_memories);
-    let tagged_items_total = tagged_memories.len();
-    let tagged_items_truncated = tagged_items_total > OPEN_LOOP_CAP;
-    let mut tagged_items: Vec<ResumeItem> = tagged_memories
-        .into_iter()
-        .take(OPEN_LOOP_CAP)
-        .map(|memory| item(memory, &tags, "open_loop_tag"))
-        .collect();
-
-    // Staleness pass over everything surfaced. Count unique memories rather
-    // than rendered projections because an episodic open loop appears twice.
-    let stale_count = apply_report_staleness(&mut tagged_items, &mut sessions, &all_live, &tags);
-
-    let nearby_stores = if episodic_total == 0
-        && transcript_history.session_total == 0
+    let observed_branch = read_local_git_branch_no_crawl(&canonical_workspace);
+    let allow_nearby_scan = true;
+    let nearby_stores = if allow_nearby_scan
+        && state.all_live.iter().all(|m| m.level != "episodic")
+        && state.transcript_history.session_total == 0
         && task_frames.frames.is_empty()
     {
         let mut scan = discover_nearby_stores_for_database(
@@ -866,12 +907,483 @@ pub fn build_resume_report(options: &ResumeOptions<'_>) -> Result<ResumeReport, 
     } else {
         None
     };
+    let ambient_discovery_performed = nearby_stores.is_some();
+    let adjacent_stores_opened = nearby_stores.as_ref().map_or(0, |scan| scan.stores.len());
+    let scope_enforcement = ScopeEnforcementSummary::unscoped(
+        now,
+        ambient_discovery_performed,
+        adjacent_stores_opened,
+        observed_branch,
+        state.observed_generation,
+    );
 
-    let mut next_commands = resume_next_commands(nearby_stores.as_ref());
-    // Existing text clients also receive native-session pointers even before
-    // rendering the additive transcriptHistory JSON lane. Typed IDs are safe
-    // command arguments; opaque upstream identifiers never enter commands.
-    for session in transcript_history.sessions.iter().take(2).rev() {
+    assemble_resume_report(AssembleResumeParams {
+        workspace_path: options.workspace_path,
+        workspace_id: state.workspace_id,
+        sessions_limit: options.sessions,
+        now,
+        store_initialized: true,
+        workspace_initialized: state.workspace_initialized,
+        all_live: state.all_live,
+        tags: state.tags,
+        typed_decision_fields: state.typed_decision_fields,
+        transcript_history: state.transcript_history,
+        task_frames,
+        conflict_edges: state.conflict_edges,
+        evidence_withdrawn: state.evidence_withdrawn,
+        saw_prior_branch_evidence: state.saw_prior_branch_evidence,
+        saw_prior_generation_evidence: false,
+        nearby_stores,
+        scope_enforcement,
+        evidence_scope: None,
+    })
+}
+
+/// Assemble a read-only resume bundle strictly bound to a caller-supplied
+/// [`EvidenceScope`]. In embedded mode or when implicit expansion is disabled,
+/// adjacent-store discovery and ancestor crawling never execute.
+pub fn build_scoped_resume_report(
+    options: &ScopedResumeOptions<'_>,
+) -> Result<ResumeReport, DomainError> {
+    validate_session_count(options.sessions)?;
+    options.evidence_scope.validate_strict()?;
+    let canonical_workspace =
+        crate::config::workspace::canonical_workspace_root_or_lexical(options.workspace_path);
+    options
+        .evidence_scope
+        .verify_workspace_path(&canonical_workspace)?;
+    if !options
+        .evidence_scope
+        .allows_store_path(options.database_path)
+    {
+        return Err(DomainError::PolicyDenied {
+            message: "Addressed database path is outside the caller's authorized store paths."
+                .to_owned(),
+            repair: Some(
+                "Authorize the exact addressed store path in EvidenceScope::authorized_sources.store_paths."
+                    .to_owned(),
+            ),
+        });
+    }
+
+    let scope = &options.evidence_scope;
+    let now = scope.time_cut.as_of;
+    let observed_branch = options
+        .observed_branch
+        .clone()
+        .or_else(|| read_local_git_branch_no_crawl(&canonical_workspace));
+    let branch_changed = scope
+        .branch
+        .as_deref()
+        .zip(observed_branch.as_deref())
+        .is_some_and(|(expected, actual)| actual != expected);
+
+    match std::fs::symlink_metadata(options.database_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let scoped_tasks = tasks::load_scoped(options.workspace_path, scope);
+            let nearby_stores =
+                if scope.implicit_expansion_allowed() && scoped_tasks.report.frames.is_empty() {
+                    let mut scan = discover_nearby_stores_for_database(
+                        options.workspace_path,
+                        options.database_path,
+                        std::time::Duration::from_millis(RESUME_NEARBY_SCAN_BUDGET_MS),
+                    );
+                    scan.stores.truncate(NEARBY_STORE_REPORT_LIMIT);
+                    Some(scan)
+                } else {
+                    None
+                };
+            let ambient_discovery_performed = nearby_stores.is_some();
+            let adjacent_stores_opened = nearby_stores.as_ref().map_or(0, |scan| scan.stores.len());
+            let generation_changed = scope
+                .generation
+                .zip(options.observed_generation)
+                .is_some_and(|(expected, actual)| actual != expected);
+            let scope_enforcement = ScopeEnforcementSummary::from_scope(
+                scope,
+                ambient_discovery_performed,
+                adjacent_stores_opened,
+                observed_branch,
+                options.observed_generation,
+                branch_changed,
+                generation_changed,
+            );
+            return assemble_resume_report(AssembleResumeParams {
+                workspace_path: options.workspace_path,
+                workspace_id: scope.workspace_id.clone(),
+                sessions_limit: options.sessions,
+                now,
+                store_initialized: false,
+                workspace_initialized: false,
+                all_live: Vec::new(),
+                tags: BTreeMap::new(),
+                typed_decision_fields: BTreeMap::new(),
+                transcript_history: ResumeTranscriptHistory::default(),
+                task_frames: scoped_tasks.report,
+                conflict_edges: Vec::new(),
+                evidence_withdrawn: false,
+                saw_prior_branch_evidence: scoped_tasks.saw_prior_branch_frame,
+                saw_prior_generation_evidence: scoped_tasks.saw_prior_generation_frame,
+                nearby_stores,
+                scope_enforcement,
+                evidence_scope: Some(scope.clone()),
+            });
+        }
+        Err(error) => {
+            return Err(DomainError::Storage {
+                message: format!(
+                    "Failed to inspect addressed workspace database {}: {error}",
+                    options.database_path.display()
+                ),
+                repair: Some("ee doctor --workspace . --json".to_owned()),
+            });
+        }
+        Ok(_) => {}
+    }
+
+    if !crate::core::orient::nearby_store_database_is_safe_regular_file(options.database_path) {
+        return Err(DomainError::Storage {
+            message: format!(
+                "Addressed workspace database {} exists but is unsafe, unreadable, or incompatible.",
+                options.database_path.display()
+            ),
+            repair: Some(
+                "Run `ee doctor --workspace . --json`, repair the addressed store, then retry `ee resume`."
+                    .to_owned(),
+            ),
+        });
+    }
+
+    let connection = DbConnection::open_file_read_only(options.database_path).map_err(|error| {
+        DomainError::Storage {
+            message: format!("Failed to open workspace database: {error}"),
+            repair: Some("Verify the addressed store exists and is readable.".to_owned()),
+        }
+    })?;
+    let state = snapshot::load_scoped(&connection, options)?;
+    drop(connection);
+
+    let scoped_tasks = tasks::load_scoped(options.workspace_path, scope);
+    let generation_changed = scope
+        .generation
+        .zip(state.observed_generation)
+        .is_some_and(|(expected, actual)| actual != expected);
+    let nearby_stores = if scope.implicit_expansion_allowed()
+        && state
+            .all_live
+            .iter()
+            .all(|memory| memory.level != "episodic")
+        && state.transcript_history.session_total == 0
+        && scoped_tasks.report.frames.is_empty()
+    {
+        let mut scan = discover_nearby_stores_for_database(
+            options.workspace_path,
+            options.database_path,
+            std::time::Duration::from_millis(RESUME_NEARBY_SCAN_BUDGET_MS),
+        );
+        scan.stores.truncate(NEARBY_STORE_REPORT_LIMIT);
+        Some(scan)
+    } else {
+        None
+    };
+    let ambient_discovery_performed = nearby_stores.is_some();
+    let adjacent_stores_opened = nearby_stores.as_ref().map_or(0, |scan| scan.stores.len());
+    let scope_enforcement = ScopeEnforcementSummary::from_scope(
+        scope,
+        ambient_discovery_performed,
+        adjacent_stores_opened,
+        observed_branch,
+        state.observed_generation,
+        branch_changed,
+        generation_changed,
+    );
+
+    assemble_resume_report(AssembleResumeParams {
+        workspace_path: options.workspace_path,
+        workspace_id: state.workspace_id,
+        sessions_limit: options.sessions,
+        now,
+        store_initialized: true,
+        workspace_initialized: state.workspace_initialized,
+        all_live: state.all_live,
+        tags: state.tags,
+        typed_decision_fields: state.typed_decision_fields,
+        transcript_history: state.transcript_history,
+        task_frames: scoped_tasks.report,
+        conflict_edges: state.conflict_edges,
+        evidence_withdrawn: state.evidence_withdrawn,
+        saw_prior_branch_evidence: state.saw_prior_branch_evidence
+            || scoped_tasks.saw_prior_branch_frame,
+        saw_prior_generation_evidence: scoped_tasks.saw_prior_generation_frame,
+        nearby_stores,
+        scope_enforcement,
+        evidence_scope: Some(scope.clone()),
+    })
+}
+
+/// Evaluate a deterministic resume bundle purely from explicit caller-supplied
+/// records and a frozen [`EvidenceScope`]. Performs zero filesystem reads, zero
+/// database opens, zero environment reads, and zero ambient discovery.
+pub fn build_resume_report_from_records(
+    scope: &EvidenceScope,
+    sessions: usize,
+    inputs: &ExplicitResumeInputs,
+) -> Result<ResumeReport, DomainError> {
+    validate_session_count(sessions)?;
+    scope.validate_strict()?;
+
+    let now = scope.time_cut.as_of;
+    let branch_changed = scope
+        .branch
+        .as_deref()
+        .zip(inputs.observed_branch.as_deref())
+        .is_some_and(|(expected, actual)| actual != expected);
+    let generation_changed = scope
+        .generation
+        .zip(inputs.observed_generation)
+        .is_some_and(|(expected, actual)| actual != expected);
+
+    let mut normalized_tags: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (memory_id, raw_tags) in &inputs.tags {
+        let mut sorted = raw_tags.clone();
+        sorted.sort();
+        sorted.dedup();
+        normalized_tags.insert(memory_id.clone(), sorted);
+    }
+
+    let admission = ResumeAdmissionBoundary::for_evidence_scope(scope);
+    let mut ordered_memories: Vec<&StoredMemory> = inputs.memories.iter().collect();
+    ordered_memories.sort_by(|left, right| left.id.cmp(&right.id));
+    let mut seen_memory_ids = BTreeSet::new();
+    let mut all_live = Vec::new();
+    let mut saw_prior_branch_evidence = false;
+    let mut saw_tombstoned_in_scope = false;
+    for memory in ordered_memories {
+        if !seen_memory_ids.insert(memory.id.as_str()) {
+            continue;
+        }
+        if memory.tombstoned_at.is_some() {
+            if memory.workspace_id == scope.workspace_id
+                && scope
+                    .authorized_sources
+                    .memory_ids
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(&memory.id))
+            {
+                saw_tombstoned_in_scope = true;
+            }
+            continue;
+        }
+        let memory_tags: &[String] = match normalized_tags.get(&memory.id) {
+            Some(entries) => entries.as_slice(),
+            None => &[],
+        };
+        match scope.evaluate_memory(memory, memory_tags) {
+            ScopeRecordDecision::Admitted => {
+                if let Some(admitted) = admission.admit(memory.clone(), memory_tags) {
+                    all_live.push(admitted);
+                }
+            }
+            ScopeRecordDecision::OutOfBranch => {
+                saw_prior_branch_evidence = true;
+            }
+            ScopeRecordDecision::OutOfGeneration | ScopeRecordDecision::Denied => {}
+        }
+    }
+    let admitted_ids: BTreeSet<String> = all_live.iter().map(|m| m.id.clone()).collect();
+    normalized_tags.retain(|memory_id, _| admitted_ids.contains(memory_id));
+    let mut typed_decision_fields = BTreeMap::new();
+    for (memory_id, raw_json) in &inputs.typed_decision_fields {
+        if admitted_ids.contains(memory_id) {
+            typed_decision_fields.insert(memory_id.clone(), raw_json.clone());
+        }
+    }
+
+    let mut normalized_edges: BTreeSet<(String, String, String)> = BTreeSet::new();
+    for edge in &inputs.conflict_edges {
+        if !admitted_ids.contains(&edge.memory_a)
+            || !admitted_ids.contains(&edge.memory_b)
+            || edge.memory_a == edge.memory_b
+        {
+            continue;
+        }
+        let (a, b) = if edge.memory_a <= edge.memory_b {
+            (edge.memory_a.clone(), edge.memory_b.clone())
+        } else {
+            (edge.memory_b.clone(), edge.memory_a.clone())
+        };
+        normalized_edges.insert((a, b, edge.reason.clone()));
+    }
+    let conflict_edges: Vec<ExplicitConflictEdge> = normalized_edges
+        .into_iter()
+        .map(|(memory_a, memory_b, reason)| ExplicitConflictEdge {
+            memory_a,
+            memory_b,
+            reason,
+        })
+        .collect();
+
+    let saw_withdrawn_span = scope.allows_source_kind(AuthorizedSourceKind::Transcripts)
+        && inputs.evidence_spans.iter().any(|span| {
+            span.workspace_id == scope.workspace_id
+                && (span.search_eligibility == "denied" || span.pack_eligibility == "denied")
+                && scope
+                    .authorized_sources
+                    .session_ids
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(&span.session_id))
+                && scope
+                    .authorized_sources
+                    .evidence_ids
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(&span.id))
+        });
+
+    let scoped_transcripts = transcripts::project_from_records(
+        &inputs.transcript_sessions,
+        &inputs.evidence_spans,
+        &all_live,
+        sessions,
+        scope,
+    )?;
+    saw_prior_branch_evidence |= scoped_transcripts.saw_prior_branch_session;
+
+    let roots: BTreeSet<String> = inputs.workspace_roots.iter().cloned().collect();
+    let scoped_tasks = tasks::project_from_records(&inputs.task_frames, &roots, scope);
+    saw_prior_branch_evidence |= scoped_tasks.saw_prior_branch_frame;
+
+    let scope_enforcement = ScopeEnforcementSummary::from_scope(
+        scope,
+        false,
+        0,
+        inputs.observed_branch.clone(),
+        inputs.observed_generation,
+        branch_changed,
+        generation_changed,
+    );
+
+    assemble_resume_report(AssembleResumeParams {
+        workspace_path: Path::new("."),
+        workspace_id: scope.workspace_id.clone(),
+        sessions_limit: sessions,
+        now,
+        store_initialized: inputs.store_initialized,
+        workspace_initialized: inputs.workspace_initialized,
+        all_live,
+        tags: normalized_tags,
+        typed_decision_fields,
+        transcript_history: scoped_transcripts.history,
+        task_frames: scoped_tasks.report,
+        conflict_edges,
+        evidence_withdrawn: inputs.evidence_withdrawn
+            || saw_tombstoned_in_scope
+            || saw_withdrawn_span,
+        saw_prior_branch_evidence,
+        saw_prior_generation_evidence: scoped_tasks.saw_prior_generation_frame,
+        nearby_stores: None,
+        scope_enforcement,
+        evidence_scope: Some(scope.clone()),
+    })
+}
+
+struct AssembleResumeParams<'a> {
+    workspace_path: &'a Path,
+    workspace_id: String,
+    sessions_limit: usize,
+    now: DateTime<Utc>,
+    store_initialized: bool,
+    workspace_initialized: bool,
+    all_live: Vec<StoredMemory>,
+    tags: BTreeMap<String, Vec<String>>,
+    typed_decision_fields: BTreeMap<String, String>,
+    transcript_history: ResumeTranscriptHistory,
+    task_frames: ResumeTaskFrames,
+    conflict_edges: Vec<ExplicitConflictEdge>,
+    evidence_withdrawn: bool,
+    saw_prior_branch_evidence: bool,
+    saw_prior_generation_evidence: bool,
+    nearby_stores: Option<NearbyStoreScanAssessment>,
+    scope_enforcement: ScopeEnforcementSummary,
+    evidence_scope: Option<EvidenceScope>,
+}
+
+fn assemble_resume_report(
+    mut params: AssembleResumeParams<'_>,
+) -> Result<ResumeReport, DomainError> {
+    // Canonical order before every downstream projection so input permutation
+    // cannot alter session grouping, revisit-decision bounds, or citations.
+    params.all_live.sort_by_cached_key(|memory| {
+        (
+            std::cmp::Reverse(parse_ts(&memory.created_at)),
+            std::cmp::Reverse(memory.id.clone()),
+        )
+    });
+
+    let mut episodic: Vec<&StoredMemory> = params
+        .all_live
+        .iter()
+        .filter(|memory| memory.level == "episodic")
+        .collect();
+    projection::sort_newest_first(&mut episodic);
+    let episodic_total = episodic.len();
+
+    let mut sessions = group_sessions(&episodic, &params.tags, params.sessions_limit);
+
+    let (revisit_decisions, revisit_decisions_total, revisit_decisions_truncated) =
+        collect_revisit_decisions(&params.all_live, &params.typed_decision_fields, params.now)?;
+
+    let mut tagged_memories: Vec<&StoredMemory> = params
+        .all_live
+        .iter()
+        .filter(|memory| {
+            params.tags.get(&memory.id).is_some_and(|memory_tags| {
+                memory_tags
+                    .iter()
+                    .any(|tag| OPEN_LOOP_TAGS.contains(&tag.as_str()))
+            })
+        })
+        .collect();
+    projection::sort_newest_first(&mut tagged_memories);
+    let tagged_items_total = tagged_memories.len();
+    let tagged_items_truncated = tagged_items_total > OPEN_LOOP_CAP;
+    let mut tagged_items: Vec<ResumeItem> = tagged_memories
+        .into_iter()
+        .take(OPEN_LOOP_CAP)
+        .map(|memory| item(memory, &params.tags, "open_loop_tag"))
+        .collect();
+
+    let stale_count = apply_report_staleness(
+        &mut tagged_items,
+        &mut sessions,
+        &params.all_live,
+        &params.tags,
+    );
+
+    let open_loops = OpenLoops {
+        revisit_decisions_total,
+        revisit_decisions_truncated,
+        revisit_decisions,
+        tagged_items_total,
+        tagged_items_truncated,
+        tagged_items,
+    };
+
+    let (continuity_state, evidence_ledger) = build_resume_evidence_ledger(
+        &sessions,
+        &params.transcript_history,
+        &params.task_frames,
+        &open_loops,
+        &params.conflict_edges,
+        &params.scope_enforcement,
+        params.store_initialized,
+        params.workspace_initialized,
+        params.evidence_withdrawn,
+        params.saw_prior_branch_evidence,
+        params.saw_prior_generation_evidence,
+    );
+
+    let mut next_commands = resume_next_commands(params.nearby_stores.as_ref());
+    for session in params.transcript_history.sessions.iter().take(2).rev() {
         next_commands.insert(
             0,
             format!(
@@ -880,8 +1392,9 @@ pub fn build_resume_report(options: &ResumeOptions<'_>) -> Result<ResumeReport, 
             ),
         );
     }
-    next_commands = task_frames
-        .next_commands(options.workspace_path)
+    next_commands = params
+        .task_frames
+        .next_commands(params.workspace_path)
         .into_iter()
         .chain(next_commands)
         .take(RESUME_NEXT_COMMAND_CAP)
@@ -889,31 +1402,501 @@ pub fn build_resume_report(options: &ResumeOptions<'_>) -> Result<ResumeReport, 
 
     Ok(ResumeReport {
         schema: RESUME_SCHEMA_V1,
-        workspace_id,
+        workspace_id: params.workspace_id,
         episodic_total,
         sessions,
-        transcript_history,
-        task_frames,
-        open_loops: OpenLoops {
-            revisit_decisions_total,
-            revisit_decisions_truncated,
-            revisit_decisions,
-            tagged_items_total,
-            tagged_items_truncated,
-            tagged_items,
-        },
+        transcript_history: params.transcript_history,
+        task_frames: params.task_frames,
+        open_loops,
         stale_count,
-        nearby_stores,
+        nearby_stores: params.nearby_stores,
         next_commands,
+        continuity_state,
+        evidence_ledger,
+        scope_enforcement: params.scope_enforcement,
+        evidence_scope: params.evidence_scope,
     })
 }
 
-fn empty_resume_report(options: &ResumeOptions<'_>) -> ResumeReport {
+#[expect(clippy::too_many_arguments)]
+fn build_resume_evidence_ledger(
+    sessions: &[ResumeSession],
+    transcript_history: &ResumeTranscriptHistory,
+    task_frames: &ResumeTaskFrames,
+    open_loops: &OpenLoops,
+    conflict_edges: &[ExplicitConflictEdge],
+    scope_enforcement: &ScopeEnforcementSummary,
+    store_initialized: bool,
+    workspace_initialized: bool,
+    evidence_withdrawn: bool,
+    saw_prior_branch_evidence: bool,
+    saw_prior_generation_evidence: bool,
+) -> (ContinuityState, EvidenceLedger) {
+    let scope_stale = scope_enforcement.branch_changed || scope_enforcement.generation_changed;
+    let mut ledger = EvidenceLedger::new(ContinuityState::Empty);
+
+    // 1. Observed vs inferred episodic sessions.
+    for session in sessions {
+        if session.label.starts_with("inferred-") {
+            let citations: Vec<EvidenceCitation> = session
+                .items
+                .iter()
+                .map(|entry| EvidenceCitation {
+                    id: entry.memory_id.clone(),
+                    kind: "memory".to_owned(),
+                    uri: Some(entry.provenance.uri.clone()),
+                    revision: None,
+                    timestamp: Some(entry.created_at.clone()),
+                })
+                .collect();
+            ledger.inferred.push(EvidenceEntry {
+                code: "inferred_time_clustered_session".to_owned(),
+                source_kind: AuthorizedSourceKind::Memories.as_str().to_owned(),
+                summary: format!(
+                    "Heuristically clustered untagged session `{}` ({} item(s))",
+                    session.label, session.member_count
+                ),
+                explanation: format!(
+                    "Grouped untagged episodic memories by write-time proximity (<= {SESSION_GAP_SECONDS}s gap) without an explicit session-* identity; not established continuity."
+                ),
+                continuity_established: false,
+                citations,
+            });
+        } else {
+            for entry in &session.items {
+                ledger.observed.push(EvidenceEntry {
+                    code: "observed_session_memory".to_owned(),
+                    source_kind: AuthorizedSourceKind::Memories.as_str().to_owned(),
+                    summary: format!(
+                        "Explicitly tagged session `{}` memory `{}`",
+                        session.label, entry.memory_id
+                    ),
+                    explanation: format!(
+                        "Directly observed episodic memory carrying explicit session tag `{}` within workspace scope.",
+                        session.label
+                    ),
+                    continuity_established: !scope_stale,
+                    citations: vec![EvidenceCitation {
+                        id: entry.memory_id.clone(),
+                        kind: "memory".to_owned(),
+                        uri: Some(entry.provenance.uri.clone()),
+                        revision: None,
+                        timestamp: Some(entry.created_at.clone()),
+                    }],
+                });
+            }
+        }
+        for entry in &session.items {
+            if let Some(stale) = &entry.stale {
+                ledger.inferred.push(EvidenceEntry {
+                    code: "inferred_subject_staleness".to_owned(),
+                    source_kind: AuthorizedSourceKind::Memories.as_str().to_owned(),
+                    summary: format!(
+                        "Memory `{}` heuristically superseded by `{}`",
+                        entry.memory_id, stale.superseded_by
+                    ),
+                    explanation: format!(
+                        "Same-kind newer memory shares subject tag(s) [{}]; inferred supersession heuristic, not a formal retraction.",
+                        stale.shared_tags.join(", ")
+                    ),
+                    continuity_established: false,
+                    citations: vec![
+                        EvidenceCitation {
+                            id: entry.memory_id.clone(),
+                            kind: "memory".to_owned(),
+                            uri: Some(entry.provenance.uri.clone()),
+                            revision: None,
+                            timestamp: Some(entry.created_at.clone()),
+                        },
+                        EvidenceCitation {
+                            id: stale.superseded_by.clone(),
+                            kind: "memory".to_owned(),
+                            uri: None,
+                            revision: None,
+                            timestamp: Some(stale.superseded_by_created_at.clone()),
+                        },
+                    ],
+                });
+            }
+        }
+    }
+
+    // 2. Observed native transcript spans.
+    for session in &transcript_history.sessions {
+        for span in &session.items {
+            ledger.observed.push(EvidenceEntry {
+                code: "observed_transcript_span".to_owned(),
+                source_kind: AuthorizedSourceKind::Transcripts.as_str().to_owned(),
+                summary: format!(
+                    "Admitted transcript span `{}` in session `{}` (lines {}..={})",
+                    span.evidence_id, session.session_id, span.start_line, span.end_line
+                ),
+                explanation: "Directly observed, search-admitted native transcript excerpt within workspace scope.".to_owned(),
+                continuity_established: !scope_stale,
+                citations: vec![EvidenceCitation {
+                    id: span.evidence_id.clone(),
+                    kind: span.entity_kind.to_owned(),
+                    uri: Some(span.provenance_uri.clone()),
+                    revision: Some(span.entity_revision.clone()),
+                    timestamp: session.activity_at.clone(),
+                }],
+            });
+        }
+    }
+
+    // 3. Observed passive task frames and competing-frame conflicts.
+    for frame in &task_frames.frames {
+        ledger.observed.push(EvidenceEntry {
+            code: "observed_task_frame".to_owned(),
+            source_kind: AuthorizedSourceKind::TaskFrames.as_str().to_owned(),
+            summary: format!(
+                "Passive task frame `{}` (status={})",
+                frame.id,
+                frame.status.as_str()
+            ),
+            explanation:
+                "Directly observed passive task frame within workspace scope; never auto-adopted."
+                    .to_owned(),
+            continuity_established: !scope_stale,
+            citations: vec![EvidenceCitation {
+                id: frame.id.clone(),
+                kind: "task_frame".to_owned(),
+                uri: None,
+                revision: None,
+                timestamp: Some(frame.updated_at.clone()),
+            }],
+        });
+    }
+    if task_frames.selection_required {
+        let citations: Vec<EvidenceCitation> = task_frames
+            .frames
+            .iter()
+            .map(|frame| EvidenceCitation {
+                id: frame.id.clone(),
+                kind: "task_frame".to_owned(),
+                uri: None,
+                revision: None,
+                timestamp: Some(frame.updated_at.clone()),
+            })
+            .collect();
+        ledger.conflicting.push(EvidenceEntry {
+            code: "competing_task_frames".to_owned(),
+            source_kind: AuthorizedSourceKind::TaskFrames.as_str().to_owned(),
+            summary: format!(
+                "Multiple unfinished task frames ({}) compete in scope",
+                task_frames.active_total.unwrap_or(task_frames.frames.len())
+            ),
+            explanation: "More than one unfinished task frame is active in this scope; explicit frame selection is required rather than implicit adoption.".to_owned(),
+            continuity_established: false,
+            citations,
+        });
+    }
+
+    // 4. Observed open-loop revisit decisions & tagged items, plus conflicting decisions.
+    let mut decisions_by_topic: BTreeMap<String, Vec<&ResumeDecision>> = BTreeMap::new();
+    for decision in &open_loops.revisit_decisions {
+        ledger.observed.push(EvidenceEntry {
+            code: "observed_revisit_decision".to_owned(),
+            source_kind: AuthorizedSourceKind::Memories.as_str().to_owned(),
+            summary: format!(
+                "Revisit decision `{}` (status={})",
+                decision.memory_id, decision.revisit_status
+            ),
+            explanation: "Directly observed revisit-conditioned decision within workspace scope."
+                .to_owned(),
+            continuity_established: !scope_stale,
+            citations: vec![EvidenceCitation {
+                id: decision.memory_id.clone(),
+                kind: "decision".to_owned(),
+                uri: Some(decision.provenance.uri.clone()),
+                revision: None,
+                timestamp: Some(decision.created_at.clone()),
+            }],
+        });
+        let topic_key = decision.topic.trim().to_ascii_lowercase();
+        if !topic_key.is_empty() {
+            decisions_by_topic
+                .entry(topic_key)
+                .or_default()
+                .push(decision);
+        }
+    }
+    for (topic_key, entries) in decisions_by_topic {
+        let distinct_choices: BTreeSet<String> = entries
+            .iter()
+            .map(|entry| entry.chosen.trim().to_ascii_lowercase())
+            .filter(|choice| !choice.is_empty())
+            .collect();
+        if distinct_choices.len() > 1 {
+            let citations: Vec<EvidenceCitation> = entries
+                .iter()
+                .map(|entry| EvidenceCitation {
+                    id: entry.memory_id.clone(),
+                    kind: "decision".to_owned(),
+                    uri: Some(entry.provenance.uri.clone()),
+                    revision: None,
+                    timestamp: Some(entry.created_at.clone()),
+                })
+                .collect();
+            ledger.conflicting.push(EvidenceEntry {
+                code: "conflicting_decisions".to_owned(),
+                source_kind: AuthorizedSourceKind::Memories.as_str().to_owned(),
+                summary: format!(
+                    "Conflicting revisit decisions on topic `{topic_key}` ({} distinct choices)",
+                    distinct_choices.len()
+                ),
+                explanation: "Multiple in-scope decisions record different choices for the same topic; explicit reconciliation is required.".to_owned(),
+                continuity_established: false,
+                citations,
+            });
+        }
+    }
+
+    for tagged in &open_loops.tagged_items {
+        ledger.observed.push(EvidenceEntry {
+            code: "observed_open_loop_memory".to_owned(),
+            source_kind: AuthorizedSourceKind::Memories.as_str().to_owned(),
+            summary: format!("Open-loop tagged memory `{}`", tagged.memory_id),
+            explanation:
+                "Directly observed memory carrying an explicit open-loop control tag within scope."
+                    .to_owned(),
+            continuity_established: !scope_stale,
+            citations: vec![EvidenceCitation {
+                id: tagged.memory_id.clone(),
+                kind: "memory".to_owned(),
+                uri: Some(tagged.provenance.uri.clone()),
+                revision: None,
+                timestamp: Some(tagged.created_at.clone()),
+            }],
+        });
+        if let Some(stale) = &tagged.stale {
+            ledger.inferred.push(EvidenceEntry {
+                code: "inferred_subject_staleness".to_owned(),
+                source_kind: AuthorizedSourceKind::Memories.as_str().to_owned(),
+                summary: format!(
+                    "Memory `{}` heuristically superseded by `{}`",
+                    tagged.memory_id, stale.superseded_by
+                ),
+                explanation: format!(
+                    "Same-kind newer memory shares subject tag(s) [{}]; inferred supersession heuristic, not a formal retraction.",
+                    stale.shared_tags.join(", ")
+                ),
+                continuity_established: false,
+                citations: vec![
+                    EvidenceCitation {
+                        id: tagged.memory_id.clone(),
+                        kind: "memory".to_owned(),
+                        uri: Some(tagged.provenance.uri.clone()),
+                        revision: None,
+                        timestamp: Some(tagged.created_at.clone()),
+                    },
+                    EvidenceCitation {
+                        id: stale.superseded_by.clone(),
+                        kind: "memory".to_owned(),
+                        uri: None,
+                        revision: None,
+                        timestamp: Some(stale.superseded_by_created_at.clone()),
+                    },
+                ],
+            });
+        }
+    }
+
+    // 5. Explicit contradiction edges between admitted memories.
+    for edge in conflict_edges {
+        ledger.conflicting.push(EvidenceEntry {
+            code: "memory_contradiction".to_owned(),
+            source_kind: AuthorizedSourceKind::Memories.as_str().to_owned(),
+            summary: format!(
+                "Explicit contradiction between `{}` and `{}`",
+                edge.memory_a, edge.memory_b
+            ),
+            explanation: format!(
+                "Durable contradiction link ({}) connects two admitted in-scope memories.",
+                edge.reason
+            ),
+            continuity_established: false,
+            citations: vec![
+                EvidenceCitation {
+                    id: edge.memory_a.clone(),
+                    kind: "memory".to_owned(),
+                    uri: None,
+                    revision: None,
+                    timestamp: None,
+                },
+                EvidenceCitation {
+                    id: edge.memory_b.clone(),
+                    kind: "memory".to_owned(),
+                    uri: None,
+                    revision: None,
+                    timestamp: None,
+                },
+            ],
+        });
+    }
+
+    // 6. Missing / stale / unknown diagnostic entries (privacy-safe).
+    if !store_initialized {
+        ledger.missing.push(EvidenceEntry {
+            code: "store_uninitialized".to_owned(),
+            source_kind: "workspace_scope".to_owned(),
+            summary: "Workspace store is not initialized".to_owned(),
+            explanation: if scope_enforcement.implicit_expansion_disabled {
+                "Addressed workspace database does not exist and implicit adjacent-store discovery is disabled; no continuity fabricated."
+                    .to_owned()
+            } else {
+                "Addressed workspace database does not exist; no continuity established."
+                    .to_owned()
+            },
+            continuity_established: false,
+            citations: Vec::new(),
+        });
+    } else if !workspace_initialized {
+        ledger.missing.push(EvidenceEntry {
+            code: "workspace_uninitialized".to_owned(),
+            source_kind: "workspace_scope".to_owned(),
+            summary: "Addressed workspace identity is not registered in the database".to_owned(),
+            explanation: "Database exists but contains no workspace record for the addressed workspace identity; no continuity established."
+                .to_owned(),
+            continuity_established: false,
+            citations: Vec::new(),
+        });
+    }
+
+    if scope_enforcement.branch_changed {
+        let mut redaction_reasons = Vec::new();
+        let expected = public_resume_text(
+            scope_enforcement
+                .expected_branch
+                .as_deref()
+                .unwrap_or("unknown"),
+            "scope.expectedBranch",
+            &mut redaction_reasons,
+        );
+        let observed = public_resume_text(
+            scope_enforcement
+                .observed_branch
+                .as_deref()
+                .unwrap_or("unknown"),
+            "scope.observedBranch",
+            &mut redaction_reasons,
+        );
+        ledger.missing.push(EvidenceEntry {
+            code: "scope_branch_changed".to_owned(),
+            source_kind: "workspace_scope".to_owned(),
+            summary: format!("Workspace branch changed (`{expected}` -> `{observed}`)"),
+            explanation: "Observed workspace branch differs from the scoped branch; prior-branch evidence is stale and does not establish current continuity."
+                .to_owned(),
+            continuity_established: false,
+            citations: Vec::new(),
+        });
+    }
+    if scope_enforcement.generation_changed {
+        ledger.missing.push(EvidenceEntry {
+            code: "scope_generation_changed".to_owned(),
+            source_kind: "workspace_scope".to_owned(),
+            summary: format!(
+                "Workspace generation changed ({:?} -> {:?})",
+                scope_enforcement.expected_generation, scope_enforcement.observed_generation
+            ),
+            explanation: "Observed workspace storage generation differs from the scoped generation; continuity is stale."
+                .to_owned(),
+            continuity_established: false,
+            citations: Vec::new(),
+        });
+    }
+    if saw_prior_branch_evidence {
+        ledger.missing.push(EvidenceEntry {
+            code: "evidence_from_prior_branch".to_owned(),
+            source_kind: "workspace_scope".to_owned(),
+            summary: "Stored workspace evidence belongs to a different branch".to_owned(),
+            explanation:
+                "Records tagged for a prior branch were withheld from current-branch continuity."
+                    .to_owned(),
+            continuity_established: false,
+            citations: Vec::new(),
+        });
+    }
+    if saw_prior_generation_evidence {
+        ledger.missing.push(EvidenceEntry {
+            code: "evidence_from_prior_generation".to_owned(),
+            source_kind: "workspace_scope".to_owned(),
+            summary: "Stored workspace task frame belongs to a different generation".to_owned(),
+            explanation:
+                "Task frames bound to a prior generation were withheld from current continuity."
+                    .to_owned(),
+            continuity_established: false,
+            citations: Vec::new(),
+        });
+    }
+    if task_frames.status == ResumeTaskStatus::Unavailable {
+        ledger.missing.push(EvidenceEntry {
+            code: "task_frames_unavailable".to_owned(),
+            source_kind: AuthorizedSourceKind::TaskFrames.as_str().to_owned(),
+            summary: "Task-frame store could not be read".to_owned(),
+            explanation: "Task-frame store was unreadable or incompatible; omitted without implying an empty task list."
+                .to_owned(),
+            continuity_established: false,
+            citations: Vec::new(),
+        });
+    }
+
+    let has_any_evidence = !ledger.observed.is_empty()
+        || !ledger.inferred.is_empty()
+        || !ledger.conflicting.is_empty();
+
+    let continuity_state = if (!store_initialized || !workspace_initialized) && !has_any_evidence {
+        ContinuityState::Missing
+    } else if scope_stale {
+        ContinuityState::Stale
+    } else if !has_any_evidence && (saw_prior_branch_evidence || saw_prior_generation_evidence) {
+        ContinuityState::Stale
+    } else if !has_any_evidence
+        && (evidence_withdrawn || task_frames.status == ResumeTaskStatus::Unavailable)
+    {
+        if evidence_withdrawn {
+            ledger.missing.push(EvidenceEntry {
+                code: "evidence_withdrawn".to_owned(),
+                source_kind: "workspace_scope".to_owned(),
+                summary: "Continuity unknown after evidence withdrawal".to_owned(),
+                explanation: "Evidence in this scope was withdrawn, excluded, or withheld; zero admissible items does not establish an empty history."
+                    .to_owned(),
+                continuity_established: false,
+                citations: Vec::new(),
+            });
+        }
+        ContinuityState::Unknown
+    } else if !ledger.conflicting.is_empty() {
+        ContinuityState::Conflicting
+    } else if !ledger.observed.is_empty() {
+        ContinuityState::Observed
+    } else if !ledger.inferred.is_empty() {
+        ContinuityState::InferredOnly
+    } else {
+        ledger.missing.push(EvidenceEntry {
+            code: "scope_empty".to_owned(),
+            source_kind: "workspace_scope".to_owned(),
+            summary: "No matching evidence within the active scope".to_owned(),
+            explanation: "Initialized workspace returned zero admissible records within the active evidence scope."
+                .to_owned(),
+            continuity_established: false,
+            citations: Vec::new(),
+        });
+        ContinuityState::Empty
+    };
+
+    ledger.continuity_state = continuity_state;
+    ledger.canonicalize();
+    (continuity_state, ledger)
+}
+
+fn empty_resume_report(options: &ResumeOptions<'_>, now: DateTime<Utc>) -> ResumeReport {
     let canonical_workspace = options
         .workspace_path
         .canonicalize()
         .unwrap_or_else(|_| options.workspace_path.to_path_buf());
     let task_frames = tasks::load(options.workspace_path);
+    let observed_branch = read_local_git_branch_no_crawl(&canonical_workspace);
     let nearby_stores = if task_frames.frames.is_empty() {
         let mut scan = discover_nearby_stores_for_database(
             options.workspace_path,
@@ -925,6 +1908,28 @@ fn empty_resume_report(options: &ResumeOptions<'_>) -> ResumeReport {
     } else {
         None
     };
+    let ambient_discovery_performed = nearby_stores.is_some();
+    let adjacent_stores_opened = nearby_stores.as_ref().map_or(0, |scan| scan.stores.len());
+    let scope_enforcement = ScopeEnforcementSummary::unscoped(
+        now,
+        ambient_discovery_performed,
+        adjacent_stores_opened,
+        observed_branch,
+        None,
+    );
+    let (continuity_state, evidence_ledger) = build_resume_evidence_ledger(
+        &[],
+        &ResumeTranscriptHistory::default(),
+        &task_frames,
+        &OpenLoops::default(),
+        &[],
+        &scope_enforcement,
+        false,
+        false,
+        false,
+        false,
+        false,
+    );
     let next_commands = task_frames
         .next_commands(options.workspace_path)
         .into_iter()
@@ -943,6 +1948,10 @@ fn empty_resume_report(options: &ResumeOptions<'_>) -> ResumeReport {
         stale_count: 0,
         nearby_stores,
         next_commands,
+        continuity_state,
+        evidence_ledger,
+        scope_enforcement,
+        evidence_scope: None,
     }
 }
 

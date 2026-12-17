@@ -65,6 +65,7 @@ pub mod environment_attestation;
 pub mod error_diagnosis;
 pub mod error_recall;
 pub mod evidence;
+pub mod evidence_scope;
 pub mod explanation_latency_budget;
 pub mod feedback;
 pub mod focus;

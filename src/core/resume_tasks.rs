@@ -9,9 +9,11 @@ use std::path::Path;
 use serde::Serialize;
 
 use super::{ResumeRedactionPosture, parse_ts, public_resume_text, shell_quote_cli_arg};
+use crate::core::evidence_scope::{AuthorizedSourceKind, EvidenceScope};
 use crate::core::task_frame::{
     NON_EXECUTING_CONTRACT, TASK_FRAME_ID_PREFIX, TASK_FRAME_SCHEMA_V1, TASK_SUBGOAL_ID_PREFIX,
-    TaskFrameRecord, TaskFrameStatus, TaskSubgoal, read_task_frames_for_resume,
+    TaskFrameRecord, TaskFrameStatus, TaskSubgoal, filter_task_frames_by_scope,
+    read_task_frames_for_resume, task_frame_store_path,
 };
 
 const FRAME_CAP: usize = 8;
@@ -132,6 +134,12 @@ impl ResumeTaskFrames {
     }
 }
 
+pub(super) struct ScopedResumeTaskFrames {
+    pub(super) report: ResumeTaskFrames,
+    pub(super) saw_prior_branch_frame: bool,
+    pub(super) saw_prior_generation_frame: bool,
+}
+
 pub(super) fn load(workspace: &Path) -> ResumeTaskFrames {
     // Do not canonicalize before the existing reader's no-symlink checks.
     let frames = match read_task_frames_for_resume(workspace) {
@@ -152,6 +160,58 @@ pub(super) fn load(workspace: &Path) -> ResumeTaskFrames {
         roots.insert(canonical.to_string_lossy().into_owned());
     }
     project(frames, &roots)
+}
+
+pub(super) fn load_scoped(workspace: &Path, scope: &EvidenceScope) -> ScopedResumeTaskFrames {
+    if !scope.allows_source_kind(AuthorizedSourceKind::TaskFrames) {
+        return ScopedResumeTaskFrames {
+            report: ResumeTaskFrames::default(),
+            saw_prior_branch_frame: false,
+            saw_prior_generation_frame: false,
+        };
+    }
+    let store_path = task_frame_store_path(workspace);
+    if !scope.allows_store_path(&store_path) {
+        return ScopedResumeTaskFrames {
+            report: ResumeTaskFrames::default(),
+            saw_prior_branch_frame: false,
+            saw_prior_generation_frame: false,
+        };
+    }
+    let frames = match read_task_frames_for_resume(workspace) {
+        Ok(frames) => frames,
+        Err(_) => {
+            return ScopedResumeTaskFrames {
+                report: ResumeTaskFrames {
+                    status: ResumeTaskStatus::Unavailable,
+                    active_total: None,
+                    excluded_total: None,
+                    degraded_code: Some("resume_task_frames_unavailable"),
+                    ..ResumeTaskFrames::default()
+                },
+                saw_prior_branch_frame: false,
+                saw_prior_generation_frame: false,
+            };
+        }
+    };
+    let mut roots = BTreeSet::from([workspace.to_string_lossy().into_owned()]);
+    if let Ok(canonical) = workspace.canonicalize() {
+        roots.insert(canonical.to_string_lossy().into_owned());
+    }
+    project_from_records(&frames, &roots, scope)
+}
+
+pub(super) fn project_from_records(
+    frames: &[TaskFrameRecord],
+    roots: &BTreeSet<String>,
+    scope: &EvidenceScope,
+) -> ScopedResumeTaskFrames {
+    let selection = filter_task_frames_by_scope(frames, roots, scope);
+    ScopedResumeTaskFrames {
+        report: project(selection.frames, roots),
+        saw_prior_branch_frame: selection.saw_prior_branch_frame,
+        saw_prior_generation_frame: selection.saw_prior_generation_frame,
+    }
 }
 
 fn valid_id(id: &str, prefix: &str) -> bool {
@@ -288,10 +348,12 @@ fn blockers(
     reasons: &mut Vec<String>,
     text_truncated: &mut bool,
 ) -> ResumeTaskBlockers {
+    let mut ordered = raw.to_vec();
+    ordered.sort();
     ResumeTaskBlockers {
-        total: raw.len(),
-        truncated: raw.len() > BLOCKER_CAP,
-        items: raw
+        total: ordered.len(),
+        truncated: ordered.len() > BLOCKER_CAP,
+        items: ordered
             .iter()
             .take(BLOCKER_CAP)
             .map(|value| text(value, "task.blocker", reasons, text_truncated))

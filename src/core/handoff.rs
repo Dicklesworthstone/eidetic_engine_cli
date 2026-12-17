@@ -27,6 +27,9 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::core::evidence_scope::{
+    ContinuityState, EvidenceLedger, EvidenceScope, ScopeEnforcementSummary,
+};
 use crate::core::focus::{focus_state_hash, read_active_focus_state};
 use crate::core::singleflight::singleflight_posture_report;
 use crate::core::support_bundle::{
@@ -62,6 +65,13 @@ use crate::models::{
     SingleFlightSurfacePosture,
 };
 use crate::policy::{redact_secret_like_content, redaction_placeholder};
+
+#[path = "handoff_scoped.rs"]
+mod scoped;
+
+pub use scoped::{
+    HandoffScopeBinding, create_handoff_scoped, preview_handoff_scoped, resume_handoff_scoped,
+};
 
 /// Schema for handoff capsule format.
 pub const HANDOFF_CAPSULE_SCHEMA_V1: &str = "ee.handoff.capsule.v1";
@@ -614,6 +624,14 @@ pub struct PreviewReport {
     pub degradations: Vec<DegradationInfo>,
     pub sufficient_for_resume: bool,
     pub generated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_scope: Option<EvidenceScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuity_state: Option<ContinuityState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_ledger: Option<EvidenceLedger>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_enforcement: Option<ScopeEnforcementSummary>,
 }
 
 /// A section planned for inclusion.
@@ -660,6 +678,10 @@ impl PreviewReport {
             degradations: Vec::new(),
             sufficient_for_resume: false,
             generated_at: Utc::now().to_rfc3339(),
+            evidence_scope: None,
+            continuity_state: None,
+            evidence_ledger: None,
+            scope_enforcement: None,
         }
     }
 
@@ -862,6 +884,14 @@ pub struct CreateReport {
     pub redaction_summary: RedactionSummary,
     pub dry_run: bool,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_scope: Option<EvidenceScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuity_state: Option<ContinuityState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_ledger: Option<EvidenceLedger>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_enforcement: Option<ScopeEnforcementSummary>,
 }
 
 impl CreateReport {
@@ -893,6 +923,10 @@ impl CreateReport {
             redaction_summary: RedactionSummary::default(),
             dry_run: false,
             created_at: Utc::now().to_rfc3339(),
+            evidence_scope: None,
+            continuity_state: None,
+            evidence_ledger: None,
+            scope_enforcement: None,
         }
     }
 
@@ -976,6 +1010,14 @@ pub struct InspectReport {
     pub compatible_versions: Vec<String>,
     pub warnings: Vec<String>,
     pub inspected_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_scope: Option<EvidenceScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuity_state: Option<ContinuityState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_ledger: Option<EvidenceLedger>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_enforcement: Option<ScopeEnforcementSummary>,
 }
 
 impl InspectReport {
@@ -1001,6 +1043,10 @@ impl InspectReport {
             compatible_versions: vec!["1.0".to_owned()],
             warnings: Vec::new(),
             inspected_at: Utc::now().to_rfc3339(),
+            evidence_scope: None,
+            continuity_state: None,
+            evidence_ledger: None,
+            scope_enforcement: None,
         }
     }
 
@@ -1281,6 +1327,14 @@ pub struct ResumeReport {
     /// decide whether to refresh. `None` only when neither the capsule
     /// nor the current workspace carries a measurable memory state.
     pub stale_snapshot: Option<StaleSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_scope: Option<EvidenceScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuity_state: Option<ContinuityState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_ledger: Option<EvidenceLedger>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_enforcement: Option<ScopeEnforcementSummary>,
 }
 
 /// Memory-set drift report comparing the workspace state at capsule
@@ -1450,6 +1504,10 @@ impl ResumeReport {
             workspace_mismatch: WorkspaceMismatchSeverity::None,
             workspace_match: None,
             stale_snapshot: None,
+            evidence_scope: None,
+            continuity_state: None,
+            evidence_ledger: None,
+            scope_enforcement: None,
             resumed_at: Utc::now().to_rfc3339(),
         }
     }
@@ -4555,6 +4613,18 @@ pub fn inspect_handoff(options: &InspectOptions) -> Result<InspectReport, Domain
         .get("workspace")
         .and_then(|v| v.as_str())
         .map(|s| s.to_owned());
+    report.evidence_scope = capsule
+        .get("evidence_scope")
+        .and_then(|v| serde_json::from_value::<EvidenceScope>(v.clone()).ok());
+    report.continuity_state = capsule
+        .get("continuity_state")
+        .and_then(|v| serde_json::from_value::<ContinuityState>(v.clone()).ok());
+    report.evidence_ledger = capsule
+        .get("evidence_ledger")
+        .and_then(|v| serde_json::from_value::<EvidenceLedger>(v.clone()).ok());
+    report.scope_enforcement = capsule
+        .get("scope_enforcement")
+        .and_then(|v| serde_json::from_value::<ScopeEnforcementSummary>(v.clone()).ok());
 
     if let Some(sections) = capsule.get("sections").and_then(|v| v.as_array()) {
         report.section_count = sections.len();

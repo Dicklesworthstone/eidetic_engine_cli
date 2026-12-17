@@ -30,6 +30,9 @@ fn frame(index: usize, status: TaskFrameStatus) -> TaskFrameRecord {
         updated_at: TIME.to_owned(),
         closed_at: None,
         close_reason: None,
+        branch: None,
+        generation: None,
+        evidence_scope_hash: None,
     }
 }
 

@@ -4,6 +4,7 @@
 //! links, and evidence IDs for agent continuity. They never execute shell
 //! commands, route tools, or mutate workspace source files.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -15,6 +16,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::core::evidence_scope::{
+    AuthorizedSourceKind, EvidenceScope, ScopeRecordDecision, format_utc,
+};
 use crate::models::DomainError;
 
 pub const TASK_FRAME_SCHEMA_V1: &str = "ee.task_frame.v1";
@@ -160,6 +164,15 @@ pub struct TaskFrameRecord {
     pub updated_at: String,
     pub closed_at: Option<String>,
     pub close_reason: Option<String>,
+    /// Optional git branch bound when created under an explicit [`EvidenceScope`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Optional workspace storage generation bound when created under an explicit [`EvidenceScope`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    /// Optional canonical digest of the [`EvidenceScope`] that authorized creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_scope_hash: Option<String>,
 }
 
 impl TaskFrameRecord {
@@ -326,6 +339,9 @@ pub fn create_task_frame(options: &TaskFrameCreateOptions) -> Result<TaskFrameRe
         updated_at: now,
         closed_at: None,
         close_reason: None,
+        branch: None,
+        generation: None,
+        evidence_scope_hash: None,
     };
 
     if !options.dry_run {
@@ -361,6 +377,221 @@ pub fn show_task_frame(options: &TaskFrameShowOptions) -> Result<TaskFrameReport
                 "list",
                 None,
                 store.frames,
+                None,
+            ));
+        }
+    };
+
+    Ok(report(
+        "task-frame show",
+        false,
+        false,
+        &store_path,
+        "show",
+        Some(frame),
+        Vec::new(),
+        None,
+    ))
+}
+
+/// Deterministic scoped filtering result over passive task frames.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ScopedTaskFrameSelection {
+    pub frames: Vec<TaskFrameRecord>,
+    pub saw_prior_branch_frame: bool,
+    pub saw_prior_generation_frame: bool,
+}
+
+/// Filter candidate task frames strictly against workspace root ownership and a
+/// caller-supplied [`EvidenceScope`]. Performs zero filesystem or ambient I/O.
+#[must_use]
+pub fn filter_task_frames_by_scope(
+    frames: &[TaskFrameRecord],
+    workspace_roots: &BTreeSet<String>,
+    scope: &EvidenceScope,
+) -> ScopedTaskFrameSelection {
+    let mut selection = ScopedTaskFrameSelection::default();
+    if !scope.allows_source_kind(AuthorizedSourceKind::TaskFrames) {
+        return selection;
+    }
+    for frame in frames {
+        if !workspace_roots.contains(&frame.workspace_root) {
+            continue;
+        }
+        match scope.evaluate_task_frame(frame) {
+            ScopeRecordDecision::Admitted => selection.frames.push(frame.clone()),
+            ScopeRecordDecision::OutOfBranch => selection.saw_prior_branch_frame = true,
+            ScopeRecordDecision::OutOfGeneration => selection.saw_prior_generation_frame = true,
+            ScopeRecordDecision::Denied => {}
+        }
+    }
+    sort_frames(&mut selection.frames);
+    selection
+}
+
+/// Create a passive task frame bound to an explicit [`EvidenceScope`].
+/// Enforces workspace identity, store-path authorization, principal match,
+/// source-kind authorization, and frozen-clock timestamping.
+pub fn create_scoped_task_frame(
+    options: &TaskFrameCreateOptions,
+    scope: &EvidenceScope,
+) -> Result<TaskFrameReport, DomainError> {
+    scope.validate_strict()?;
+    if !scope.allows_source_kind(AuthorizedSourceKind::TaskFrames) {
+        return Err(DomainError::PolicyDenied {
+            message: "Evidence scope does not authorize `task_frames`.".to_owned(),
+            repair: Some("Include `task_frames` in authorized_sources.source_kinds.".to_owned()),
+        });
+    }
+    let canonical_workspace =
+        crate::config::workspace::canonical_workspace_root_or_lexical(&options.workspace_path);
+    scope.verify_workspace_path(&canonical_workspace)?;
+    let store_path = task_frame_store_path(&options.workspace_path);
+    if !scope.allows_store_path(&store_path) {
+        return Err(DomainError::PolicyDenied {
+            message: "Task-frame store path is outside the caller's authorized store paths."
+                .to_owned(),
+            repair: Some(
+                "Authorize the addressed workspace store path explicitly in EvidenceScope."
+                    .to_owned(),
+            ),
+        });
+    }
+    if !scope.allows_principal(Some(&options.actor)) {
+        return Err(DomainError::PolicyDenied {
+            message: format!(
+                "Task-frame actor `{}` does not match caller evidence scope principal `{}`.",
+                options.actor.trim(),
+                scope.principal
+            ),
+            repair: Some("Match --actor to the active evidence scope principal.".to_owned()),
+        });
+    }
+    ensure_non_empty("goal", &options.goal)?;
+    ensure_non_empty("actor", &options.actor)?;
+    if options.status.is_terminal() {
+        return Err(DomainError::Usage {
+            message: "New task frames must start in draft, open, active, or blocked state."
+                .to_owned(),
+            repair: Some("Use --status open, then close the frame explicitly.".to_owned()),
+        });
+    }
+
+    let _writer = lock_store_for_write(&store_path, options.dry_run)?;
+    let mut store = read_store(&store_path)?;
+    let workspace_root = workspace_root_string(&options.workspace_path);
+    let now = options
+        .created_at
+        .clone()
+        .unwrap_or_else(|| format_utc(scope.time_cut.as_of));
+    let (root_goal, goal_redacted) = redact_task_text(options.goal.trim());
+    let actor = options.actor.trim().to_owned();
+    let frame_id = stable_id(
+        TASK_FRAME_ID_PREFIX,
+        &[&workspace_root, &root_goal, &actor, &now],
+    );
+    if store.frames.iter().any(|frame| frame.id == frame_id) {
+        return Err(DomainError::Usage {
+            message: format!("Task frame already exists: {frame_id}"),
+            repair: Some(format!("ee task-frame show {frame_id} --json")),
+        });
+    }
+
+    let (current_focus, focus_redacted) = redact_optional_task_text(options.current_focus.clone());
+    let (blockers, blockers_redacted) = redact_task_strings(&options.blockers);
+    let redacted = goal_redacted || focus_redacted || blockers_redacted;
+
+    let frame = TaskFrameRecord {
+        schema: TASK_FRAME_SCHEMA_V1.to_owned(),
+        id: frame_id,
+        workspace_root,
+        root_goal,
+        status: options.status,
+        actor,
+        source: "ee task-frame create".to_owned(),
+        current_focus,
+        blockers,
+        subgoals: Vec::new(),
+        evidence_links: normalized_evidence_links(&options.evidence_links),
+        suggested_commands: suggested_commands(None),
+        redaction_status: redaction_status(redacted),
+        non_executing_contract: NON_EXECUTING_CONTRACT.to_owned(),
+        created_at: now.clone(),
+        updated_at: now,
+        closed_at: None,
+        close_reason: None,
+        branch: scope.branch.clone(),
+        generation: scope.generation,
+        evidence_scope_hash: Some(scope.scope_hash()),
+    };
+
+    if !options.dry_run {
+        store.frames.push(frame.clone());
+        sort_frames(&mut store.frames);
+        write_store(&store_path, &store)?;
+    }
+
+    Ok(report(
+        "task-frame create",
+        options.dry_run,
+        !options.dry_run,
+        &store_path,
+        "create",
+        Some(frame),
+        Vec::new(),
+        None,
+    ))
+}
+
+/// Show or list passive task frames restricted strictly to an explicit [`EvidenceScope`].
+pub fn show_scoped_task_frame(
+    options: &TaskFrameShowOptions,
+    scope: &EvidenceScope,
+) -> Result<TaskFrameReport, DomainError> {
+    scope.validate_strict()?;
+    let canonical_workspace =
+        crate::config::workspace::canonical_workspace_root_or_lexical(&options.workspace_path);
+    scope.verify_workspace_path(&canonical_workspace)?;
+    let store_path = task_frame_store_path(&options.workspace_path);
+    if !scope.allows_store_path(&store_path) {
+        return Err(DomainError::PolicyDenied {
+            message: "Task-frame store path is outside the caller's authorized store paths."
+                .to_owned(),
+            repair: Some(
+                "Authorize the addressed workspace store path explicitly in EvidenceScope."
+                    .to_owned(),
+            ),
+        });
+    }
+    if !scope.allows_source_kind(AuthorizedSourceKind::TaskFrames) {
+        return Ok(report(
+            "task-frame show",
+            false,
+            false,
+            &store_path,
+            "list",
+            None,
+            Vec::new(),
+            None,
+        ));
+    }
+    let store = read_store(&store_path)?;
+    let mut roots = BTreeSet::from([options.workspace_path.to_string_lossy().into_owned()]);
+    roots.insert(canonical_workspace.to_string_lossy().into_owned());
+    let selection = filter_task_frames_by_scope(&store.frames, &roots, scope);
+
+    let frame = match (&options.frame_id, options.active) {
+        (Some(frame_id), _) => find_frame(&selection.frames, frame_id)?.clone(),
+        (None, true) => select_active_frame(&selection.frames)?.clone(),
+        (None, false) => {
+            return Ok(report(
+                "task-frame show",
+                false,
+                false,
+                &store_path,
+                "list",
+                None,
+                selection.frames,
                 None,
             ));
         }

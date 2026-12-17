@@ -449,6 +449,164 @@
       "minItems": 3,
       "maxItems": 5,
       "items": { "type": "string", "minLength": 1, "maxLength": 16384 }
+    },
+    "continuityState": {
+      "type": "string",
+      "description": "Additive epistemic continuity classification distinguishing observed continuity from heuristic-only inference, conflicts, uninitialized stores (missing), empty scopes (empty), branch/generation drift (stale), and withdrawn/withheld evidence (unknown). Omission remains valid for older v1 producers.",
+      "enum": [
+        "observed",
+        "inferred_only",
+        "conflicting",
+        "missing",
+        "empty",
+        "stale",
+        "unknown"
+      ]
+    },
+    "evidenceLedger": {
+      "type": "object",
+      "description": "Additive structured ledger preserving observed, inferred, missing, and conflicting evidence as distinct lanes with deterministic citations. Omission remains valid for older v1 producers.",
+      "required": [
+        "schema",
+        "continuityState",
+        "continuityEstablished",
+        "observed",
+        "inferred",
+        "missing",
+        "conflicting"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "schema": { "const": "ee.evidence_ledger.v1" },
+        "continuityState": {
+          "type": "string",
+          "enum": [
+            "observed",
+            "inferred_only",
+            "conflicting",
+            "missing",
+            "empty",
+            "stale",
+            "unknown"
+          ]
+        },
+        "continuityEstablished": { "type": "boolean" },
+        "observed": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/evidenceEntry" }
+        },
+        "inferred": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/evidenceEntry" }
+        },
+        "missing": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/evidenceEntry" }
+        },
+        "conflicting": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/evidenceEntry" }
+        }
+      }
+    },
+    "scopeEnforcement": {
+      "type": "object",
+      "description": "Additive explicit record of scope enforcement, ambient discovery posture, branch/generation checks, and time cut. Omission remains valid for older v1 producers.",
+      "required": [
+        "schema",
+        "mode",
+        "strictScopeApplied",
+        "implicitExpansionDisabled",
+        "ambientDiscoveryPerformed",
+        "adjacentStoresOpened",
+        "branchChanged",
+        "generationChanged",
+        "timeCutAsOf"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "schema": { "const": "ee.scope_enforcement.v1" },
+        "mode": { "type": "string", "enum": ["standard", "embedded"] },
+        "strictScopeApplied": { "type": "boolean" },
+        "scopeHash": { "type": ["string", "null"], "minLength": 1 },
+        "implicitExpansionDisabled": { "type": "boolean" },
+        "ambientDiscoveryPerformed": { "type": "boolean" },
+        "adjacentStoresOpened": { "type": "integer", "minimum": 0 },
+        "expectedBranch": { "type": ["string", "null"] },
+        "observedBranch": { "type": ["string", "null"] },
+        "branchChanged": { "type": "boolean" },
+        "expectedGeneration": { "type": ["integer", "null"], "minimum": 0 },
+        "observedGeneration": { "type": ["integer", "null"], "minimum": 0 },
+        "generationChanged": { "type": "boolean" },
+        "timeCutAsOf": { "type": "string", "format": "date-time" },
+        "timeCutNotBefore": { "type": ["string", "null"], "format": "date-time" }
+      }
+    },
+    "evidenceScope": {
+      "type": "object",
+      "description": "Additive caller-supplied strict evidence scope when bound. Omission remains valid when unscoped.",
+      "required": [
+        "schema",
+        "mode",
+        "workspaceId",
+        "authorizedSources",
+        "principal",
+        "principalPolicy",
+        "timeCut",
+        "allowImplicitExpansion"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "schema": { "const": "ee.evidence_scope.v1" },
+        "mode": { "type": "string", "enum": ["standard", "embedded"] },
+        "workspaceId": { "type": "string", "minLength": 1 },
+        "workspaceFingerprint": { "type": ["string", "null"] },
+        "repositoryFingerprint": { "type": ["string", "null"] },
+        "branch": { "type": ["string", "null"] },
+        "generation": { "type": ["integer", "null"], "minimum": 0 },
+        "authorizedSources": {
+          "type": "object",
+          "required": ["sourceKinds"],
+          "additionalProperties": false,
+          "properties": {
+            "sourceKinds": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "memories",
+                  "transcripts",
+                  "task_frames",
+                  "focus",
+                  "handoff_capsule",
+                  "coordination_summaries"
+                ]
+              }
+            },
+            "storePaths": { "type": ["array", "null"], "items": { "type": "string" } },
+            "sessionIds": { "type": ["array", "null"], "items": { "type": "string" } },
+            "memoryIds": { "type": ["array", "null"], "items": { "type": "string" } },
+            "evidenceIds": { "type": ["array", "null"], "items": { "type": "string" } },
+            "taskFrameIds": { "type": ["array", "null"], "items": { "type": "string" } },
+            "sourceUris": { "type": ["array", "null"], "items": { "type": "string" } }
+          }
+        },
+        "principal": { "type": "string", "minLength": 1 },
+        "principalPolicy": {
+          "type": "string",
+          "enum": ["match_attributed", "require_attributed"]
+        },
+        "timeCut": {
+          "type": "object",
+          "required": ["asOf"],
+          "additionalProperties": false,
+          "properties": {
+            "asOf": { "type": "string", "format": "date-time" },
+            "notBefore": { "type": ["string", "null"], "format": "date-time" }
+          }
+        },
+        "allowImplicitExpansion": { "type": "boolean" }
+      }
     }
   },
   "$defs": {
@@ -553,6 +711,41 @@
           "type": "array",
           "uniqueItems": true,
           "items": { "type": "string", "minLength": 1, "maxLength": 256 }
+        }
+      }
+    },
+    "evidenceCitation": {
+      "type": "object",
+      "required": ["id", "kind"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "kind": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "uri": { "type": ["string", "null"], "maxLength": 4096 },
+        "revision": { "type": ["string", "null"], "maxLength": 256 },
+        "timestamp": { "type": ["string", "null"], "maxLength": 128 }
+      }
+    },
+    "evidenceEntry": {
+      "type": "object",
+      "required": [
+        "code",
+        "sourceKind",
+        "summary",
+        "explanation",
+        "continuityEstablished",
+        "citations"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sourceKind": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "explanation": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "continuityEstablished": { "type": "boolean" },
+        "citations": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/evidenceCitation" }
         }
       }
     }
