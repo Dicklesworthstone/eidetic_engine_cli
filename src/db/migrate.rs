@@ -465,13 +465,13 @@ pub fn apply_shard_fanout_migration(
     // A replay must not open a verified target for writing, upsert receipts
     // or checkpoint an otherwise unchanged catalog.
     let needs_catalog_write =
-        !destinations.catalog_exists || destinations.verified.len() != plan.workspaces.len();
+        destinations.catalog_hash.is_none() || destinations.verified.len() != plan.workspaces.len();
     let mut catalog_rows_written = 0;
     let mut outcomes = Vec::with_capacity(plan.workspaces.len());
     let catalog = if needs_catalog_write {
         Some(open_migration_catalog(
             catalog_path,
-            destinations.catalog_exists,
+            destinations.catalog_hash.as_deref(),
         )?)
     } else {
         None
@@ -599,16 +599,28 @@ fn fence_destination(path: &Path) -> Result<super::WriteOwnerGuard<'static>, Dom
     )
 }
 
-fn open_migration_catalog(path: &Path, existed: bool) -> Result<DbConnection, DomainError> {
+fn migration_catalog_hash(path: &Path) -> Result<String, DomainError> {
+    check_migration_database(path)?;
+    blake3_file_hash(path)
+        .map(|(hash, _)| hash)
+        .map_err(|error| storage_error(format!("Cannot hash shard catalog: {error}"), None))
+}
+
+fn open_migration_catalog(
+    path: &Path,
+    inspected_hash: Option<&str>,
+) -> Result<DbConnection, DomainError> {
     let _guard = fence_destination(path)?;
-    if destination_exists(path)? != existed {
+    // The inspection may have accepted receipts for some shards and found
+    // others vacant. Do not combine those decisions with a different catalog.
+    let exists = destination_exists(path)?;
+    if exists != inspected_hash.is_some()
+        || (exists && Some(migration_catalog_hash(path)?.as_str()) != inspected_hash)
+    {
         return Err(storage_error(
             "Catalog destination changed during migration.".to_owned(),
             Some("Inspect the catalog and rerun the migration plan.".to_owned()),
         ));
-    }
-    if existed {
-        check_migration_database(path)?;
     }
     let catalog = DbConnection::open_file(path).map_err(|error| {
         storage_error(
@@ -619,7 +631,7 @@ fn open_migration_catalog(path: &Path, existed: bool) -> Result<DbConnection, Do
             Some("Inspect catalog directory permissions and rerun the migration.".to_owned()),
         )
     })?;
-    if !existed {
+    if !exists {
         ensure_catalog_schema(&catalog)?;
     }
     Ok(catalog)
@@ -661,7 +673,7 @@ fn check_migration_integrity(db: &DbConnection, role: &str) -> Result<(), Domain
 
 #[derive(Default)]
 struct DestinationInspection {
-    catalog_exists: bool,
+    catalog_hash: Option<String>,
     verified: BTreeMap<usize, ShardFanoutMigrationWorkspaceOutcome>,
     blockers: Vec<(usize, shard::ShardFanoutDegradation)>,
 }
@@ -733,7 +745,7 @@ fn inspect_destinations(
         check_migration_layout(plan, root, catalog_path)?;
     }
     let catalog = if destination_exists(catalog_path)? {
-        check_migration_database(catalog_path)?;
+        inspection.catalog_hash = Some(migration_catalog_hash(catalog_path)?);
         let catalog = DbConnection::open_file_read_only(catalog_path)
             .map_err(|error| storage_error(format!("Cannot open shard catalog: {error}"), None))?;
         check_migration_integrity(&catalog, "catalog")?;
@@ -747,7 +759,6 @@ fn inspect_destinations(
     } else {
         None
     };
-    inspection.catalog_exists = catalog.is_some();
     for (index, workspace) in plan.workspaces.iter().enumerate() {
         let Some(shard_path) = workspace.shard_path.as_ref() else {
             continue;
@@ -2249,9 +2260,32 @@ mod tests {
         let path = temp.path().join("catalog.db");
         assert!(!destination_exists(&path).expect("empty destination"));
         fs::write(&path, b"other writer")?;
-        let result = open_migration_catalog(&path, false);
+        let result = open_migration_catalog(&path, None);
         assert!(matches!(result, Err(error) if error.to_string().contains("destination changed")));
         assert_eq!(fs::read(&path)?, b"other writer");
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_open_rejects_a_changed_valid_database() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("catalog.db");
+        let catalog = open_migration_catalog(&path, None)?;
+        catalog.wal_checkpoint(WalCheckpointMode::Truncate)?;
+        drop(catalog);
+        let inspected = migration_catalog_hash(&path)?;
+
+        let other = DbConnection::open_file(&path)?;
+        other.execute_raw("CREATE TABLE another_writer (id INTEGER PRIMARY KEY)")?;
+        other.wal_checkpoint(WalCheckpointMode::Truncate)?;
+        drop(other);
+        let changed = migration_catalog_hash(&path)?;
+        assert_ne!(inspected, changed);
+        let result = open_migration_catalog(&path, Some(&inspected));
+        assert!(matches!(result, Err(error) if error.to_string().contains("destination changed")));
+        assert_eq!(migration_catalog_hash(&path)?, changed);
+        let fresh = open_migration_catalog(&path, Some(&changed))?;
+        assert!(source_user_tables(&fresh)?.contains("another_writer"));
         Ok(())
     }
 
