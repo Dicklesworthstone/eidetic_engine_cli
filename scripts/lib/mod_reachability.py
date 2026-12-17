@@ -128,6 +128,7 @@ IN_SCOPE = ("src/", "tests/", "benches/", "build.rs")
 EXTRA_MANIFESTS: tuple[tuple[str, str], ...] = (
     ("fuzz/Cargo.toml", "fuzz/"),
     ("crates/determinism/Cargo.toml", "crates/determinism/"),
+    ("crates/ee-decision/Cargo.toml", "crates/ee-decision/"),
 )
 
 # COMPUTED, not hardcoded, so the root-surface and per-manifest report blocks

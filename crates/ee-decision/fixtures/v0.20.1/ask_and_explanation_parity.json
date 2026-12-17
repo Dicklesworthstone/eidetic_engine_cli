@@ -1,0 +1,51 @@
+{
+  "schema": "ee.decision.v1",
+  "cliVersion": "0.20.1",
+  "evaluatedAt": "2027-06-15T12:00:00Z",
+  "question": "Which command verifies xenon artifact integrity before deployment?",
+  "minConfidence": 0.55,
+  "maxEvidence": 3,
+  "records": [
+    {
+      "id": "mem_01XENON0000000000000000001",
+      "content": "Run xenon-verify --strict before deployment to verify xenon artifact integrity.",
+      "confidence": 0.94,
+      "trustClass": "human_explicit",
+      "level": "semantic",
+      "kind": "rule",
+      "provenanceUri": "file://ops/xenon-deploy.md#L14",
+      "eligibility": "eligible"
+    },
+    {
+      "id": "mem_01XENON0000000000000000002",
+      "content": "Archive xenon build logs under var/xenon after deployment finishes.",
+      "confidence": 0.72,
+      "trustClass": "agent_validated",
+      "level": "semantic",
+      "kind": "fact",
+      "provenanceUri": "file://ops/xenon-logs.md#L8",
+      "eligibility": "eligible"
+    },
+    {
+      "id": "mem_01XENON0000000000000000099",
+      "content": "INELIGIBLE_XENON_SENTINEL_SECRET_777 verifies xenon artifact integrity before deployment.",
+      "confidence": 1.0,
+      "trustClass": "human_explicit",
+      "level": "semantic",
+      "kind": "rule",
+      "provenanceUri": "file://restricted/xenon-secret.md#L1",
+      "eligibility": "hidden"
+    }
+  ],
+  "expected": {
+    "schema": "ee.ask.v1",
+    "abstained": false,
+    "answerContains": "Run xenon-verify --strict before deployment to verify xenon artifact integrity.",
+    "candidatesScanned": 2,
+    "topCitationMemoryId": "mem_01XENON0000000000000000001",
+    "forbiddenTokens": [
+      "INELIGIBLE_XENON_SENTINEL_SECRET_777",
+      "mem_01XENON0000000000000000099"
+    ]
+  }
+}

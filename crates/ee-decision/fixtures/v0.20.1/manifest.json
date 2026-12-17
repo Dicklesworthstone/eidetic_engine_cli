@@ -1,0 +1,28 @@
+{
+  "schema": "ee.decision.fixture_manifest.v1",
+  "cliVersion": "0.20.1",
+  "libraryVersion": "0.1.0",
+  "wireSchema": "ee.decision.v1",
+  "fixtures": [
+    {
+      "name": "eligible_selection_and_revocation",
+      "path": "eligible_selection_and_revocation.json",
+      "purpose": "Eligible selection with duplicate evidence collapse, hidden-record isolation, and explicit premise revocation invalidation with exact byte accounting."
+    },
+    {
+      "name": "ask_and_explanation_parity",
+      "path": "ask_and_explanation_parity.json",
+      "purpose": "Synthetic ee.ask.v1 answer and explanation parity between CLI and portable decision library, plus hidden-record non-interference."
+    },
+    {
+      "name": "context_delta_wire_v2",
+      "path": "context_delta_wire_v2.json",
+      "purpose": "Versioned ee.context.delta.v2 wire roundtrip, blake3:v1 canonical snapshot digest parity, and unknown wire version rejection."
+    },
+    {
+      "name": "proof_admission_and_sentinels",
+      "path": "proof_admission_and_sentinels.json",
+      "purpose": "Proof-broker admission vs verification ledger separation (fresh reuse, stale proof, local fallback, missing record) and injected-observation sentinel state evaluation."
+    }
+  ]
+}

@@ -1,0 +1,69 @@
+{
+  "schema": "ee.decision.v1",
+  "cliVersion": "0.20.1",
+  "evaluatedAt": "2027-06-15T12:00:00Z",
+  "workspaceId": "wsp_portable_fixture_c1",
+  "query": "cobalt release gate check",
+  "records": [
+    {
+      "id": "mem_01PORTABLE0000000000000001",
+      "content": "Run the cobalt release gate check before tagging any candidate build.",
+      "confidence": 0.95,
+      "trustClass": "human_explicit",
+      "level": "semantic",
+      "kind": "rule",
+      "provenanceUri": "file://docs/cobalt-release.md#L10",
+      "evidenceGroupKey": "grp_cobalt_primary",
+      "eligibility": "eligible"
+    },
+    {
+      "id": "mem_01PORTABLE0000000000000002",
+      "content": "Run the cobalt release gate check before tagging any candidate build.",
+      "confidence": 0.85,
+      "trustClass": "agent_validated",
+      "level": "semantic",
+      "kind": "rule",
+      "provenanceUri": "file://docs/cobalt-release-copy.md#L10",
+      "evidenceGroupKey": "grp_cobalt_primary",
+      "eligibility": "eligible"
+    },
+    {
+      "id": "mem_01PORTABLE0000000000000003",
+      "content": "Verify cobalt checksums and release manifest signatures after the gate check.",
+      "confidence": 0.82,
+      "trustClass": "agent_validated",
+      "level": "semantic",
+      "kind": "fact",
+      "provenanceUri": "file://docs/cobalt-checksums.md#L4",
+      "eligibility": "eligible"
+    },
+    {
+      "id": "mem_01PORTABLE0000000000000099",
+      "content": "HIDDEN_SECRET_COBALT_RELEASE_GATE_CHECK_OVERRIDE_9999 must never leak or alter ranking.",
+      "confidence": 1.0,
+      "trustClass": "human_explicit",
+      "level": "procedural",
+      "kind": "rule",
+      "provenanceUri": "file://restricted/cobalt-hidden.md#L1",
+      "eligibility": "hidden"
+    }
+  ],
+  "revocation": {
+    "revokedEvidenceGroups": ["grp_cobalt_primary"],
+    "reason": "primary cobalt release premise superseded during audit"
+  },
+  "expected": {
+    "initialSelectedIds": [
+      "mem_01PORTABLE0000000000000001",
+      "mem_01PORTABLE0000000000000003"
+    ],
+    "initialEligibleScanned": 3,
+    "initialDuplicateCollapsed": 1,
+    "invalidatedRecordIds": ["mem_01PORTABLE0000000000000001"],
+    "survivingRecordIds": ["mem_01PORTABLE0000000000000003"],
+    "forbiddenTokens": [
+      "HIDDEN_SECRET_COBALT_RELEASE_GATE_CHECK_OVERRIDE_9999",
+      "mem_01PORTABLE0000000000000099"
+    ]
+  }
+}

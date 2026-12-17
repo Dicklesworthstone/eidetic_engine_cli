@@ -1,0 +1,46 @@
+{
+  "schema": "ee.decision.v1",
+  "cliVersion": "0.20.1",
+  "workspaceId": "wsp_portable_delta_v2",
+  "policyDigest": "blake3:1111111111111111111111111111111111111111111111111111111111111111",
+  "priorGeneration": 4,
+  "newGeneration": 5,
+  "priorItems": [
+    {
+      "id": "mem_01DELTA0000000000000000001",
+      "fields": {
+        "content": "Primary release checklist baseline.",
+        "rank": 1
+      }
+    },
+    {
+      "id": "mem_01DELTA0000000000000000002",
+      "fields": {
+        "content": "Premise scheduled for revocation.",
+        "rank": 2
+      }
+    }
+  ],
+  "newItems": [
+    {
+      "id": "mem_01DELTA0000000000000000001",
+      "fields": {
+        "content": "Primary release checklist baseline.",
+        "rank": 1
+      }
+    },
+    {
+      "id": "mem_01DELTA0000000000000000003",
+      "fields": {
+        "content": "Replacement audited premise.",
+        "rank": 2
+      }
+    }
+  ],
+  "unknownWirePayload": {
+    "schema": "ee.context.delta.v99",
+    "success": true,
+    "data": {},
+    "degraded": []
+  }
+}
