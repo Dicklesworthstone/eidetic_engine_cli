@@ -62,7 +62,7 @@ usage: index_with_real_cass.sh --data-dir DIR [options]
   --sha256 HEX           SHA-256 of that executable. Required. Compared before any index.
   --allow-version-drift  Report a cass version other than the pin instead of failing.
                          Does not skip --sha256.
-  --self-test            Run the pin, digest and path-policy refusals. Does not index.
+  --self-test            Check identity, isolation and error handling with a test executable.
 USAGE
 }
 
@@ -88,6 +88,8 @@ fail() { printf 'index_with_real_cass: %s\n' "$1" >&2; exit "${2:-1}"; }
 assert_cass_path_policy() {
     python3 - "$1" <<'PY'
 import os, sys
+if os.pardir in sys.argv[1].split(os.sep):
+    sys.exit("parent components can hide symlinks in the cass path")
 path = os.path.abspath(sys.argv[1])
 if os.path.basename(path) != "cass":
     sys.stderr.write(
@@ -125,7 +127,7 @@ run_cass() {
 }
 
 self_test() {
-    local tmp digest err rc root arms=0
+    local tmp digest err rc root arm arms=0
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/ee-real-cass-selftest.XXXXXX")" || exit 1
     tmp="$(cd "$tmp" && pwd -P)" || exit 1
     mkdir -p "$tmp/bin"
@@ -135,7 +137,20 @@ set -eu
 test "$CASS_DATA_DIR" = "${HOME%/home}/cass-data"
 test "$CASS_IGNORE_SOURCES_CONFIG" = 1
 test -z "${CASS_DB_PATH+x}${CLAUDE_CONFIG_DIR+x}${CODEX_HOME+x}"
-echo "cass 9.9.9"
+case "$1" in
+    --version) echo "cass 9.9.9" ;;
+    index) exit 0 ;;
+    stats)
+        case "${HOME%/home}" in
+            */missing-messages) echo '{"conversations":1}' ;;
+            *) echo '{"conversations":1,"messages":1}' ;;
+        esac
+        case "${HOME%/home}" in */failed-stats) exit 5 ;; esac ;;
+    search)
+        echo '{"total_matches":1}'
+        case "${HOME%/home}" in */failed-search) exit 9 ;; esac ;;
+    *) exit 2 ;;
+esac
 SH
     chmod 755 "$tmp/bin/cass"
     digest="$(file_sha256 "$tmp/bin/cass")"
@@ -164,6 +179,8 @@ SH
     mkdir -p "$tmp/linkdir"
     ln -s "$tmp/bin/cass" "$tmp/linkdir/cass"
     run_arm symlink-path 9 "$0" --data-dir "$tmp/data" --cass "$tmp/linkdir/cass" --sha256 "$digest"
+    ln -s "$tmp/bin" "$tmp/alias"
+    run_arm hidden-symlink 9 "$0" --data-dir "$tmp/data" --cass "$tmp/alias/../bin/cass" --sha256 "$digest"
     run_arm version-pin 4 env PATH="$tmp/bin:$PATH" CASS_DATA_DIR="$tmp/parent" \
         CASS_DB_PATH="$tmp/parent.db" CLAUDE_CONFIG_DIR="$tmp/claude" CODEX_HOME="$tmp/codex" \
         "$0" --data-dir "$tmp/data" --sha256 "$digest"
@@ -199,6 +216,24 @@ SH
     run_arm mismatched-cwd 10 "$0" --data-dir "$tmp/new" --corpus "$tmp/corpus" \
         --cass "$tmp/bin/cass" --sha256 "$digest" --allow-version-drift --workspace "$tmp/ws"
     grep -q 'unexpected workspace in home/session.jsonl' "$err"
+    # A failed command may still leave well-formed JSON on stdout. Only the
+    # successful control may produce an index receipt.
+    for arm in failed-stats missing-messages failed-search success; do
+        case "$arm" in
+            failed-stats|missing-messages) rc=6 ;;
+            failed-search) rc=7 ;;
+            success) rc=0 ;;
+        esac
+        run_arm "$arm" "$rc" "$0" --data-dir "$tmp/$arm" --corpus "$tmp/corpus" \
+            --cass "$tmp/bin/cass" --sha256 "$digest" --allow-version-drift
+        if [ "$arm" = success ]; then
+            python3 -c 'import json, sys
+receipt = json.load(sys.stdin)
+sys.exit(0 if all(receipt[k] == 1 for k in ("sessions", "conversations", "messages", "hits")) else 1)' <"$err.out"
+        else
+            test ! -s "$err.out"
+        fi
+    done
     printf 'index_with_real_cass_self_test: %s/%s ok\n' "$arms" "$arms"
 }
 
@@ -311,8 +346,8 @@ fi
 
 # INGEST COUNTS ARE THE LOAD-BEARING ASSERTION. `index completed` with zero
 # conversations processed is the silent-zero this corpus is built to expose, so
-# read the counts rather than the exit code.
-STATS_JSON="$(run_cass stats --json 2>/dev/null)"
+# require both successful commands and usable counts.
+STATS_JSON="$(run_cass stats --json)" || fail "cass stats failed" 6
 CONVERSATIONS="$(printf '%s' "$STATS_JSON" | python3 -c 'import json,sys
 try: d=json.load(sys.stdin)
 except Exception: print(-1); raise SystemExit
@@ -331,13 +366,16 @@ print(t.get("messages", -1))' 2>/dev/null)"
 printf 'index_with_real_cass: indexed conversations=%s messages=%s\n' "$CONVERSATIONS" "$MESSAGES" >&2
 [ "$CONVERSATIONS" = "$EXPECTED_SESSIONS" ] \
     || fail "real cass indexed $CONVERSATIONS conversations, expected $EXPECTED_SESSIONS -- the corpus shapes are not being read" 6
+[ "${MESSAGES:-0}" -gt 0 ] 2>/dev/null \
+    || fail "cass stats did not report a positive message count" 6
 
 # And it must be RETRIEVABLE, not merely ingested. An index that accepts every
 # record and answers nothing is the other half of the same failure.
-HITS="$(run_cass search "$SMOKE_QUERY" --json 2>/dev/null | python3 -c 'import json,sys
+HITS="$(run_cass search "$SMOKE_QUERY" --json | python3 -c 'import json,sys
 try: d=json.load(sys.stdin)
 except Exception: print(0); raise SystemExit
-print(d.get("total_matches", d.get("count", len(d.get("hits") or []))))' 2>/dev/null)"
+print(d.get("total_matches", d.get("count", len(d.get("hits") or []))))' 2>/dev/null)" \
+    || fail "cass search failed" 7
 printf 'index_with_real_cass: smoke query %s -> hits=%s\n' "$SMOKE_QUERY" "$HITS" >&2
 [ "${HITS:-0}" -gt 0 ] 2>/dev/null \
     || fail "smoke query '$SMOKE_QUERY' returned $HITS hits from a populated index" 7
