@@ -303,6 +303,16 @@ fn inventory_migration(
             })?);
         }
         annotate_workspace_row_counts(source, &tables, &mut plan)?;
+        // Older sources can predate the native pack tables. Every target
+        // uses the current schema and must pass the same check before commit.
+        if !source.needs_migration().map_err(|_| {
+            storage_error(
+                "Cannot verify the source schema before shard fan-out.".to_owned(),
+                None,
+            )
+        })? {
+            check_migration_references(source, "source")?;
+        }
         // Apply checks the rollback image under the preservation lock.
         if requested.is_none() && shard::inspect_rollback_image(&plan).is_err() {
             plan.blockers.push(shard::ShardFanoutDegradation::new(
@@ -573,7 +583,63 @@ fn annotate_workspace_row_counts(
         workspace.planned_row_count = Some(counts.values().copied().sum());
         workspace.row_counts_by_table = counts;
     }
+    // Counting and copying use the same predicate. A link across workspaces
+    // can therefore vanish from every shard and still match every plan.
+    // Compare independently with the unfiltered source for rows that must
+    // belong to exactly one shard. Global and shared rows are excluded.
+    for table in [
+        "memories",
+        "memory_links",
+        "memory_tags",
+        "memory_seals",
+        "memory_anchors",
+        "memory_code_anchor_sources",
+        "memory_sentinel_specs",
+        "memory_sentinel_results",
+        "procedural_rules",
+        "rule_source_memories",
+        "rule_tags",
+        "sessions",
+        "evidence_spans",
+        "pack_records",
+        "pack_items",
+        "pack_omissions",
+        "pack_rule_items",
+        "pack_evidence_items",
+    ] {
+        if !source_tables.contains(table) {
+            continue;
+        }
+        let total = source
+            .count_table_rows(table)
+            .map_err(|_| storage_error(format!("Cannot count source rows in {table}."), None))?;
+        let assigned: i128 = plan
+            .workspaces
+            .iter()
+            .filter_map(|workspace| workspace.row_counts_by_table.get(table))
+            .map(|count| i128::from(*count))
+            .sum();
+        if assigned != i128::from(total) {
+            return Err(storage_error(
+                format!("Shard fan-out assigned {assigned} of {total} source rows in {table}."),
+                Some("Inspect missing or cross-workspace references before retrying.".to_owned()),
+            ));
+        }
+    }
     Ok(())
+}
+
+fn check_migration_references(db: &DbConnection, role: &str) -> Result<(), DomainError> {
+    if db
+        .check_reference_integrity()
+        .is_ok_and(|report| report.is_clean())
+    {
+        return Ok(());
+    }
+    Err(storage_error(
+        format!("Cannot verify {role} links and pack references before shard fan-out completes."),
+        Some("Preserve the database and inspect references with `ee doctor --json`.".to_owned()),
+    ))
 }
 
 fn destination_exists(path: &Path) -> Result<bool, DomainError> {
@@ -1514,7 +1580,8 @@ fn verify_source_audit(source: &DbConnection) -> Result<(), DomainError> {
                 return Err(invalid());
             }
             let entry = super::stored_audit_from_row(row).map_err(|_| invalid())?;
-            if entry.prev_row_hash != previous
+            if chrono::DateTime::parse_from_rfc3339(&entry.timestamp).is_err()
+                || entry.prev_row_hash != previous
                 || entry
                     .workspace_id
                     .as_deref()
@@ -1554,31 +1621,24 @@ fn copy_rechained_audit_log_for_workspace(
         return Ok(());
     }
 
-    let migration_audit_id = migration_audit_id(&workspace.workspace_id);
-    let mut prev_row_hash = Some(insert_migration_audit_event(
-        target,
-        plan,
-        workspace,
-        shard_id,
-        &migration_audit_id,
-    )?);
-
-    if !source_tables.contains("audit_log") {
-        return Ok(());
+    let mut entries = vec![migration_audit_event(plan, workspace, shard_id)];
+    if source_tables.contains("audit_log") {
+        let columns = table_columns_db(target, "audit_log", Some("source"))?;
+        if columns.iter().any(|column| column == "workspace_id") {
+            let sql = format!(
+                "SELECT {} FROM {} AS row WHERE row.\"workspace_id\" = ?1",
+                audit_source_projection(&columns),
+                table_ref(Some("source"), "audit_log"),
+            );
+            for row in target.query(&sql, &[Value::Text(workspace.workspace_id.clone())])? {
+                entries.push(super::stored_audit_from_row(&row)?);
+            }
+        }
     }
 
-    let source_columns = table_columns_db(target, "audit_log", Some("source"))?;
-    if !source_columns.iter().any(|column| column == "workspace_id") {
-        return Ok(());
-    }
-
-    let sql = format!(
-        "SELECT {} FROM {} AS row WHERE row.\"workspace_id\" = ?1 ORDER BY row.\"timestamp\" ASC, row.\"id\" ASC",
-        audit_source_projection(&source_columns),
-        table_ref(Some("source"), "audit_log"),
-    );
-    for row in target.query(&sql, &[Value::Text(workspace.workspace_id.clone())])? {
-        let mut entry = super::stored_audit_from_row(&row)?;
+    sort_shard_audit(&mut entries);
+    let mut prev_row_hash = None;
+    for mut entry in entries {
         entry.prev_row_hash = prev_row_hash;
         prev_row_hash = Some(target.insert_prepared_audit_entry(&entry)?);
     }
@@ -1586,13 +1646,17 @@ fn copy_rechained_audit_log_for_workspace(
     Ok(())
 }
 
-fn insert_migration_audit_event(
-    target: &DbConnection,
+// Match audit verify within a single workspace. The synthetic event can
+// tie with or follow real history, even at the Unix epoch.
+fn sort_shard_audit(entries: &mut [StoredAuditEntry]) {
+    entries.sort_unstable_by(|a, b| (&a.timestamp, &a.id).cmp(&(&b.timestamp, &b.id)));
+}
+
+fn migration_audit_event(
     plan: &ShardFanoutMigrationPlan,
     workspace: &ShardFanoutMigrationWorkspacePlan,
     shard_id: &str,
-    audit_id: &str,
-) -> crate::db::Result<String> {
+) -> StoredAuditEntry {
     let details = serde_json::json!({
         "schema": SHARD_FANOUT_MIGRATION_AUDIT_SCHEMA_V1,
         "workspace_id": workspace.workspace_id.clone(),
@@ -1614,8 +1678,8 @@ fn insert_migration_audit_event(
         "recovery": [],
         "message": "Shard fan-out migration copied workspace rows and preserved source database."
     });
-    let entry = StoredAuditEntry {
-        id: audit_id.to_owned(),
+    StoredAuditEntry {
+        id: migration_audit_id(&workspace.workspace_id),
         workspace_id: Some(workspace.workspace_id.clone()),
         timestamp: MIGRATION_AUDIT_TIMESTAMP.to_owned(),
         actor: Some(MIGRATION_ACTOR.to_owned()),
@@ -1629,8 +1693,7 @@ fn insert_migration_audit_event(
         after_hash: None,
         prev_row_hash: None,
         this_row_hash: None,
-    };
-    target.insert_prepared_audit_entry(&entry)
+    }
 }
 
 fn write_catalog_row(
@@ -1694,6 +1757,7 @@ fn verify_shard_inventory(
             None,
         ));
     }
+    check_migration_references(target, "shard")?;
     if let Some(expected) = policies {
         let actual = target.list_curation_ttl_policies().map_err(|error| {
             storage_error(
@@ -1712,16 +1776,10 @@ fn verify_shard_inventory(
         .list_audit_entries(None, None)
         .map_err(|error| storage_error(format!("Cannot verify shard audit log: {error}"), None))?;
     let event = migration_audit_id(id);
-    entries.sort_by(|left, right| {
-        (left.id != event, &left.timestamp, &left.id).cmp(&(
-            right.id != event,
-            &right.timestamp,
-            &right.id,
-        ))
-    });
+    sort_shard_audit(&mut entries);
     if !entries
-        .first()
-        .is_some_and(|row| row.id == event && row.action == MIGRATION_AUDIT_ACTION)
+        .iter()
+        .any(|row| row.id == event && row.action == MIGRATION_AUDIT_ACTION)
     {
         return Err(storage_error(
             format!("Missing migration event for {id}."),
@@ -1731,6 +1789,7 @@ fn verify_shard_inventory(
     let mut previous = None;
     for row in &entries {
         if row.workspace_id.as_ref() != Some(id)
+            || chrono::DateTime::parse_from_rfc3339(&row.timestamp).is_err()
             || row.prev_row_hash.as_ref() != previous
             || row.this_row_hash.as_deref() != Some(compute_audit_row_hash(row).as_str())
         {
@@ -2463,17 +2522,58 @@ mod tests {
     #[test]
     fn fanout_refuses_invalid_source_history_even_with_a_fresh_layout()
     -> Result<(), Box<dyn std::error::Error>> {
+        assert_source_refused(
+            &format!(
+                "INSERT INTO audit_log (id, workspace_id, timestamp, action, details, this_row_hash) \
+                 VALUES ('audit_cccccccccccccccccccccccccc', '{WSP_B}', '2026-01-02T00:00:00Z', \
+                 'memory.update', 'PRIVATE_AUDIT_CANARY', '{HASH_A}')"
+            ),
+            "source audit log",
+        )
+    }
+
+    #[test]
+    fn fanout_refuses_unassigned_links_and_miscounted_packs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_source_refused(
+            &format!(
+                "INSERT INTO memory_links (id, src_memory_id, dst_memory_id, relation, created_at) \
+                 VALUES ('link_cccccccccccccccccccccccccc', '{MEM_A}', '{MEM_B}', 'related', '2026-01-02T00:00:00Z')"
+            ),
+            "assigned 0 of 1 source rows in memory_links",
+        )?;
+        assert_source_refused(
+            &format!(
+                "INSERT INTO rule_source_memories (rule_id, memory_id) \
+                 SELECT id, '{MEM_B}' FROM procedural_rules WHERE workspace_id = '{WSP_A}'"
+            ),
+            "assigned 0 of 1 source rows in rule_source_memories",
+        )?;
+        // Same rank as the mirrored evidence selection, different entity.
+        // All rows have an owner, but the pack now has three selections.
+        assert_source_refused(
+            &format!(
+                "INSERT INTO pack_rule_items (pack_id, rule_id, entity_revision, rank, section, \
+                 estimated_tokens, relevance, utility, why, provenance_json, trust_class) \
+                 SELECT '{PACK_B}', id, '{HASH_B}', 2, 'procedural_rules', 5, 1, 1, \
+                 'PRIVATE_AUDIT_CANARY', '{{}}', 'human_explicit' FROM procedural_rules WHERE workspace_id = '{WSP_B}'"
+            ),
+            "source links and pack references",
+        )
+    }
+
+    fn assert_source_refused(
+        corruption: &str,
+        reason: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let path = root.join("ee.db");
         let source = DbConnection::open_file(&path)?;
         apply_schema_migrations_deterministically(&source)?;
         seed_two_workspace_source(&source)?;
-        source.execute_raw(&format!(
-            "INSERT INTO audit_log (id, workspace_id, timestamp, action, details, this_row_hash) \
-             VALUES ('audit_cccccccccccccccccccccccccc', '{WSP_B}', '2026-01-02T00:00:00Z', \
-             'memory.update', 'PRIVATE_AUDIT_CANARY', '{HASH_A}')"
-        ))?;
+        assert!(source.check_reference_integrity()?.is_clean());
+        source.execute_raw(corruption)?;
         source.wal_checkpoint(WalCheckpointMode::Truncate)?;
         drop(source);
 
@@ -2481,7 +2581,7 @@ mod tests {
         let destination = root.join("copies");
         let shards = destination.join("shards");
         let preview = plan_shard_fanout_migration_from_database(path.clone(), Some(shards.clone()))
-            .expect_err("a new shard chain would conceal the invalid source hash");
+            .expect_err("invalid source inventory must block the preview");
         // The public layout-only planner can supply the correct file digest
         // without examining any rows. Apply must check the source itself.
         let layout = shard::plan_shard_fanout_migration(ShardFanoutMigrationPlanInput {
@@ -2499,7 +2599,7 @@ mod tests {
         let apply = apply_shard_fanout_migration(&layout).expect_err("layout bypass");
         for error in [preview, apply] {
             let message = error.to_string();
-            assert!(message.contains("source audit log"), "{message}");
+            assert!(message.contains(reason), "{message}");
             assert!(!message.contains("PRIVATE_AUDIT_CANARY"));
         }
         assert_eq!(blake3_file_hash(&path)?, before);
@@ -2562,6 +2662,20 @@ mod tests {
     }
 
     #[test]
+    fn source_audit_rejects_unreadable_legacy_timestamps() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let source = DbConnection::open_memory()?;
+        source.execute_raw(&format!(
+            "CREATE TABLE audit_log (id TEXT PRIMARY KEY, workspace_id TEXT, timestamp TEXT, action TEXT);
+             INSERT INTO audit_log VALUES ('legacy', '{WSP_A}', 'PRIVATE_TIMESTAMP', 'memory.create')"
+        ))?;
+        let error =
+            verify_source_audit(&source).expect_err("audit verify must parse each timestamp");
+        assert!(!error.to_string().contains("PRIVATE_TIMESTAMP"));
+        Ok(())
+    }
+
+    #[test]
     fn shard_copy_reads_preserved_content_after_live_source_changes() -> TestResult {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let path = temp.path().join("ee.db");
@@ -2571,6 +2685,13 @@ mod tests {
             .with_transaction(|| source.restore_curation_ttl_policies(&[]))
             .map_err(|error| error.to_string())?;
         seed_two_workspace_source(&source)?;
+        source
+            .execute_raw(&format!(
+                "INSERT INTO audit_log (id, workspace_id, timestamp, action) VALUES \
+                 ('audit_00000000000000000000000000', '{WSP_A}', '1969-12-31T23:59:59Z', 'memory.create'), \
+                 ('audit_00000000000000000000000001', '{WSP_A}', '{MIGRATION_AUDIT_TIMESTAMP}', 'memory.update')"
+            ))
+            .map_err(|error| error.to_string())?;
         let audit_id = "audit_cccccccccccccccccccccccccc";
         source
             .insert_audit_with_mutation_kind(
@@ -2639,6 +2760,20 @@ mod tests {
         )
         .map_err(|error| error.to_string())?;
         assert_eq!(scalar_count(&target, &later)?, 0);
+        let verification = crate::core::audit::verify_sharded_audit(
+            &crate::core::audit::ShardedAuditVerifyOptions {
+                shards: vec![crate::core::audit::AuditShardEntries {
+                    shard_id: workspace.shard_id.clone().ok_or("missing shard ID")?,
+                    entries: target
+                        .list_audit_entries(None, None)
+                        .map_err(|e| e.to_string())?,
+                }],
+                ..Default::default()
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(verification.rows, 5);
+        assert!(verification.integrity_ok, "{:?}", verification.issues);
         let copied = target
             .get_audit(audit_id)
             .map_err(|error| error.to_string())?

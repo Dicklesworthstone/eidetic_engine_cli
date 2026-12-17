@@ -2306,6 +2306,9 @@ impl DbConnection {
             });
         }
 
+        // The writer stores native rules and evidence separately. Historical
+        // packs can also project them into pack_items. Only collapse a mirror
+        // when both rank and the typed entity ID agree within the same pack.
         let pack_item_count_mismatches = self.query_for(
             DbOperation::Query,
             "SELECT pr.id, pr.item_count, COALESCE(pi.actual_count, 0)
@@ -2313,9 +2316,12 @@ impl DbConnection {
              LEFT JOIN (
                 SELECT pack_id, COUNT(*) AS actual_count
                 FROM (
-                    SELECT pack_id FROM pack_items
-                    UNION ALL
-                    SELECT pack_id FROM pack_evidence_items
+                    SELECT pack_id, rank, COALESCE(memory_id, rule_id, evidence_span_id) AS entity_id
+                    FROM pack_items
+                    UNION
+                    SELECT pack_id, rank, rule_id FROM pack_rule_items
+                    UNION
+                    SELECT pack_id, rank, evidence_id FROM pack_evidence_items
                 ) selected_items
                 GROUP BY pack_id
              ) pi ON pi.pack_id = pr.id
@@ -74691,6 +74697,10 @@ UPDATE memories
             None,
         )?;
 
+        ensure(
+            connection.check_reference_integrity()?.is_clean(),
+            "native memory, rule and evidence selections all count toward item_count",
+        )?;
         let original = connection.get_pack_history_for_recovery(pack_id)?;
         let original_parsed = super::parse_stored_pack_ledger(&original.record);
         let original_ledger = original_parsed
