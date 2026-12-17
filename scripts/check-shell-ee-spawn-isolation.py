@@ -78,8 +78,8 @@ CASE_HEADER = rf"""case\s+{CASE_PATTERN}\s+in"""
 # before recognizing a command boundary. "prep 2>&1 &" still runs in a child.
 CALL_TOKEN = re.compile(
     rf"""(?:^|(?<=;)|(?<=;&))\s*(?:(?P<header>{CASE_HEADER})\s+)?(?P<label>{CASE_LABEL})|"""
-    r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.|(?<!\S)\#.*|\$\([^()]*\)|\[\[.*?\]\]|\(\(.*?\)\)|"""
-    r"""[<>]&|&>>?|(?P<operator>&&|\|\||;;&|;&|;;|[;&|]|$)"""
+    r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.|(?<!\S)\#.*|[$<>]\([^()]*\)|\[\[.*?\]\]|\(\(.*?\)\)|"""
+    r"""`(?:[^`\\]|\\.)*`|[<>]&|&>>?|>\||(?P<operator>&&|\|\||;;&|;&|;;|[;&|]|$)"""
 )
 # One assignment can contain quoted spaces, escaped separators or an empty
 # value. Read the whole word so NOTE="example HOME=here" never sets HOME.
@@ -87,13 +87,20 @@ ASSIGNMENT = re.compile(r"""([A-Za-z_]\w*)(\+?)=((?:[^\s'"\\;&|]|\\.|'[^']*'|"(?
 # Match complete words here. Only env interprets them as options or
 # assignments, after shell quote removal (even in the middle of a name).
 SHELL_WORD = re.compile(
-    r"""(?!#)(?:[^\s'"\\;&|()<>]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+(?=[\s;&|)<>]|$)\s*"""
+    r"""(?!#)(?:[^\s'"`\\;&|()<>]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+(?=[\s`;&|)<>]|$)\s*"""
+)
+# Redirections are removed by the shell before env sees argv. A descriptor
+# must be a separate token adjacent to the operator (ee2>log runs ee2).
+# Consume quoted and escaped characters first so literal operators survive.
+REDIRECTION = re.compile(
+    r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.|"""
+    rf"""(?P<redirect>(?:(?<!\S)[0-9]+)?(?:&>>?|>[>&|]?|<<<|<<-?|<[>&]?)\s*{SHELL_WORD.pattern})"""
 )
 ENV_OPTION = re.compile(r"-(i*)([uCS])(.*)|--(unset|chdir|split-string)(?:=(.*))?")
 # In env -S a bare \_ separates arguments. Leave quoted text and escaped
 # backslashes intact so they cannot introduce another option or command.
 ENV_SPLIT_TOKEN = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.""")
-ENV_SUBSTITUTION = re.compile(r"\$\([^()]*\)|`(?:[^`\\]|\\.)*`")
+ENV_SUBSTITUTION = re.compile(r"[$<>]\([^()]*\)|`(?:[^`\\]|\\.)*`")
 ENV_EXPANSION = re.compile(r"""\\.|'[^']*'|"(?:[^"\\]|\\.)*"|\$|\{(?=[^,}]*,[^}]*\})""")
 STANDALONE = re.compile(
     rf"(?P<export>export\s+)?(?P<assignments>{ASSIGNMENT.pattern}(?:\s+{ASSIGNMENT.pattern})*)(?:\s+#.*)?"
@@ -151,13 +158,17 @@ def env_assignment_may_split(word: str) -> bool:
     return False
 
 
+def without_redirections(line: str) -> str:
+    return REDIRECTION.sub(lambda m: " " if m["redirect"] else m[0], line)
+
+
 def command_starts(line: str) -> Iterator[int]:
     """Include substitutions inside double quotes, ignoring literal examples."""
     yield 0
     quote = ""
-    parents: list[str] = []
+    parents: list[tuple[str, str]] = []
     escaped = -1
-    for token in re.finditer(r"""[\\'"]|\$\(|[()#;&|]""", line):
+    for token in re.finditer(r"""[\\'"`]|[$<>]\(|[<>]&|&>>?|>\||[()#;&|]""", line):
         char = token[0]
         if token.start() == escaped:
             continue
@@ -166,8 +177,10 @@ def command_starts(line: str) -> Iterator[int]:
                 quote = ""
         elif char == "\\":
             escaped = token.end()
-        elif char == "$(":
-            parents.append(quote)
+        elif char == "`" and parents and parents[-1][0] == "`":
+            _, quote = parents.pop()
+        elif char in ("$(", "`") or (not quote and char in ("<(", ">(")):
+            parents.append(("`" if char == "`" else ")", quote))
             quote = ""
             yield token.end()
         elif quote:
@@ -178,19 +191,23 @@ def command_starts(line: str) -> Iterator[int]:
         elif char == "#" and (not token.start() or line[token.start() - 1] in " \t(;&|"):
             break
         elif char == "(":
-            parents.append(quote)
-        elif char == ")" and parents:
-            quote = parents.pop()
+            parents.append((")", quote))
+        elif char == ")" and parents and parents[-1][0] == ")":
+            _, quote = parents.pop()
         elif char in (";", "&", "|"):
             yield token.end()
 
 
-def launches(line: str) -> Iterator[tuple[set[str], set[str], set[str], bool, bool]]:
+def launches(
+    line: str, *, skip_outer: bool = False,
+) -> Iterator[tuple[set[str], set[str], set[str], bool, bool]]:
     """Yield shell and env assignments, unsets, clear flag and unknown env changes."""
     for start in command_starts(line):
+        if skip_outer and start == 0:
+            continue
         # Hide substitutions before reading assignments. In out=$(HOME=x ee)
         # the inner assignment belongs to ee, and out is never its prefix.
-        command = ENV_SUBSTITUTION.sub("$dynamic", line[start:])
+        command = without_redirections(ENV_SUBSTITUTION.sub("$dynamic", line[start:]))
         spawn = COMMAND_PREFIX.match(command)
         if not spawn:
             continue
@@ -360,6 +377,10 @@ def check_commands(
     enqueue(commands, ancestors)
     while pending:
         line, callers, scope = pending.pop()
+        # Also see redirected builtins and helpers such as 2>log unset HOME.
+        # Keep substitutions visible until their inner launches are checked.
+        if not ENV_SUBSTITUTION.search(line):
+            line = without_redirections(line).strip()
         if not line or line.startswith("#"):
             continue
         # In "if test_a | test_b", only the tests run in children. The
@@ -436,10 +457,26 @@ def check_commands(
             if child == "unisolated":
                 return child
             dispatched |= child == "isolated"
-        # Substitutions in a setup argument execute before the helper.
-        spawns = list(launches(line))
-        if spawns and "$(" in line and not ROOTS <= trusted:
-            return "unisolated"
+        # Shell expansions run before setup, assignments and function calls.
+        # Follow local wrappers through their bodies below, but still check
+        # every substitution in their arguments against the caller's roots.
+        local_call = word in functions and word not in callers
+        for assigned, restored, removed, clear, dynamic in launches(line, skip_outer=local_call):
+            dispatched = True
+            if dynamic:
+                overrides.add("env")
+            if not ROOTS <= trusted or (clear and not ROOTS <= restored):
+                return "unisolated"
+            if (removed & ROOTS) - restored:
+                return "unisolated"
+            # env unsets names after shell prefix assignments, then applies
+            # its own assignments before the child starts.
+            redirects = REDIRECTS - trusted - removed
+            if "XDG_RUNTIME_DIR" in removed:
+                redirects.add("XDG_RUNTIME_DIR")
+            # Per-command roots may be intentional fixtures, but prior
+            # exports alone cannot establish where the child reads.
+            overrides.update(redirects, ((assigned - removed) | restored) & (ROOTS | REDIRECTS))
         if source := SOURCE.fullmatch(line):
             path = source[1]
             for library, helpers in SETUP.items():
@@ -461,7 +498,7 @@ def check_commands(
                         trusted.discard(saved)
             trusted.update(ROOTS, REDIRECTS)
             continue
-        if word in functions and word not in callers:
+        if local_call:
             enqueue(functions[word], (*callers, word))
             continue
         if match := STANDALONE.fullmatch(line):
@@ -494,22 +531,6 @@ def check_commands(
                     trusted.add(name)
                 elif word != "export" or unexport or "=" in arg or name in REDIRECTS:
                     trusted.discard(name)
-        for assigned, restored, removed, clear, dynamic in spawns:
-            dispatched = True
-            if dynamic:
-                overrides.add("env")
-            if not ROOTS <= trusted or (clear and not ROOTS <= restored):
-                return "unisolated"
-            if (removed & ROOTS) - restored:
-                return "unisolated"
-            # env unsets names after shell prefix assignments, then applies
-            # its own assignments before the child starts.
-            redirects = REDIRECTS - trusted - removed
-            if "XDG_RUNTIME_DIR" in removed:
-                redirects.add("XDG_RUNTIME_DIR")
-            # Per-command roots may be intentional fixtures, but prior
-            # exports alone cannot establish where the child reads.
-            overrides.update(redirects, ((assigned - removed) | restored) & (ROOTS | REDIRECTS))
         if word == "end_temp_workspace" and "with_temp_workspace" in loaded and word not in functions:
             # Teardown runs after substitutions in its arguments. It unsets
             # both selectors and restores the first saved roots.
@@ -914,6 +935,11 @@ def self_test() -> int:
         '"/tmp/a=b/ee" status',
         r'./e\e status',
         'result=$("$ROOT"/"ee" status)',
+        'result=`"$ROOT"/ee`',
+        'printf "%s" "`./ee status`"',
+        '2>errors ./ee status',
+        'command 3>&2 -- ./ee status',
+        'env -u 2>errors OTHER ./ee status',
         'ee_global capabilities --json',
         'ee_in_workspace "$workspace" status',
         "result=$(/usr/local/bin/ee)",
@@ -938,6 +964,15 @@ def self_test() -> int:
         'env NOTE="$root"/"ee" echo sample',
         'env "DIR=/a=b/ee" echo sample',
         'env -C"$ROOT"/"ee" echo sample',
+        'echo ok 2>./ee',
+        'env -u HOME > "$root"/ee echo ok',
+        'env -u HOME ./ee2>log',
+        'env -u HOME "2>log" ./ee',
+        'echo "2>&1 env -u HOME ./ee"',
+        'echo "<(env -u HOME ./ee)"',
+        "echo '>(env -u HOME ./ee)'",
+        "echo '`env -u HOME ./ee`'",
+        r'echo \`env -u HOME ./ee\`',
     ):
         arm(f"path outside command position {command!r}", not spawns_ee(command))
     for command in (
@@ -947,6 +982,22 @@ def self_test() -> int:
         'env -u HOME ./e"e">output',
         'result="$(env -u HOME "$(pwd)"/"ee" status)"',
         'echo "$(printf ok; env -u HOME ./ee status)"',
+        '2>/dev/null env -u HOME "$root"/ee status',
+        'env -u HOME 2>&1 ./ee',
+        'env -u HOME &>>"file name" ./ee',
+        'env -u HOME 3<>input ./ee',
+        'env -u HOME >|output ./ee',
+        'cat <(env -u HOME ./ee)',
+        './ee > >(env -u HOME ./ee)',
+        'env -u HOME 2> >(cat) ./ee',
+        'env -u 2>errors HOME ./ee',
+        'env 2>&1 -u HOME ./ee',
+        'result=`env -u HOME ./ee`',
+        'echo "`env -u HOME ./ee status`"',
+        '2>errors unset HOME\n./ee',
+        'ee_isolate_data_dirs "$(env -u HOME ./ee)"',
+        'ee_isolate_data_dirs "$root" 2> >(env -u HOME ./ee)',
+        'run_ee() { ./ee status; }\nrun_ee "$(env -u HOME ./ee)"',
         r"echo '\' && env -u HOME ./ee status",
         "env -S 'env -u HOME ./ee status'",
         "env -i ./target/release/ee status",
