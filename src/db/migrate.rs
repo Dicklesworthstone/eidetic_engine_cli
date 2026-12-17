@@ -647,16 +647,35 @@ fn annotate_workspace_row_counts(
 }
 
 fn check_migration_references(db: &DbConnection, role: &str) -> Result<(), DomainError> {
-    if db
-        .check_reference_integrity()
-        .is_ok_and(|report| report.is_clean())
-    {
-        return Ok(());
+    let refusal = |reason: &str| {
+        storage_error(
+            format!(
+                "Cannot verify {role} links and pack references before shard fan-out completes. {reason}"
+            ),
+            Some(format!(
+                "Preserve the {role} database. Run `ee diag integrity --database PATH --json` with PATH set to the {role} file."
+            )),
+        )
+    };
+    // Ownership joins can only check parents that exist. A dangling
+    // native reference still counts as a row assigned to its pack's shard.
+    let keys = db
+        .check_foreign_keys()
+        .map_err(|_| refusal("The foreign key check could not run."))?;
+    if !keys.passed {
+        return Err(refusal("The foreign key check found missing references."));
     }
-    Err(storage_error(
-        format!("Cannot verify {role} links and pack references before shard fan-out completes."),
-        Some("Preserve the database and inspect references with `ee doctor --json`.".to_owned()),
-    ))
+    let report = db
+        .check_reference_integrity()
+        .map_err(|_| refusal("The logical reference check could not run."))?;
+    if let Some(issue) = report.issues.first() {
+        // Only expose the stable code, never a stored ID, raw row or SQL error.
+        return Err(refusal(&format!(
+            "The logical reference check reported {}.",
+            issue.code.as_str()
+        )));
+    }
+    Ok(())
 }
 
 fn destination_exists(path: &Path) -> Result<bool, DomainError> {
@@ -2602,7 +2621,20 @@ mod tests {
                      'PRIVATE_AUDIT_CANARY', '{{}}', 'human_explicit' FROM procedural_rules WHERE workspace_id = '{WSP_A}';
                  UPDATE pack_records SET workspace_id = '{WSP_B}' WHERE id = '{pack}'"
             ),
-            "source links and pack references",
+            "cross_workspace_pack_item",
+        )
+    }
+
+    #[test]
+    fn fanout_refuses_orphaned_omission_before_copying() -> Result<(), Box<dyn std::error::Error>> {
+        // Imported history can contain a missing rule despite correct counts.
+        // Damage only the test fixture, leaving no replacement rule behind.
+        assert_source_refused(
+            "PRAGMA foreign_keys = OFF;
+             DROP TRIGGER pack_omissions_native_workspace_update;
+             UPDATE pack_omissions SET rule_id = 'rule_cccccccccccccccccccccccccc';
+             PRAGMA foreign_keys = ON",
+            "foreign key check found missing references",
         )
     }
 
@@ -2660,7 +2692,10 @@ mod tests {
                 }
             );
         }
-        assert!(check_migration_references(&db, "shard").is_err());
+        let error = check_migration_references(&db, "shard").expect_err("damaged shard");
+        let repair = error.repair().ok_or("missing recovery guidance")?;
+        assert!(repair.contains("ee diag integrity --database PATH --json"));
+        assert!(repair.contains("shard file"));
         Ok(())
     }
 
@@ -2733,6 +2768,11 @@ mod tests {
             let message = error.to_string();
             assert!(message.contains(reason), "{message}");
             assert!(!message.contains("PRIVATE_AUDIT_CANARY"));
+            if message.contains("source links and pack references") {
+                let repair = error.repair().ok_or("missing recovery guidance")?;
+                assert!(repair.contains("ee diag integrity --database PATH --json"));
+                assert!(repair.contains("source file"));
+            }
         }
         assert_eq!(blake3_file_hash(&path)?, before);
         assert!(!layout.preserved_source_database_path.exists());
