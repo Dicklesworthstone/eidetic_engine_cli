@@ -148,10 +148,11 @@ use crate::core::focus::{
     clear_focus, explain_focus, remove_focus, set_focus, show_focus,
 };
 use crate::core::handoff::{
-    CapsuleProfile, CreateOptions as HandoffCreateOptions, InspectOptions as HandoffInspectOptions,
-    PreviewOptions as HandoffPreviewOptions, ResumeOptions as HandoffResumeOptions,
-    RotateKeyOptions as HandoffRotateKeyOptions, create_handoff, inspect_handoff, preview_handoff,
-    resume_handoff, rotate_handoff_key,
+    CapsuleProfile, CreateOptions as HandoffCreateOptions, HandoffScopeBinding,
+    InspectOptions as HandoffInspectOptions, PreviewOptions as HandoffPreviewOptions,
+    ResumeOptions as HandoffResumeOptions, RotateKeyOptions as HandoffRotateKeyOptions,
+    create_handoff, create_handoff_scoped, inspect_handoff, preview_handoff,
+    preview_handoff_scoped, resume_handoff, resume_handoff_scoped, rotate_handoff_key,
 };
 use crate::core::health::{
     HealthReport, HealthScorecardOptions, HealthScorecardReport, StructuralHealthReport,
@@ -6534,6 +6535,164 @@ pub struct HandoffCompletionAuditArgs {
     pub evidence_json: Option<PathBuf>,
 }
 
+/// Explicit caller-supplied evidence scope arguments shared by `ee resume`
+/// and `ee handoff preview|create|resume`.
+#[derive(Clone, Debug, Default, Eq, clap::Args, PartialEq)]
+pub struct EvidenceScopeCliArgs {
+    /// Run in embedded mode (forbids adjacent-store discovery, ancestor crawling,
+    /// ambient registry reads, latest-capsule scans, and ambient coordination probes).
+    #[arg(long, action = ArgAction::SetTrue)]
+    pub embedded: bool,
+
+    /// Disable implicit adjacent-store expansion and ambient coordination probes.
+    #[arg(long = "no-implicit-expansion", action = ArgAction::SetTrue)]
+    pub no_implicit_expansion: bool,
+
+    /// Explicit caller-supplied workspace ID (wsp_...) that must match the addressed workspace.
+    #[arg(long = "scope-workspace-id", value_name = "WORKSPACE_ID")]
+    pub scope_workspace_id: Option<String>,
+
+    /// Explicit expected git branch or ref name bound to the evidence scope.
+    #[arg(long = "scope-branch", value_name = "BRANCH")]
+    pub scope_branch: Option<String>,
+
+    /// Explicit expected workspace storage generation bound to the evidence scope.
+    #[arg(long = "scope-generation", value_name = "GENERATION")]
+    pub scope_generation: Option<u64>,
+
+    /// Explicit calling principal / actor identity bound to the evidence scope.
+    #[arg(long = "scope-principal", value_name = "PRINCIPAL")]
+    pub scope_principal: Option<String>,
+
+    /// Explicitly authorized source kinds (repeatable: memories, transcripts, task_frames, focus, handoff_capsule, coordination_summaries).
+    #[arg(long = "scope-source", value_name = "KIND")]
+    pub scope_sources: Vec<String>,
+
+    /// Explicitly authorized session IDs or session-* tags (repeatable).
+    #[arg(long = "scope-session", value_name = "SESSION_ID")]
+    pub scope_sessions: Vec<String>,
+
+    /// Explicit frozen clock / upper time cut (RFC 3339).
+    #[arg(long = "scope-as-of", value_name = "RFC3339")]
+    pub scope_as_of: Option<String>,
+
+    /// Optional inclusive lower time cut (RFC 3339).
+    #[arg(long = "scope-not-before", value_name = "RFC3339")]
+    pub scope_not_before: Option<String>,
+}
+
+impl EvidenceScopeCliArgs {
+    fn is_requested(&self) -> bool {
+        self.embedded
+            || self.no_implicit_expansion
+            || self.scope_workspace_id.is_some()
+            || self.scope_branch.is_some()
+            || self.scope_generation.is_some()
+            || self.scope_principal.is_some()
+            || !self.scope_sources.is_empty()
+            || !self.scope_sessions.is_empty()
+            || self.scope_as_of.is_some()
+            || self.scope_not_before.is_some()
+    }
+
+    fn build_scope(
+        &self,
+        workspace: &Path,
+        database_path: &Path,
+        default_handoff: bool,
+    ) -> Result<crate::core::evidence_scope::EvidenceScope, DomainError> {
+        use crate::core::evidence_scope::{
+            AuthorizedSourceKind, AuthorizedSources, EvidenceScope, EvidenceTimeCut,
+            parse_rfc3339_utc, read_local_git_branch_no_crawl,
+        };
+        use std::str::FromStr as _;
+
+        let canonical_workspace =
+            crate::config::workspace::canonical_workspace_root_or_lexical(workspace);
+        let workspace_id = match self.scope_workspace_id.as_deref() {
+            Some(id) => id.trim().to_owned(),
+            None => crate::core::workspace::stable_workspace_id(&canonical_workspace),
+        };
+        let branch = match self.scope_branch.as_deref() {
+            Some(branch) => Some(branch.trim().to_owned()),
+            None if self.scope_generation.is_none() => {
+                read_local_git_branch_no_crawl(&canonical_workspace)
+            }
+            None => None,
+        };
+        let principal = match self.scope_principal.as_deref() {
+            Some(principal) => principal.trim().to_owned(),
+            None => {
+                return Err(DomainError::Usage {
+                    message: "Strict scoped mode requires --scope-principal <PRINCIPAL>."
+                        .to_owned(),
+                    repair: Some(
+                        "Pass --scope-principal <id> together with --scope-branch or --scope-generation."
+                            .to_owned(),
+                    ),
+                });
+            }
+        };
+        let as_of = match self.scope_as_of.as_deref() {
+            Some(raw) => parse_rfc3339_utc(raw).ok_or_else(|| DomainError::Usage {
+                message: format!("Invalid RFC 3339 timestamp for --scope-as-of: `{raw}`."),
+                repair: Some("Use an RFC 3339 timestamp such as 2026-10-15T12:00:00Z.".to_owned()),
+            })?,
+            None => chrono::Utc::now(),
+        };
+        let not_before = match self.scope_not_before.as_deref() {
+            Some(raw) => Some(parse_rfc3339_utc(raw).ok_or_else(|| DomainError::Usage {
+                message: format!("Invalid RFC 3339 timestamp for --scope-not-before: `{raw}`."),
+                repair: Some("Use an RFC 3339 timestamp such as 2026-10-15T00:00:00Z.".to_owned()),
+            })?),
+            None => None,
+        };
+        let time_cut = match not_before {
+            Some(nb) => EvidenceTimeCut::window(nb, as_of),
+            None => EvidenceTimeCut::at(as_of),
+        };
+        let mut sources = if self.scope_sources.is_empty() {
+            if default_handoff {
+                AuthorizedSources::local_handoff()
+            } else {
+                AuthorizedSources::local_resume()
+            }
+        } else {
+            let mut parsed = std::collections::BTreeSet::new();
+            for raw in &self.scope_sources {
+                parsed.insert(AuthorizedSourceKind::from_str(raw)?);
+            }
+            AuthorizedSources::none().with_source_kinds(parsed)
+        };
+        sources = sources.with_store_paths([database_path]);
+        if !self.scope_sessions.is_empty() {
+            sources = sources.with_session_ids(self.scope_sessions.iter().cloned());
+        }
+        let scope = if self.embedded {
+            EvidenceScope::strict_embedded(
+                workspace_id,
+                branch,
+                self.scope_generation,
+                sources,
+                principal,
+                time_cut,
+            )
+        } else {
+            EvidenceScope::strict_standard(
+                workspace_id,
+                branch,
+                self.scope_generation,
+                sources,
+                principal,
+                time_cut,
+            )
+            .with_allow_implicit_expansion(!self.no_implicit_expansion)
+        };
+        scope.validate_strict()?;
+        Ok(scope)
+    }
+}
+
 /// Snapshot inputs shared by handoff capture and resume.
 #[derive(Clone, Debug, Default, Eq, clap::Args, PartialEq)]
 pub struct HandoffAgentMailArgs {
@@ -6560,6 +6719,8 @@ impl HandoffAgentMailArgs {
 pub struct HandoffPreviewArgs {
     #[command(flatten)]
     pub agent_mail: HandoffAgentMailArgs,
+    #[command(flatten)]
+    pub evidence_scope: EvidenceScopeCliArgs,
     /// Filter evidence since this time or run ID.
     #[arg(long, value_name = "REF")]
     pub since: Option<String>,
@@ -6582,6 +6743,8 @@ pub struct HandoffPreviewArgs {
 pub struct HandoffCreateArgs {
     #[command(flatten)]
     pub agent_mail: HandoffAgentMailArgs,
+    #[command(flatten)]
+    pub evidence_scope: EvidenceScopeCliArgs,
     /// Output path for the capsule.
     #[arg(long, short = 'o', value_name = "PATH")]
     pub out: PathBuf,
@@ -6632,6 +6795,8 @@ pub struct HandoffInspectArgs {
 pub struct HandoffResumeArgs {
     #[command(flatten)]
     pub agent_mail: HandoffAgentMailArgs,
+    #[command(flatten)]
+    pub evidence_scope: EvidenceScopeCliArgs,
     /// Path to the capsule file, or "latest".
     #[arg(value_name = "PATH")]
     pub path: String,
@@ -15309,7 +15474,26 @@ where
                     command_timeout_ms: args.command_timeout_ms,
                     agent_mail: args.agent_mail.collect_options(),
                 };
-                match preview_handoff(&options) {
+                let result = if args.evidence_scope.is_requested() {
+                    let canonical_ws =
+                        crate::config::workspace::canonical_workspace_root_or_lexical(
+                            &options.workspace,
+                        );
+                    let db_path = canonical_ws.join(".ee").join("ee.db");
+                    match args
+                        .evidence_scope
+                        .build_scope(&options.workspace, &db_path, true)
+                    {
+                        Ok(scope) => preview_handoff_scoped(
+                            &options,
+                            &HandoffScopeBinding::new(scope).with_database_path(db_path),
+                        ),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    preview_handoff(&options)
+                };
+                match result {
                     Ok(report) => match cli.renderer() {
                         output::Renderer::Human | output::Renderer::Markdown => {
                             write_stdout(stdout, &output::render_handoff_preview_human(&report))
@@ -15355,7 +15539,26 @@ where
                     command_timeout_ms: args.command_timeout_ms,
                     agent_mail: args.agent_mail.collect_options(),
                 };
-                match create_handoff(&options) {
+                let result = if args.evidence_scope.is_requested() {
+                    let canonical_ws =
+                        crate::config::workspace::canonical_workspace_root_or_lexical(
+                            &options.workspace,
+                        );
+                    let db_path = canonical_ws.join(".ee").join("ee.db");
+                    match args
+                        .evidence_scope
+                        .build_scope(&options.workspace, &db_path, true)
+                    {
+                        Ok(scope) => create_handoff_scoped(
+                            &options,
+                            &HandoffScopeBinding::new(scope).with_database_path(db_path),
+                        ),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    create_handoff(&options)
+                };
+                match result {
                     Ok(report) => match cli.renderer() {
                         output::Renderer::Human | output::Renderer::Markdown => {
                             write_stdout(stdout, &output::render_handoff_create_human(&report))
@@ -15432,7 +15635,26 @@ where
                     machine_salt_path: None,
                     agent_mail: args.agent_mail.collect_options(),
                 };
-                match resume_handoff(&options) {
+                let result = if args.evidence_scope.is_requested() {
+                    let canonical_ws =
+                        crate::config::workspace::canonical_workspace_root_or_lexical(
+                            &options.workspace,
+                        );
+                    let db_path = canonical_ws.join(".ee").join("ee.db");
+                    match args
+                        .evidence_scope
+                        .build_scope(&options.workspace, &db_path, true)
+                    {
+                        Ok(scope) => resume_handoff_scoped(
+                            &options,
+                            &HandoffScopeBinding::new(scope).with_database_path(db_path),
+                        ),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    resume_handoff(&options)
+                };
+                match result {
                     Ok(report) => match cli.renderer() {
                         output::Renderer::Human | output::Renderer::Markdown => {
                             write_stdout(stdout, &output::render_handoff_resume_human(&report))
@@ -19792,6 +20014,9 @@ pub struct ResumeArgs {
     /// How many recent sessions to include.
     #[arg(long, default_value_t = 3, value_name = "COUNT")]
     pub sessions: usize,
+
+    #[command(flatten)]
+    pub evidence_scope: EvidenceScopeCliArgs,
 }
 
 /// `ee resume` (bd-resume-verb-v0f57): the session-resume bundle — recent
@@ -19806,21 +20031,51 @@ where
     W: Write,
     E: Write,
 {
-    use crate::core::resume::{ResumeOptions, build_resume_report};
+    use crate::core::resume::{
+        ResumeOptions, ScopedResumeOptions, build_resume_report, build_scoped_resume_report,
+    };
 
     let workspace = resolve_cli_workspace_path(&cli.resolve_workspace());
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| crate::core::orient::resolved_addressed_database_path(&workspace));
+    let database_path = if args.evidence_scope.is_requested() {
+        args.database.clone().unwrap_or_else(|| {
+            crate::config::workspace::canonical_workspace_root_or_lexical(&workspace)
+                .join(".ee")
+                .join("ee.db")
+        })
+    } else {
+        args.database
+            .clone()
+            .unwrap_or_else(|| crate::core::orient::resolved_addressed_database_path(&workspace))
+    };
 
-    let report = match build_resume_report(&ResumeOptions {
-        workspace_path: &workspace,
-        database_path: &database_path,
-        sessions: args.sessions,
-    }) {
-        Ok(report) => report,
-        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    let report = if args.evidence_scope.is_requested() {
+        let scope = match args
+            .evidence_scope
+            .build_scope(&workspace, &database_path, false)
+        {
+            Ok(scope) => scope,
+            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+        };
+        match build_scoped_resume_report(&ScopedResumeOptions {
+            workspace_path: &workspace,
+            database_path: &database_path,
+            sessions: args.sessions,
+            evidence_scope: scope,
+            observed_branch: None,
+            observed_generation: None,
+        }) {
+            Ok(report) => report,
+            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+        }
+    } else {
+        match build_resume_report(&ResumeOptions {
+            workspace_path: &workspace,
+            database_path: &database_path,
+            sessions: args.sessions,
+        }) {
+            Ok(report) => report,
+            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+        }
     };
 
     let mut degraded: Vec<serde_json::Value> = Vec::new();
@@ -77141,6 +77396,18 @@ mod tests {
                 "ee resume --workspace '/fixture/best campaign' --database '/fixture/best campaign/.ee-campaign/ee.db' --json"
                     .to_owned(),
             ],
+            continuity_state: crate::core::evidence_scope::ContinuityState::Missing,
+            evidence_ledger: crate::core::evidence_scope::EvidenceLedger::new(
+                crate::core::evidence_scope::ContinuityState::Missing,
+            ),
+            scope_enforcement: crate::core::evidence_scope::ScopeEnforcementSummary::unscoped(
+                chrono::Utc::now(),
+                true,
+                1,
+                None,
+                None,
+            ),
+            evidence_scope: None,
         };
 
         let human = super::render_resume_human(&report);
@@ -77182,6 +77449,18 @@ mod tests {
                 "ee doctor --workspace . --json  # diagnose unavailable nearby-store discovery"
                     .to_owned(),
             ],
+            continuity_state: crate::core::evidence_scope::ContinuityState::Missing,
+            evidence_ledger: crate::core::evidence_scope::EvidenceLedger::new(
+                crate::core::evidence_scope::ContinuityState::Missing,
+            ),
+            scope_enforcement: crate::core::evidence_scope::ScopeEnforcementSummary::unscoped(
+                chrono::Utc::now(),
+                true,
+                0,
+                None,
+                None,
+            ),
+            evidence_scope: None,
         };
 
         let human = super::render_resume_human(&report);
@@ -77216,6 +77495,18 @@ mod tests {
             stale_count: 0,
             nearby_stores: None,
             next_commands: Vec::new(),
+            continuity_state: crate::core::evidence_scope::ContinuityState::Empty,
+            evidence_ledger: crate::core::evidence_scope::EvidenceLedger::new(
+                crate::core::evidence_scope::ContinuityState::Empty,
+            ),
+            scope_enforcement: crate::core::evidence_scope::ScopeEnforcementSummary::unscoped(
+                chrono::Utc::now(),
+                false,
+                0,
+                None,
+                None,
+            ),
+            evidence_scope: None,
         };
 
         let human = super::render_resume_human(&report);

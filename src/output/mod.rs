@@ -21452,10 +21452,42 @@ pub fn render_completion_audit_human(
     lines.join("\n")
 }
 
+fn insert_optional_handoff_scope_fields(
+    value: &mut serde_json::Value,
+    evidence_scope: Option<&crate::core::evidence_scope::EvidenceScope>,
+    continuity_state: Option<crate::core::evidence_scope::ContinuityState>,
+    evidence_ledger: Option<&crate::core::evidence_scope::EvidenceLedger>,
+    scope_enforcement: Option<&crate::core::evidence_scope::ScopeEnforcementSummary>,
+) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    if let Some(scope) = evidence_scope
+        && let Ok(serialized) = serde_json::to_value(scope)
+    {
+        object.insert("evidence_scope".to_owned(), serialized);
+    }
+    if let Some(state) = continuity_state
+        && let Ok(serialized) = serde_json::to_value(state)
+    {
+        object.insert("continuity_state".to_owned(), serialized);
+    }
+    if let Some(ledger) = evidence_ledger
+        && let Ok(serialized) = serde_json::to_value(ledger)
+    {
+        object.insert("evidence_ledger".to_owned(), serialized);
+    }
+    if let Some(enforcement) = scope_enforcement
+        && let Ok(serialized) = serde_json::to_value(enforcement)
+    {
+        object.insert("scope_enforcement".to_owned(), serialized);
+    }
+}
+
 /// Render a handoff preview report as JSON.
 #[must_use]
 pub fn render_handoff_preview_json(report: &HandoffPreviewReport) -> String {
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "schema": report.schema,
         "workspace": report.workspace,
         "profile": report.profile,
@@ -21476,8 +21508,15 @@ pub fn render_handoff_preview_json(report: &HandoffPreviewReport) -> String {
         "degradations": report.degradations,
         "sufficient_for_resume": report.sufficient_for_resume,
         "generated_at": report.generated_at
-    })
-    .to_string()
+    });
+    insert_optional_handoff_scope_fields(
+        &mut value,
+        report.evidence_scope.as_ref(),
+        report.continuity_state,
+        report.evidence_ledger.as_ref(),
+        report.scope_enforcement.as_ref(),
+    );
+    value.to_string()
 }
 
 /// Render a handoff preview report as human-readable text.
@@ -21541,7 +21580,7 @@ pub fn render_handoff_preview_toon(report: &HandoffPreviewReport) -> String {
 /// Render a handoff create report as JSON.
 #[must_use]
 pub fn render_handoff_create_json(report: &HandoffCreateReport) -> String {
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "schema": report.schema,
         "capsule_id": report.capsule_id,
         "workspace": report.workspace,
@@ -21564,8 +21603,15 @@ pub fn render_handoff_create_json(report: &HandoffCreateReport) -> String {
         "redaction_summary": report.redaction_summary,
         "dry_run": report.dry_run,
         "created_at": report.created_at
-    })
-    .to_string()
+    });
+    insert_optional_handoff_scope_fields(
+        &mut value,
+        report.evidence_scope.as_ref(),
+        report.continuity_state,
+        report.evidence_ledger.as_ref(),
+        report.scope_enforcement.as_ref(),
+    );
+    value.to_string()
 }
 
 /// Render a handoff create report as human-readable text.
@@ -21647,7 +21693,7 @@ pub fn render_handoff_rotate_key_toon(report: &HandoffRotateKeyReport) -> String
 /// Render a handoff inspect report as JSON.
 #[must_use]
 pub fn render_handoff_inspect_json(report: &HandoffInspectReport) -> String {
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "schema": report.schema,
         "path": report.path,
         "capsule_id": report.capsule_id,
@@ -21667,8 +21713,15 @@ pub fn render_handoff_inspect_json(report: &HandoffInspectReport) -> String {
         "compatible_versions": report.compatible_versions,
         "warnings": report.warnings,
         "inspected_at": report.inspected_at
-    })
-    .to_string()
+    });
+    insert_optional_handoff_scope_fields(
+        &mut value,
+        report.evidence_scope.as_ref(),
+        report.continuity_state,
+        report.evidence_ledger.as_ref(),
+        report.scope_enforcement.as_ref(),
+    );
+    value.to_string()
 }
 
 /// Render a handoff inspect report as human-readable text.
@@ -21716,7 +21769,7 @@ pub fn render_handoff_inspect_toon(report: &HandoffInspectReport) -> String {
 /// Render a handoff resume report as JSON.
 #[must_use]
 pub fn render_handoff_resume_json(report: &HandoffResumeReport) -> String {
-    let value = serde_json::json!({
+    let mut value = serde_json::json!({
         "schema": report.schema,
         "capsule_id": report.capsule_id,
         "capsule_path": report.capsule_path,
@@ -21745,6 +21798,13 @@ pub fn render_handoff_resume_json(report: &HandoffResumeReport) -> String {
         "workspace_match": report.workspace_match,
         "stale_snapshot": report.stale_snapshot
     });
+    insert_optional_handoff_scope_fields(
+        &mut value,
+        report.evidence_scope.as_ref(),
+        report.continuity_state,
+        report.evidence_ledger.as_ref(),
+        report.scope_enforcement.as_ref(),
+    );
     log_handoff_resume_size_check(report, &value);
     value.to_string()
 }

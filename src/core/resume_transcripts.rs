@@ -14,6 +14,10 @@ use serde::Serialize;
 use sqlmodel_core::Value;
 
 use super::{RESUME_SESSION_CAP, RESUME_STORAGE_PAGE_SIZE, SESSION_ITEM_CAP};
+use crate::core::evidence_scope::{
+    AuthorizedSourceKind, EvidenceScope, ScopeRecordDecision, extract_session_branch,
+    extract_session_principal,
+};
 use crate::core::incident_card::proof::{CardChecks, requires_proof};
 use crate::db::{DbConnection, StoredEvidenceSpan, StoredMemory};
 use crate::models::{DomainError, EvidenceId, SessionId, TrustClass};
@@ -240,6 +244,367 @@ fn retain_tail(session: &mut ResumeTranscriptSession, item: ResumeTranscriptItem
             .then_with(|| left.evidence_id.cmp(&right.evidence_id))
     });
     session.items.truncate(SESSION_ITEM_CAP);
+}
+
+/// Explicit transcript session metadata for zero-I/O scoped resume evaluation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExplicitTranscriptSession {
+    pub id: String,
+    pub workspace_id: String,
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+    pub principal: Option<String>,
+    pub branch: Option<String>,
+}
+
+pub(super) struct ScopedTranscriptHistory {
+    pub(super) history: ResumeTranscriptHistory,
+    pub(super) saw_prior_branch_session: bool,
+}
+
+fn optional_text(value: Option<&Value>) -> Result<Option<String>, DomainError> {
+    match value {
+        Some(Value::Null) | None => Ok(None),
+        Some(Value::Text(raw)) => Ok(Some(raw.clone())),
+        _ => Err(storage_error()),
+    }
+}
+
+fn session_headers_scoped(
+    connection: &DbConnection,
+    workspace_id: &str,
+    scope: &EvidenceScope,
+) -> Result<(BTreeMap<String, SessionHeader>, BTreeSet<String>, bool), DomainError> {
+    let mut admitted_headers = BTreeMap::new();
+    let mut all_session_ids = BTreeSet::new();
+    let mut saw_prior_branch_session = false;
+    let mut after = String::new();
+    loop {
+        let rows = connection
+            .query(
+                "SELECT id, started_at, ended_at, agent_name, metadata_json FROM sessions WHERE workspace_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3",
+                &[
+                    Value::Text(workspace_id.to_owned()),
+                    Value::Text(after.clone()),
+                    Value::BigInt(RESUME_STORAGE_PAGE_SIZE as i64),
+                ],
+            )
+            .map_err(|_| storage_error())?;
+        let count = rows.len();
+        for row in rows {
+            let Some(Value::Text(id)) = row.get(0) else {
+                return Err(storage_error());
+            };
+            if id <= &after
+                || !SessionId::from_str(id).is_ok_and(|parsed| parsed.to_string() == *id)
+            {
+                return Err(storage_error());
+            }
+            let started_at = optional_timestamp(row.get(1))?;
+            let ended_at = optional_timestamp(row.get(2))?;
+            if started_at
+                .zip(ended_at)
+                .is_some_and(|(start, end)| end < start)
+            {
+                return Err(storage_error());
+            }
+            let agent_name = optional_text(row.get(3))?;
+            let metadata_json = optional_text(row.get(4))?;
+            after = id.clone();
+            all_session_ids.insert(id.clone());
+            let principal =
+                extract_session_principal(agent_name.as_deref(), metadata_json.as_deref());
+            let branch = extract_session_branch(metadata_json.as_deref());
+            match scope.evaluate_transcript_session(
+                id,
+                workspace_id,
+                principal.as_deref(),
+                branch.as_deref(),
+                started_at,
+                ended_at,
+            ) {
+                ScopeRecordDecision::Admitted => {
+                    admitted_headers.insert(
+                        id.clone(),
+                        SessionHeader {
+                            started_at,
+                            ended_at,
+                        },
+                    );
+                }
+                ScopeRecordDecision::OutOfBranch => {
+                    saw_prior_branch_session = true;
+                }
+                ScopeRecordDecision::OutOfGeneration | ScopeRecordDecision::Denied => {}
+            }
+        }
+        if count < RESUME_STORAGE_PAGE_SIZE {
+            break;
+        }
+    }
+    Ok((admitted_headers, all_session_ids, saw_prior_branch_session))
+}
+
+pub(super) fn load_scoped(
+    connection: &DbConnection,
+    workspace_id: &str,
+    all_live: &[StoredMemory],
+    limit: usize,
+    scope: &EvidenceScope,
+) -> Result<ScopedTranscriptHistory, DomainError> {
+    if !scope.allows_source_kind(AuthorizedSourceKind::Transcripts) {
+        return Ok(ScopedTranscriptHistory {
+            history: ResumeTranscriptHistory::default(),
+            saw_prior_branch_session: false,
+        });
+    }
+    let (headers, all_session_ids, saw_prior_branch_session) =
+        session_headers_scoped(connection, workspace_id, scope)?;
+    if headers.is_empty() {
+        return Ok(ScopedTranscriptHistory {
+            history: ResumeTranscriptHistory::default(),
+            saw_prior_branch_session,
+        });
+    }
+    let admitted_memories: BTreeSet<_> = all_live.iter().map(|memory| memory.id.as_str()).collect();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut selected: BTreeMap<SessionRank, ResumeTranscriptSession> = BTreeMap::new();
+    let limit = limit.min(RESUME_SESSION_CAP);
+    let mut inconsistent_session = false;
+    let in_scope = |span: &StoredEvidenceSpan| {
+        span.workspace_id == workspace_id
+            && span
+                .memory_id
+                .as_deref()
+                .is_none_or(|id| admitted_memories.contains(id))
+            && scope.evaluate_evidence_span(span) == ScopeRecordDecision::Admitted
+    };
+    {
+        let mut retain = |span: &StoredEvidenceSpan| {
+            if !in_scope(span) {
+                return;
+            }
+            if !all_session_ids.contains(&span.session_id) {
+                inconsistent_session = true;
+                return;
+            }
+            let Some(header) = headers.get(&span.session_id) else {
+                return;
+            };
+            let Some(item) = admitted_item(span) else {
+                return;
+            };
+            *counts.entry(span.session_id.clone()).or_default() += 1;
+            if limit == 0 {
+                return;
+            }
+            let rank = (Reverse(header.activity()), span.session_id.clone());
+            if !selected.contains_key(&rank) {
+                if selected.len() == limit {
+                    if selected
+                        .last_key_value()
+                        .is_some_and(|(worst, _)| &rank >= worst)
+                    {
+                        return;
+                    }
+                    selected.pop_last();
+                }
+                selected.insert(
+                    rank.clone(),
+                    header.clone().into_session(span.session_id.clone()),
+                );
+            }
+            if let Some(session) = selected.get_mut(&rank) {
+                retain_tail(session, item);
+            }
+        };
+        let mut cards = CardChecks::default();
+        connection
+            .visit_search_admitted_evidence_spans_in_current_snapshot(workspace_id, |span| {
+                if !in_scope(&span) {
+                    return Ok(());
+                }
+                if requires_proof(&span) {
+                    cards.observe(&span)?;
+                } else {
+                    retain(&span);
+                }
+                Ok(())
+            })
+            .map_err(|_| storage_error())?;
+        cards
+            .visit_verified(connection, workspace_id, |span| {
+                retain(&span);
+                Ok(())
+            })
+            .map_err(|_| storage_error())?;
+    }
+    if inconsistent_session {
+        return Err(storage_error());
+    }
+    let session_total = counts.len();
+    let evidence_total = counts.values().sum();
+    let sessions: Vec<_> = selected
+        .into_values()
+        .map(|mut session| {
+            session.admitted_span_count = counts[&session.session_id];
+            session.items_truncated = session.admitted_span_count > session.items.len();
+            session
+        })
+        .collect();
+    Ok(ScopedTranscriptHistory {
+        history: ResumeTranscriptHistory {
+            session_total,
+            evidence_total,
+            sessions_truncated: session_total > sessions.len(),
+            sessions,
+        },
+        saw_prior_branch_session,
+    })
+}
+
+pub(super) fn project_from_records(
+    sessions_in: &[ExplicitTranscriptSession],
+    spans_in: &[StoredEvidenceSpan],
+    all_live: &[StoredMemory],
+    limit: usize,
+    scope: &EvidenceScope,
+) -> Result<ScopedTranscriptHistory, DomainError> {
+    if !scope.allows_source_kind(AuthorizedSourceKind::Transcripts) {
+        return Ok(ScopedTranscriptHistory {
+            history: ResumeTranscriptHistory::default(),
+            saw_prior_branch_session: false,
+        });
+    }
+    let mut headers = BTreeMap::new();
+    let mut saw_prior_branch_session = false;
+    let mut ordered_sessions: Vec<&ExplicitTranscriptSession> = sessions_in.iter().collect();
+    ordered_sessions.sort_by(|left, right| left.id.cmp(&right.id));
+    for session in ordered_sessions {
+        if !SessionId::from_str(&session.id).is_ok_and(|parsed| parsed.to_string() == session.id) {
+            continue;
+        }
+        let started_at = session
+            .started_at
+            .as_deref()
+            .map(|raw| super::parse_ts(raw).ok_or_else(storage_error))
+            .transpose()?;
+        let ended_at = session
+            .ended_at
+            .as_deref()
+            .map(|raw| super::parse_ts(raw).ok_or_else(storage_error))
+            .transpose()?;
+        if started_at
+            .zip(ended_at)
+            .is_some_and(|(start, end)| end < start)
+        {
+            return Err(storage_error());
+        }
+        match scope.evaluate_transcript_session(
+            &session.id,
+            &session.workspace_id,
+            session.principal.as_deref(),
+            session.branch.as_deref(),
+            started_at,
+            ended_at,
+        ) {
+            ScopeRecordDecision::Admitted => {
+                headers.insert(
+                    session.id.clone(),
+                    SessionHeader {
+                        started_at,
+                        ended_at,
+                    },
+                );
+            }
+            ScopeRecordDecision::OutOfBranch => {
+                saw_prior_branch_session = true;
+            }
+            ScopeRecordDecision::OutOfGeneration | ScopeRecordDecision::Denied => {}
+        }
+    }
+    if headers.is_empty() {
+        return Ok(ScopedTranscriptHistory {
+            history: ResumeTranscriptHistory::default(),
+            saw_prior_branch_session,
+        });
+    }
+    let admitted_memories: BTreeSet<_> = all_live.iter().map(|memory| memory.id.as_str()).collect();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut selected: BTreeMap<SessionRank, ResumeTranscriptSession> = BTreeMap::new();
+    let limit = limit.min(RESUME_SESSION_CAP);
+    let mut ordered_spans: Vec<&StoredEvidenceSpan> = spans_in.iter().collect();
+    ordered_spans.sort_by(|left, right| left.id.cmp(&right.id));
+    let mut seen_span_ids = BTreeSet::new();
+    for span in ordered_spans {
+        if !seen_span_ids.insert(span.id.as_str()) {
+            continue;
+        }
+        if span.search_eligibility != "admitted" || span.pack_eligibility != "admitted" {
+            continue;
+        }
+        if span.workspace_id != scope.workspace_id {
+            continue;
+        }
+        if span
+            .memory_id
+            .as_deref()
+            .is_some_and(|id| !admitted_memories.contains(id))
+        {
+            continue;
+        }
+        if scope.evaluate_evidence_span(span) != ScopeRecordDecision::Admitted {
+            continue;
+        }
+        let Some(header) = headers.get(&span.session_id) else {
+            continue;
+        };
+        let Some(item) = admitted_item(span) else {
+            continue;
+        };
+        *counts.entry(span.session_id.clone()).or_default() += 1;
+        if limit == 0 {
+            continue;
+        }
+        let rank = (Reverse(header.activity()), span.session_id.clone());
+        if !selected.contains_key(&rank) {
+            if selected.len() == limit {
+                if selected
+                    .last_key_value()
+                    .is_some_and(|(worst, _)| &rank >= worst)
+                {
+                    continue;
+                }
+                selected.pop_last();
+            }
+            selected.insert(
+                rank.clone(),
+                header.clone().into_session(span.session_id.clone()),
+            );
+        }
+        if let Some(session) = selected.get_mut(&rank) {
+            retain_tail(session, item);
+        }
+    }
+    let session_total = counts.len();
+    let evidence_total = counts.values().sum();
+    let sessions: Vec<_> = selected
+        .into_values()
+        .map(|mut session| {
+            session.admitted_span_count = counts[&session.session_id];
+            session.items_truncated = session.admitted_span_count > session.items.len();
+            session
+        })
+        .collect();
+    Ok(ScopedTranscriptHistory {
+        history: ResumeTranscriptHistory {
+            session_total,
+            evidence_total,
+            sessions_truncated: session_total > sessions.len(),
+            sessions,
+        },
+        saw_prior_branch_session,
+    })
 }
 
 pub(super) fn load(
