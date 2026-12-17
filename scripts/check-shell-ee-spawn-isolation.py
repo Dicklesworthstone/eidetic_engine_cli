@@ -57,6 +57,7 @@ REDIRECTS = {
     "EE_DATABASE_PATH", "EE_INDEX_DIR", "EE_WORKSPACE", "EE_WORKSPACE_REGISTRY",
     "EE_SHARDS_DIR", "XDG_RUNTIME_DIR", "EE_FLIGHT_RECORDER_DIR",
     "EE_AMBIENT_CONTEXT_STATE_DIR", "EE_L2_PACK_CACHE_DIR", "EE_REFLECTION_HMAC_KEY_PATH",
+    "CASS_DATA_DIR", "CASS_DB_PATH", "EE_CASS_BINARY", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
 }
 SOURCE = re.compile(
     r"""^(?:source|\.)\s+(.+?\.sh)["']?(?:\s+\|\|\s+exit\s+\d+)?(?:\s+#.*)?$"""
@@ -83,10 +84,10 @@ CALL_TOKEN = re.compile(
 ASSIGNMENT = re.compile(r"""([A-Za-z_]\w*)(\+?)=((?:[^\s'"\\;&|]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")*)""")
 # Match complete words here. Only env interprets them as options or
 # assignments, after shell quote removal (even in the middle of a name).
-ENV_WORD = re.compile(r"""(?!#)(?:[^\s'"\\;&|]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+\s+""")
-ENV_OPTION = re.compile(r"-(i*)([uC])(.*)|--(unset|chdir)(?:=(.*))?")
+ENV_WORD = re.compile(r"""(?!#)(?:[^\s'"\\;&|]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+(?:\s+|$)""")
+ENV_OPTION = re.compile(r"-(i*)([uCS])(.*)|--(unset|chdir|split-string)(?:=(.*))?")
 ENV_SUBSTITUTION = re.compile(r"\$\([^()]*\)|`(?:[^`\\]|\\.)*`")
-ENV_EXPANSION = re.compile(r"""\\.|'[^']*'|"(?:[^"\\]|\\.)*"|\$""")
+ENV_EXPANSION = re.compile(r"""\\.|'[^']*'|"(?:[^"\\]|\\.)*"|\$|\{(?=[^,}]*,[^}]*\})""")
 STANDALONE = re.compile(
     rf"(?P<export>export\s+)?(?P<assignments>{ASSIGNMENT.pattern}(?:\s+{ASSIGNMENT.pattern})*)(?:\s+#.*)?"
 )
@@ -134,9 +135,10 @@ def shell_lines(text: str) -> Iterator[str]:
 def env_assignment_may_split(word: str) -> bool:
     # Unlike NOTE=$text env, env NOTE=$text passes ordinary shell arguments.
     # Extra fields can introduce a second assignment such as EE_DATABASE_PATH.
-    # Quoted positional and array lists can also produce multiple arguments.
+    # Brace lists can expand the assignment name itself. Quoted positional
+    # and array lists can also produce multiple arguments.
     for part in ENV_EXPANSION.finditer(word):
-        if part[0] == "$":
+        if part[0] in ("$", "{"):
             return True
         if part[0].startswith('"'):
             quoted = re.sub(r"\\.", "", part[0])
@@ -182,7 +184,14 @@ def launches(line: str) -> Iterator[tuple[set[str], set[str], set[str], bool, bo
                         break
                     pos = operand.end()
                     value = shlex.split(operand[0])[0]
-                if short == "C" or long_name == "chdir":
+                if short == "S" or long_name == "split-string":
+                    # env reinserts these words before the rest of argv.
+                    # Follow visible options and the command, but do not
+                    # certify env's own expansion language as shell syntax.
+                    dynamic = True
+                    args = f"{value} {args[pos:]}".lstrip()
+                    pos = 0
+                elif short == "C" or long_name == "chdir":
                     # Changing directory can redirect workspace discovery.
                     dynamic = True
                 else:
@@ -813,6 +822,10 @@ def self_test() -> int:
         'env "--unset=XDG_STATE_HOME" ee status',
         "env '-'i ee status",
         'env -u HOME "NOTE=text with spaces" ee status',
+        'env -S "-u HOME ee status"',
+        'env -S "  -u HOME  " ee status',
+        'env -S "" -u HOME ee status',
+        'env --split-string="-u HOME" ee status',
         "env -i ee status",
         "command env --ignore-environment ee status",
         "env --unset=XDG_STATE_HOME -- ee status",
@@ -830,6 +843,12 @@ def self_test() -> int:
         "env -u HOME HOME=/other ee status",
         '"/usr/bin/env" EE_DATABASE_PATH=/other ee status',
         'env "$name=$value" ee status',
+        'env {NOTE=x,EE_DATABASE_PATH=/other} ee status',
+        'env {XDG_DATA_HOME,NOTE}=/other ee status',
+        'env -S "CASS_DATA_DIR=/other" ee import cass',
+        'env -S"NOTE=x ee status"',
+        'env --split-string="NOTE=x ee status"',
+        'CASS_DB_PATH=/other ee import cass',
         'env NOTE=$text ee status',
         'env NOTE=prefix${text}/tail ee status',
         'env NOTE="${args[@]}" ee status',
@@ -857,12 +876,14 @@ def self_test() -> int:
     arm("env command arguments are inert", not spawns_ee('env NOTE=a echo ee status'))
     arm("absolute env command arguments are inert", not spawns_ee('/usr/bin/env echo ee status'))
     arm("env operand is inert", not spawns_ee('env -u ee echo sample'))
+    arm("env split-string echo is inert", not spawns_ee('env -S "echo ee status"'))
     arm("unquoted capture counts as a launch",
         isolation_status(source + setup + 'result=$(ee_workspace status)') == "isolated")
     arm("unquoted capture loses HOME",
         isolation_status(source + setup + spawn + 'result=$(/usr/bin/env -u HOME ee status)')
         == "unisolated")
     for assignment in (
+        'NOTE="{x,EE_DATABASE_PATH=/other}"',
         'NOTE="$text"', "NOTE='$text'", r'NOTE=\$text', 'NOTE="$*"', 'NOTE="${args[*]}"',
         r'NOTE="\$@"', 'NOTE="$(printf "%s" "$text")"',
     ):
