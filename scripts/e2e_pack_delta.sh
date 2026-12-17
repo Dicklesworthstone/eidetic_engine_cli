@@ -69,8 +69,7 @@ declare init_out seed_out pack1 added_out expire_out delta_json delta_md
 declare other anon nbw replay after written next
 
 with_temp_workspace WS
-# Compare agents under the same default profile, regardless of caller settings.
-unset EE_AGENT_NAME EE_PROFILE
+unset EE_AGENT_NAME
 if [[ "${EE_DATABASE_PATH:-}" != "$WS/db/ee.db" ]]; then
     _harness_fail "expected the temporary workspace database before initialization"
     harness_summary

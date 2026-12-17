@@ -47,7 +47,8 @@ e2e_temp_root() {
 
 # Clear the roots before exporting them again. Otherwise Bash can restore
 # a parent's value on return from HOME=... ee_isolate_data_dirs.
-# A test needing remote embeddings or downloads must opt in after setup.
+# Tests that select a pack profile, remote embeddings or downloads opt in
+# after setup. An inherited EE_PROFILE can even make a default pack fail.
 # Keep explicit local model directories and fixtures available.
 ee_clear_storage_overrides() {
     local key
@@ -61,7 +62,7 @@ ee_clear_storage_overrides() {
         XDG_RUNTIME_DIR EE_EMBED_MODEL_PATH EE_EMBED_BACKEND EE_EMBED_DOWNLOAD \
         EE_EMBED_REMOTE_API_KEY EE_EMBED_REMOTE_URL \
         EE_EMBED_REMOTE_MODEL EE_EMBED_REMOTE_DIMENSION \
-        EE_WORKSPACE EE_DATABASE_PATH EE_INDEX_DIR EE_WORKSPACE_REGISTRY EE_SHARDS_DIR \
+        EE_WORKSPACE EE_DATABASE_PATH EE_INDEX_DIR EE_WORKSPACE_REGISTRY EE_SHARDS_DIR EE_PROFILE \
         EE_ALLOW_TRACKED_STORE EE_REFLECTION_HMAC_KEY_PATH EE_REFLECTION_HMAC_KEY_ID \
         EE_FLIGHT_RECORDER_DIR EE_AMBIENT_CONTEXT_STATE_DIR EE_L2_PACK_CACHE_DIR; do
         # On Bash 3.2, unsetting a command-prefix assignment to a function
