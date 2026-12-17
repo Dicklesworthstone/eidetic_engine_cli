@@ -55,7 +55,10 @@ ee_clear_storage_overrides() {
     # Git hooks pass repository-local overrides to children. Even git -C
     # inside a fresh fixture can stage into the caller's index. Clear the
     # local paths and config inputs here without requiring Git for setup.
+    # ee forwards CASS_DATA_DIR as --data-dir. Reset inherited archives,
+    # binary trust and connector roots before a test selects its own fixture.
     for key in HOME USERPROFILE XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME \
+        CASS_DATA_DIR CASS_DB_PATH EE_CASS_BINARY CODEX_HOME CLAUDE_CONFIG_DIR \
         GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_IMPLICIT_WORK_TREE GIT_PREFIX GIT_INDEX_FILE \
         GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_GRAFT_FILE GIT_SHALLOW_FILE \
         GIT_CONFIG GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_TEMPLATE_DIR \

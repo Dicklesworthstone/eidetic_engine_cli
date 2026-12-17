@@ -48,6 +48,9 @@ mkdir -p "$FAKE_BIN"
 (
     export EE_WORKSPACE="$SCRATCH_ROOT/parent" USERPROFILE="$SCRATCH_ROOT/parent-home"
     export EE_PROFILE=invalid-parent-profile
+    export CASS_DATA_DIR="$SCRATCH_ROOT/parent-cass" CASS_DB_PATH="$SCRATCH_ROOT/parent-cass.db"
+    export EE_CASS_BINARY="$SCRATCH_ROOT/parent-bin/cass"
+    export CODEX_HOME="$SCRATCH_ROOT/parent-codex" CLAUDE_CONFIG_DIR="$SCRATCH_ROOT/parent-claude"
     export EE_DATABASE_PATH="$SCRATCH_ROOT/parent.db" EE_INDEX_DIR="$SCRATCH_ROOT/parent-index"
     export EE_WORKSPACE_REGISTRY="$SCRATCH_ROOT/parent-registry" EE_SHARDS_DIR="$SCRATCH_ROOT/parent-shards"
     export EE_FLIGHT_RECORDER_DIR=parent EE_L2_PACK_CACHE_DIR=parent EE_AMBIENT_CONTEXT_STATE_DIR=parent
@@ -67,6 +70,7 @@ mkdir -p "$FAKE_BIN"
         [[ "$dir" == "$SCRATCH_ROOT/child/"* && -d "$dir" ]] || exit 1
     done
     for var in EE_PROFILE EE_WORKSPACE EE_DATABASE_PATH EE_INDEX_DIR EE_WORKSPACE_REGISTRY EE_SHARDS_DIR \
+        CASS_DATA_DIR CASS_DB_PATH EE_CASS_BINARY CODEX_HOME CLAUDE_CONFIG_DIR \
         GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_OBJECT_DIRECTORY GIT_CONFIG_GLOBAL GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT \
         EE_ALLOW_TRACKED_STORE EE_REFLECTION_HMAC_KEY_PATH EE_REFLECTION_HMAC_KEY_ID \
         EE_FLIGHT_RECORDER_DIR EE_L2_PACK_CACHE_DIR EE_AMBIENT_CONTEXT_STATE_DIR \
@@ -78,6 +82,8 @@ mkdir -p "$FAKE_BIN"
         fi
     done
     assert_eq "$EE_EMBED_MODEL_DIR" "$EE_EMBED_MODEL_FIXTURE_DIR" "isolated model fixture"
+    CASS_DATA_DIR="$SCRATCH_ROOT/child/cass" EE_CASS_BINARY="$SCRATCH_ROOT/bin/cass" \
+        bash -c '[[ "$CASS_DATA_DIR" == "$1/child/cass" && "$EE_CASS_BINARY" == "$1/bin/cass" ]]' _ "$SCRATCH_ROOT"
     assert_eq "$EE_EMBED_DOWNLOAD" off "ignore host download policy"
     EE_EMBED_MODEL_PATH="$SCRATCH_ROOT/child/missing" \
         bash -c '[[ "$EE_EMBED_MODEL_PATH" == "$1" ]]' _ "$SCRATCH_ROOT/child/missing"
@@ -131,6 +137,7 @@ if command -v zsh >/dev/null 2>&1; then
 fi
 
 for var in HOME USERPROFILE XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME EE_WORKSPACE EE_DATABASE_PATH EE_INDEX_DIR \
+    CASS_DATA_DIR CASS_DB_PATH EE_CASS_BINARY CODEX_HOME CLAUDE_CONFIG_DIR \
     GIT_INDEX_FILE XDG_RUNTIME_DIR EE_PROFILE EE_EMBED_BACKEND EE_EMBED_REMOTE_API_KEY EE_EMBED_MODEL_PATH EE_EMBED_DOWNLOAD; do
     rc=0
     (
