@@ -3843,21 +3843,6 @@ async fn run_context_pack_attempt_inner(
     } else {
         None
     };
-    let prepared_embed_backend = if prepared_generation.is_some() {
-        EmbedBackend::HashFallback
-    } else if let Some(embedder) = &fast_embedder_override {
-        if embedder.is_semantic() {
-            EmbedBackend::NeuralLocal
-        } else {
-            EmbedBackend::HashFallback
-        }
-    } else {
-        embedder_preparation
-            .as_ref()
-            .map_or_else(crate::core::index::active_embed_backend, |preparation| {
-                preparation.backend
-            })
-    };
 
     let read_snapshot = match prepared_read_snapshot {
         Some(snapshot) => snapshot,
@@ -4417,7 +4402,6 @@ async fn run_context_pack_attempt_inner(
             &effective_filters,
             &runtime_profile,
             output_redaction_enabled,
-            prepared_embed_backend,
             &search_report,
             search_calibration_identity.as_deref(),
             &mut degraded,
@@ -9366,7 +9350,6 @@ fn context_pack_l2_prepare(
     filters: &crate::models::QueryFilters,
     runtime_profile: &RuntimeProfileReport,
     output_redaction_enabled: bool,
-    embed_backend: EmbedBackend,
     search_report: &SearchReport,
     calibration_input_identity: Option<&str>,
     degraded: &mut Vec<ContextResponseDegradation>,
@@ -9489,7 +9472,10 @@ fn context_pack_l2_prepare(
         database_generation,
         index_generation,
         graph_generation,
-        embed_backend,
+        // L2 reuses assembly after retrieval. Match the backend that served
+        // this search, even if a previous hybrid request loaded a different
+        // process default before a lexical-only request.
+        embed_backend: search_report.embed_backend,
         redaction_level: options.redaction_level,
         request: request.clone(),
         output_options: options.output_options,
