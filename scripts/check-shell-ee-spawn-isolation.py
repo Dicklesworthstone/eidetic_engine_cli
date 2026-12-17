@@ -53,6 +53,8 @@ SETUP = {
     "lib/e2e_tmproot.sh": ("ee_isolate_data_dirs",),
 }
 ROOTS = {"HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"}
+# end_temp_workspace can restore these even after a fresh child setup.
+SAVED_ROOTS = {name: f"_HARNESS_SAVED_{name}" for name in ROOTS | {"XDG_RUNTIME_DIR"}}
 REDIRECTS = {
     "EE_DATABASE_PATH", "EE_INDEX_DIR", "EE_WORKSPACE", "EE_WORKSPACE_REGISTRY",
     "EE_SHARDS_DIR", "XDG_RUNTIME_DIR", "EE_FLIGHT_RECORDER_DIR",
@@ -292,7 +294,9 @@ def isolation_status(text: str) -> str:
     overrides: set[str] = set()
     # The five roots need explicit setup. Optional redirects start with no
     # observed assignment, but an export can supersede even a valid setup.
-    status = check_commands(commands, functions, set(), REDIRECTS.copy(), (), overrides)
+    # Before the first workspace there is no saved redirect to restore.
+    trusted = REDIRECTS.union(SAVED_ROOTS.values())
+    status = check_commands(commands, functions, set(), trusted, (), overrides)
     return "unresolved" if overrides and status == "isolated" else status
 
 
@@ -407,6 +411,12 @@ def check_commands(
             and word not in functions
             and re.fullmatch(r"\w+\s+[^#;&|\s]+(?:\s+[^#;&|\s]+)*(?:\s+#.*)?", line)
         ):
+            if word == "with_temp_workspace":
+                # Repeated opens do not replace the original saved values.
+                # Carry any possible loss through the normal branch joins.
+                for name, saved in SAVED_ROOTS.items():
+                    if name not in trusted:
+                        trusted.discard(saved)
             trusted.update(ROOTS, REDIRECTS)
             continue
         if word in functions and word not in callers:
@@ -458,6 +468,13 @@ def check_commands(
             # Per-command roots may be intentional fixtures, but prior
             # exports alone cannot establish where the child reads.
             overrides.update(redirects, ((assigned - removed) | restored) & (ROOTS | REDIRECTS))
+        if word == "end_temp_workspace" and "with_temp_workspace" in loaded and word not in functions:
+            # Teardown runs after substitutions in its arguments. It unsets
+            # both selectors and restores the first saved roots.
+            for name, saved in SAVED_ROOTS.items():
+                if saved not in trusted:
+                    trusted.discard(name)
+            trusted.update(SAVED_ROOTS.values(), {"EE_DATABASE_PATH", "EE_INDEX_DIR"})
     return "isolated" if dispatched else "unresolved"
 
 
@@ -646,6 +663,29 @@ def self_test() -> int:
     source = 'source "$DIR/lib/e2e_tmproot.sh"\n'
     setup = 'ee_isolate_data_dirs "$scratch"\n'
     spawn = '"$EE_BIN" remember sample --json\n'
+    harness = 'source "$DIR/lib/e2e_harness.sh"\n'
+    temporary = "with_temp_workspace WS\n"
+    finish = "end_temp_workspace\n"
+    arm("temporary workspace protects its own commands",
+        isolation_status(harness + temporary + spawn + finish) == "isolated")
+    arm("teardown can restore the caller's roots",
+        isolation_status(harness + temporary + spawn + finish + spawn) == "unisolated")
+    arm("multiple workspaces share the first saved environment",
+        isolation_status(harness + temporary + temporary + finish + spawn) == "unisolated")
+    arm("conditional teardown can lose isolation",
+        isolation_status(harness + temporary + "if true; then end_temp_workspace; fi\n" + spawn)
+        == "unisolated")
+    arm("teardown arguments run before restoration",
+        isolation_status(harness + temporary + spawn + 'end_temp_workspace "$(env -u HOME ee status)"')
+        == "unisolated")
+    arm("a protected parent remains protected after teardown",
+        isolation_status(harness + "harness_init sample\n" + temporary + finish + spawn) == "isolated")
+    arm("a fresh cycle saves the new parent",
+        isolation_status(harness + temporary + finish + setup + temporary + finish + spawn)
+        == "isolated")
+    arm("teardown can restore a runtime redirect",
+        isolation_status(harness + setup + "export XDG_RUNTIME_DIR=/other\n" + temporary + finish + spawn)
+        == "unresolved")
     reader = 'read_pack() { "$EE_BIN" pack query; }\n'
     capture = 'result="$(read_pack "$query")"\n'
     prepare = source + "prepare() { " + setup.strip() + "; }\n"
