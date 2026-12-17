@@ -9,7 +9,7 @@
 //!   [`shard::preserve_shard_fanout_source_database`];
 //! * refuses to advance when the planner reported blockers, returning an
 //!   `Outcome::Blocked` report rather than partially mutating state;
-//! * copies workspace-owned rows into deterministic per-workspace shard DBs;
+//! * copies workspace-owned rows and shared curation policies into each shard;
 //! * writes a thin catalog row for each migrated workspace with source,
 //!   target, rollback, and verification hashes;
 //! * uses stable ordering, fixed schema-migration timestamps, and deterministic
@@ -35,7 +35,7 @@ use crate::db::shard::{
 };
 use crate::db::{
     DbConnection, DbError, DbOperation, MIGRATIONS, MigrationRecord, StoredAuditEntry,
-    WalCheckpointMode, compute_audit_row_hash,
+    StoredCurationTtlPolicy, WalCheckpointMode, compute_audit_row_hash,
 };
 use crate::models::DomainError;
 
@@ -56,6 +56,7 @@ const MIGRATION_AUDIT_TIMESTAMP: &str = "1970-01-01T00:00:00Z";
 const MIGRATION_AUDIT_ACTION: &str = "migration.shard_fanout";
 const MIGRATION_ACTOR: &str = "ee migrate shard-fanout";
 const CATALOG_TABLE: &str = "shard_fanout_catalog";
+const POLICY_TABLE: &str = "curation_ttl_policies";
 const MIGRATION_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS ee_schema_migrations (
     version INTEGER PRIMARY KEY CHECK (version > 0),
     name TEXT NOT NULL CHECK (length(trim(name)) > 0),
@@ -192,6 +193,14 @@ pub fn plan_shard_fanout_migration_from_database(
     shards_dir_override: Option<PathBuf>,
 ) -> Result<ShardFanoutMigrationPlan, DomainError> {
     inventory_migration(source_database_path, shards_dir_override, None)
+        .map(|inventory| inventory.plan)
+}
+
+struct MigrationInventory {
+    plan: ShardFanoutMigrationPlan,
+    // Read under the same writer fence as the source digest. A database
+    // predating the policy table differs from an intentionally empty set.
+    policies: Option<Vec<StoredCurationTtlPolicy>>,
 }
 
 // Rebuild the complete inventory before apply. A caller-provided plan can
@@ -200,7 +209,7 @@ fn inventory_migration(
     source_database_path: PathBuf,
     shards_dir_override: Option<PathBuf>,
     requested: Option<&ShardFanoutMigrationPlan>,
-) -> Result<ShardFanoutMigrationPlan, DomainError> {
+) -> Result<MigrationInventory, DomainError> {
     // The plan, rollback path and catalog receipts must all be representable
     // before acquiring a write lock or opening an engine.
     path_string(&source_database_path)?;
@@ -276,6 +285,7 @@ fn inventory_migration(
     // The public layout planner does not annotate counts. Accept that exact
     // layout too, but always use freshly measured counts for the copy.
     let matches_layout = requested == Some(&plan);
+    let mut policies = None;
     if let Some(source) = source.as_ref() {
         if plan.source_database_hash.is_none() {
             return Err(storage_error(
@@ -283,7 +293,13 @@ fn inventory_migration(
                 Some("Check the source file and retry the migration preview.".to_owned()),
             ));
         }
-        annotate_workspace_row_counts(source, &mut plan)?;
+        let tables = source_user_tables(source)?;
+        if tables.contains(POLICY_TABLE) {
+            policies = Some(source.list_curation_ttl_policies().map_err(|error| {
+                storage_error(format!("Cannot inventory curation policies: {error}"), None)
+            })?);
+        }
+        annotate_workspace_row_counts(source, &tables, &mut plan)?;
         // Apply checks the rollback image under the preservation lock.
         if requested.is_none() && shard::inspect_rollback_image(&plan).is_err() {
             plan.blockers.push(shard::ShardFanoutDegradation::new(
@@ -294,7 +310,7 @@ fn inventory_migration(
             ));
             // A later source write can invalidate both the rollback digest and
             // old catalog receipts. Preserve the actionable plan-level blocker.
-            return Ok(plan);
+            return Ok(MigrationInventory { plan, policies });
         }
     } else {
         plan.blockers.push(shard::ShardFanoutDegradation::new(
@@ -312,16 +328,16 @@ fn inventory_migration(
                 Some("Regenerate the migration preview before applying it.".to_owned()),
             ));
         }
-        return Ok(plan);
+        return Ok(MigrationInventory { plan, policies });
     }
-    for (index, blocker) in inspect_destinations(&plan)?.blockers {
+    for (index, blocker) in inspect_destinations(&plan, policies.as_deref())?.blockers {
         plan.workspaces[index].blockers.push(blocker.clone());
         if !plan.blockers.iter().any(|entry| entry.code == blocker.code) {
             plan.blockers.push(blocker);
         }
     }
 
-    Ok(plan)
+    Ok(MigrationInventory { plan, policies })
 }
 
 /// Apply the shard fan-out migration described by `plan`.
@@ -397,7 +413,8 @@ pub fn apply_shard_fanout_migration(
         Some(shard_root.clone()),
         Some(plan),
     )?;
-    let plan = &inventory;
+    let plan = &inventory.plan;
+    let policies = inventory.policies.as_deref();
     let catalog_path = plan.catalog_path.as_ref().ok_or_else(|| {
         storage_error(
             "Shard fan-out migration cannot apply without a resolved catalog path.".to_owned(),
@@ -409,7 +426,7 @@ pub fn apply_shard_fanout_migration(
 
     // A dry-run may be stale. Check *all* targets before creating the
     // rollback image, catalog or first shard, including late conflicts.
-    let mut destinations = inspect_destinations(plan)?;
+    let mut destinations = inspect_destinations(plan, policies)?;
     if let Some((_, blocker)) = destinations.blockers.first() {
         return Err(storage_error(
             blocker.message.to_owned(),
@@ -477,6 +494,7 @@ pub fn apply_shard_fanout_migration(
             workspace,
             &preserved_source,
             &source_tables,
+            policies,
             catalog,
         )?);
         catalog_rows_written += 1;
@@ -532,8 +550,8 @@ fn domain_error_for_preserve_failure(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CopyScope {
-    WorkspaceRegistry,
-    WorkspaceColumn,
+    WorkspaceColumn(&'static str),
+    SharedPolicy,
     MemoryChild,
     SentinelResult,
     RuleSourceMemories,
@@ -551,11 +569,11 @@ enum CopyScope {
 
 fn annotate_workspace_row_counts(
     source: &DbConnection,
+    source_tables: &BTreeSet<String>,
     plan: &mut ShardFanoutMigrationPlan,
 ) -> Result<(), DomainError> {
-    let source_tables = source_user_tables(source)?;
     for workspace in &mut plan.workspaces {
-        let counts = workspace_row_counts(source, &source_tables, &workspace.workspace_id, None)?;
+        let counts = workspace_row_counts(source, source_tables, &workspace.workspace_id, None)?;
         workspace.planned_row_count = Some(counts.values().copied().sum());
         workspace.row_counts_by_table = counts;
     }
@@ -673,6 +691,7 @@ fn check_migration_layout(
 
 fn inspect_destinations(
     plan: &ShardFanoutMigrationPlan,
+    policies: Option<&[StoredCurationTtlPolicy]>,
 ) -> Result<DestinationInspection, DomainError> {
     let mut inspection = DestinationInspection::default();
     let Some(catalog_path) = plan.catalog_path.as_ref() else {
@@ -717,7 +736,7 @@ fn inspect_destinations(
                     None,
                 )?;
                 verify_workspace_counts(workspace, &counts)?;
-                verify_shard_inventory(&target, workspace)?;
+                verify_shard_inventory(&target, workspace, policies)?;
                 let unchanged = counts.into_keys().map(|table| (table, 0)).collect();
                 inspection
                     .verified
@@ -744,6 +763,7 @@ fn copy_workspace_to_shard(
     workspace: &ShardFanoutMigrationWorkspacePlan,
     preserved_source: &ShardFanoutPreservedSourceReport,
     source_tables: &BTreeSet<String>,
+    policies: Option<&[StoredCurationTtlPolicy]>,
     catalog: &DbConnection,
 ) -> Result<ShardFanoutMigrationWorkspaceOutcome, DomainError> {
     let shard_path = workspace.shard_path.as_ref().ok_or_else(|| {
@@ -809,9 +829,15 @@ fn copy_workspace_to_shard(
             )
             .map_err(ShardCopyError::Verification)
         };
-        let before_counts = counts()?;
+        let mut before_counts = counts()?;
+        if let Some(policies) = policies {
+            // Schema creation seeds defaults. Replace them on this fresh
+            // target before copying candidates, in the same transaction.
+            target.restore_curation_ttl_policies(policies)?;
+            before_counts.remove(POLICY_TABLE);
+        }
         for table in ordered_copy_tables(source_tables, &target_tables) {
-            if table == "audit_log" {
+            if table == "audit_log" || table == POLICY_TABLE {
                 continue;
             }
             copy_table_for_workspace(
@@ -832,7 +858,8 @@ fn copy_workspace_to_shard(
         )?;
         let after_counts = counts()?;
         verify_workspace_counts(workspace, &after_counts).map_err(ShardCopyError::Verification)?;
-        verify_shard_inventory(&target, workspace).map_err(ShardCopyError::Verification)?;
+        verify_shard_inventory(&target, workspace, policies)
+            .map_err(ShardCopyError::Verification)?;
         diff_counts(&before_counts, &after_counts).map_err(ShardCopyError::Verification)
     });
     let detach_result = target.execute_raw("DETACH DATABASE \"source\"");
@@ -1626,6 +1653,7 @@ fn write_catalog_row(
 fn verify_shard_inventory(
     target: &DbConnection,
     workspace: &ShardFanoutMigrationWorkspacePlan,
+    policies: Option<&[StoredCurationTtlPolicy]>,
 ) -> Result<(), DomainError> {
     let id = &workspace.workspace_id;
     let workspaces = target
@@ -1637,6 +1665,20 @@ fn verify_shard_inventory(
             format!("Shard workspace inventory does not match {id}."),
             None,
         ));
+    }
+    if let Some(expected) = policies {
+        let actual = target.list_curation_ttl_policies().map_err(|error| {
+            storage_error(
+                format!("Cannot verify shard curation policies: {error}"),
+                None,
+            )
+        })?;
+        if actual != expected {
+            return Err(storage_error(
+                format!("Shard curation policies do not match the source for {id}."),
+                Some("Preserve both copies and retry in an empty destination.".to_owned()),
+            ));
+        }
     }
     let mut entries = target
         .list_audit_entries(None, None)
@@ -1806,7 +1848,9 @@ fn ordered_copy_tables(
 fn copy_scope_for_table(table: &str, columns: &[String], has_recorder_links: bool) -> CopyScope {
     match table {
         "ee_schema_migrations" | "ee_advisory_locks" => CopyScope::Skip,
-        "workspaces" => CopyScope::WorkspaceRegistry,
+        "workspaces" => CopyScope::WorkspaceColumn("id"),
+        "situation_records" => CopyScope::WorkspaceColumn("workspace_scope"),
+        POLICY_TABLE => CopyScope::SharedPolicy,
         "memory_tags"
         | "memory_seals"
         | "memory_anchors"
@@ -1823,7 +1867,9 @@ fn copy_scope_for_table(table: &str, columns: &[String], has_recorder_links: boo
         "recorder_runs" if has_recorder_links => CopyScope::RecorderRunsWithLinks,
         "recorder_events" if has_recorder_links => CopyScope::RecorderEventsWithLinks,
         "recorder_events" => CopyScope::RecorderEvents,
-        _ if columns.iter().any(|column| column == "workspace_id") => CopyScope::WorkspaceColumn,
+        _ if columns.iter().any(|column| column == "workspace_id") => {
+            CopyScope::WorkspaceColumn("workspace_id")
+        }
         _ => CopyScope::Skip,
     }
 }
@@ -1842,8 +1888,8 @@ fn workspace_predicate(
     let recorder_runs = table_ref(schema, "recorder_runs");
     let recorder_links = table_ref(schema, "recorder_links");
     match scope {
-        CopyScope::WorkspaceRegistry => Some(format!("row.\"id\" = {workspace}")),
-        CopyScope::WorkspaceColumn => Some(format!("row.\"workspace_id\" = {workspace}")),
+        CopyScope::WorkspaceColumn(column) => Some(format!("row.\"{column}\" = {workspace}")),
+        CopyScope::SharedPolicy => Some("1 = 1".to_owned()),
         CopyScope::MemoryChild => Some(format!(
             "EXISTS (SELECT 1 FROM {memories} AS m WHERE m.\"id\" = row.\"memory_id\" AND m.\"workspace_id\" = {workspace})"
         )),
@@ -2224,7 +2270,8 @@ mod tests {
         assert_ne!(layout, plan);
         assert_eq!(
             inventory_migration(source.clone(), plan.shard_root.clone(), Some(&layout))
-                .map_err(|e| e.to_string())?,
+                .map_err(|e| e.to_string())?
+                .plan,
             plan
         );
         assert_eq!(
@@ -2331,6 +2378,9 @@ mod tests {
         let path = temp.path().join("ee.db");
         let source = DbConnection::open_file(&path).map_err(|error| error.to_string())?;
         apply_schema_migrations_deterministically(&source).map_err(|error| error.to_string())?;
+        source
+            .with_transaction(|| source.restore_curation_ttl_policies(&[]))
+            .map_err(|error| error.to_string())?;
         seed_two_workspace_source(&source)?;
         source
             .wal_checkpoint(WalCheckpointMode::Truncate)
@@ -2367,10 +2417,13 @@ mod tests {
         let preserved = DbConnection::open_file_read_only(&image.preserved_path)
             .map_err(|error| error.to_string())?;
         let tables = source_user_tables(&preserved).map_err(|error| error.to_string())?;
+        let policies = preserved
+            .list_curation_ttl_policies()
+            .map_err(|error| error.to_string())?;
         drop(preserved);
         let catalog = DbConnection::open_memory().map_err(|error| error.to_string())?;
         ensure_catalog_schema(&catalog).map_err(|error| error.to_string())?;
-        copy_workspace_to_shard(&plan, workspace, &image, &tables, &catalog)
+        copy_workspace_to_shard(&plan, workspace, &image, &tables, Some(&policies), &catalog)
             .map_err(|error| error.to_string())?;
 
         let target = DbConnection::open_file_read_only(
@@ -2378,6 +2431,12 @@ mod tests {
         )
         .map_err(|error| error.to_string())?;
         assert_eq!(scalar_count(&target, &later)?, 0);
+        assert_eq!(workspace.row_counts_by_table.get(POLICY_TABLE), Some(&0));
+        assert_eq!(
+            scalar_count(&target, "SELECT COUNT(*) FROM curation_ttl_policies")?,
+            0,
+            "an empty source policy set must not acquire schema defaults"
+        );
         assert_eq!(
             scalar_count(
                 &target,
@@ -2784,6 +2843,11 @@ mod tests {
         }
         assert_shard_audit_chain(&shard_a, WSP_A, MEM_A)?;
         assert_shard_audit_chain(&shard_b, WSP_B, MEM_B)?;
+        let mut different = policies.clone();
+        different[0].auto_promote_enabled = !different[0].auto_promote_enabled;
+        let error = verify_shard_inventory(&shard_a, workspace_a, Some(&different))
+            .expect_err("an old copy with the same policy count must fail verification");
+        assert!(error.to_string().contains("curation policies"));
         drop(shard_a);
         drop(shard_b);
 
@@ -2927,12 +2991,16 @@ mod tests {
         let preserved = DbConnection::open_file_read_only(&image.preserved_path)
             .map_err(|error| error.to_string())?;
         let tables = source_user_tables(&preserved).map_err(|error| error.to_string())?;
+        let policies = preserved
+            .list_curation_ttl_policies()
+            .map_err(|error| error.to_string())?;
         drop(preserved);
         let catalog = DbConnection::open_memory().map_err(|error| error.to_string())?;
         ensure_catalog_schema(&catalog).map_err(|error| error.to_string())?;
         let workspace = &inconsistent.workspaces[0];
-        let error = copy_workspace_to_shard(plan, workspace, &image, &tables, &catalog)
-            .expect_err("copy must verify the actual row count before committing");
+        let error =
+            copy_workspace_to_shard(plan, workspace, &image, &tables, Some(&policies), &catalog)
+                .expect_err("copy must verify the actual row count before committing");
         assert!(
             error
                 .to_string()
