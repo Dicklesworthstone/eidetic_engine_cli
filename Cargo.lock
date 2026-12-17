@@ -1280,6 +1280,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ee-decision"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ee-determinism"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1299,6 +1308,7 @@ dependencies = [
  "criterion",
  "crossbeam-queue",
  "ed25519-dalek 3.0.0",
+ "ee-decision",
  "ee-determinism",
  "fnx-algorithms",
  "fnx-classes",

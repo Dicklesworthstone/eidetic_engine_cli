@@ -23,149 +23,13 @@ use super::{
 };
 use crate::models::DomainError;
 
-/// Wire schema identifier for typed exit-code-independent evidence outcomes.
-pub const EVIDENCE_OUTCOME_SCHEMA_V1: &str = "ee.evidence_outcome.v1";
+pub use ee_decision::outcomes::{
+    EVIDENCE_OUTCOME_SCHEMA_V1, EvidenceCoverageState, OutcomeRunIdentity, SourceValidityState,
+    TypedOutcomeStatus,
+};
 
 /// Wire schema identifier for the combined proof admission + ledger verification view.
-pub const PROOF_OUTCOME_VIEW_SCHEMA_V1: &str = "ee.proof.outcome_view.v1";
-
-/// Whether the inspected evidence surface achieved complete coverage.
-#[derive(
-    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum EvidenceCoverageState {
-    /// Every required source in the requested scope was inspected without
-    /// truncation, fallback omission, or missing stores/ledgers.
-    Complete,
-    /// One or more required sources were missing, degraded, truncated, or
-    /// uninspected; absence of hits does NOT prove absence of evidence.
-    Incomplete,
-    /// Coverage could not be established from available metadata.
-    #[default]
-    Unknown,
-}
-
-impl EvidenceCoverageState {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Complete => "complete",
-            Self::Incomplete => "incomplete",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
-/// Validity of cited source anchors, provenance pointers, or proof attestations.
-#[derive(
-    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum SourceValidityState {
-    /// Source anchors/provenance verified cleanly against the active cut.
-    Valid,
-    /// One or more cited source anchors or files are missing (`memory_drift_source_missing`).
-    MissingAnchor,
-    /// Source anchors, branch, generation, or source hashes drifted since capture.
-    Stale,
-    /// Source failed integrity, attestation, or policy validation.
-    Invalid,
-    /// No source anchors apply (e.g., an initialized empty store with zero matches).
-    NotApplicable,
-    /// Source validity could not be verified.
-    #[default]
-    Unknown,
-}
-
-impl SourceValidityState {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Valid => "valid",
-            Self::MissingAnchor => "missing_anchor",
-            Self::Stale => "stale",
-            Self::Invalid => "invalid",
-            Self::NotApplicable => "not_applicable",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
-/// Canonical, exit-code-independent semantic outcome across memory and proof reads/writes.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TypedOutcomeStatus {
-    /// Independently verified proof or evidence passed all validation checks
-    /// with complete coverage and valid sources.
-    Verified,
-    /// Directly observed evidence present in scope (distinct from an
-    /// independently validated verification proof).
-    Observed,
-    /// Initialized store/scope inspected with complete coverage and zero hits.
-    Empty,
-    /// Addressed workspace store does not exist (`workspace_store_missing`).
-    MissingStore,
-    /// Initialized store inspected cleanly, requested entity absent.
-    NotFound,
-    /// Complete coverage, below confidence floor (honest abstention).
-    Abstained,
-    /// Opposing evidence clusters, contradiction, or idempotency payload conflict.
-    Conflicting,
-    /// Idempotent replay matched existing key and payload without reinforcement.
-    AlreadyRecorded,
-    /// Evidence retrieved, but cited source anchor is missing or drifted;
-    /// current verification is withheld.
-    StaleSource,
-    /// Verification run failed, policy rejected, or integrity check failed.
-    Failed,
-    /// Referenced proof run is still in flight without a terminal result.
-    InFlight,
-    /// Coverage is incomplete, run record is missing, or provenance cannot be
-    /// verified; preserves explicit uncertainty instead of fabricating success.
-    Unknown,
-}
-
-impl TypedOutcomeStatus {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Verified => "verified",
-            Self::Observed => "observed",
-            Self::Empty => "empty",
-            Self::MissingStore => "missing_store",
-            Self::NotFound => "not_found",
-            Self::Abstained => "abstained",
-            Self::Conflicting => "conflicting",
-            Self::AlreadyRecorded => "already_recorded",
-            Self::StaleSource => "stale_source",
-            Self::Failed => "failed",
-            Self::InFlight => "in_flight",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
-/// Stable identifiers linking an outcome to its workspace, entity, proof run,
-/// or idempotency key independent of process exit status.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OutcomeRunIdentity {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fingerprint_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entity_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_hash: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command_hash: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub idempotency_key: Option<String>,
-}
+pub const PROOF_OUTCOME_VIEW_SCHEMA_V1: &str = ee_decision::proof::PROOF_OUTCOME_VIEW_SCHEMA_V1;
 
 /// Exit-code-independent typed outcome exported across library and CLI calls.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -271,443 +135,60 @@ impl TypedEvidenceOutcome {
         error: &DomainError,
         passive_read_only: bool,
     ) -> Self {
-        let surface = surface.into();
-        let code = error.code().to_owned();
-        let (status, coverage, source_validity, incomplete_reasons) = match error {
-            DomainError::WorkspaceStoreMissing { .. } => (
-                TypedOutcomeStatus::MissingStore,
-                EvidenceCoverageState::Incomplete,
-                SourceValidityState::Unknown,
-                vec!["workspace_store_missing".to_owned()],
-            ),
-            DomainError::NotFound { .. } => (
-                TypedOutcomeStatus::NotFound,
-                EvidenceCoverageState::Complete,
-                SourceValidityState::NotApplicable,
-                Vec::new(),
-            ),
-            DomainError::UsageCodeWithDetails { code: err_code, .. }
-                if *err_code == "remember_idempotency_conflict" =>
-            {
-                (
-                    TypedOutcomeStatus::Conflicting,
-                    EvidenceCoverageState::Complete,
-                    SourceValidityState::Invalid,
-                    Vec::new(),
-                )
-            }
-            DomainError::UnsatisfiedDegradedMode { .. } => (
-                TypedOutcomeStatus::Abstained,
-                EvidenceCoverageState::Incomplete,
-                SourceValidityState::Unknown,
-                vec!["unsatisfied_degraded_mode".to_owned()],
-            ),
-            DomainError::PolicyDenied { .. } => (
-                TypedOutcomeStatus::Failed,
-                EvidenceCoverageState::Incomplete,
-                SourceValidityState::Invalid,
-                vec!["policy_denied".to_owned()],
-            ),
-            DomainError::MigrationRequired { .. } => (
-                TypedOutcomeStatus::Unknown,
-                EvidenceCoverageState::Incomplete,
-                SourceValidityState::Unknown,
-                vec!["migration_required".to_owned()],
-            ),
-            _ => (
-                TypedOutcomeStatus::Failed,
-                EvidenceCoverageState::Incomplete,
-                SourceValidityState::Unknown,
-                vec![code.clone()],
-            ),
+        let entity_id = match error {
+            DomainError::NotFound { id, .. } => Some(id.clone()),
+            _ => None,
         };
-        let mut outcome = Self::new(
+        ee_decision::outcomes::TypedEvidenceOutcome::from_error_code(
             surface,
-            status,
-            coverage,
-            source_validity,
+            error.code(),
+            entity_id,
             passive_read_only,
         )
-        .with_reason_codes([code])
-        .with_incomplete_coverage_reasons(incomplete_reasons);
-        if let DomainError::NotFound { id, .. } = error {
-            outcome.run_identity.entity_id = Some(id.clone());
-        }
-        outcome
+        .into()
     }
 
     /// Decode a CLI JSON response (`ee.response.v2` or `ee.error.v2`) into the
     /// canonical [`TypedEvidenceOutcome`] for differential CLI-vs-library parity.
     #[must_use]
     pub fn from_cli_json(surface: &str, envelope: &JsonValue) -> Option<Self> {
-        let schema = envelope.get("schema").and_then(JsonValue::as_str)?;
-        if schema == "ee.error.v2" {
-            let code = envelope
-                .pointer("/error/code")
-                .and_then(JsonValue::as_str)?;
-            let passive_read_only = matches!(
-                surface,
-                "resume" | "orient" | "pack" | "ask" | "why" | "proof_admit" | "proof_status"
-            );
-            let (status, coverage, source_validity, incomplete_reasons) = match code {
-                "workspace_store_missing" => (
-                    TypedOutcomeStatus::MissingStore,
-                    EvidenceCoverageState::Incomplete,
-                    SourceValidityState::Unknown,
-                    vec!["workspace_store_missing".to_owned()],
-                ),
-                "not_found" => (
-                    TypedOutcomeStatus::NotFound,
-                    EvidenceCoverageState::Complete,
-                    SourceValidityState::NotApplicable,
-                    Vec::new(),
-                ),
-                "remember_idempotency_conflict" => (
-                    TypedOutcomeStatus::Conflicting,
-                    EvidenceCoverageState::Complete,
-                    SourceValidityState::Invalid,
-                    Vec::new(),
-                ),
-                "unsatisfied_degraded_mode" => (
-                    TypedOutcomeStatus::Abstained,
-                    EvidenceCoverageState::Incomplete,
-                    SourceValidityState::Unknown,
-                    vec!["unsatisfied_degraded_mode".to_owned()],
-                ),
-                "migration_required" => (
-                    TypedOutcomeStatus::Unknown,
-                    EvidenceCoverageState::Incomplete,
-                    SourceValidityState::Unknown,
-                    vec!["migration_required".to_owned()],
-                ),
-                "policy_denied" => (
-                    TypedOutcomeStatus::Failed,
-                    EvidenceCoverageState::Incomplete,
-                    SourceValidityState::Invalid,
-                    vec!["policy_denied".to_owned()],
-                ),
-                _ => (
-                    TypedOutcomeStatus::Failed,
-                    EvidenceCoverageState::Incomplete,
-                    SourceValidityState::Unknown,
-                    vec![code.to_owned()],
-                ),
-            };
-            return Some(
-                Self::new(
-                    surface,
-                    status,
-                    coverage,
-                    source_validity,
-                    passive_read_only,
-                )
-                .with_reason_codes([code])
-                .with_incomplete_coverage_reasons(incomplete_reasons),
-            );
-        }
+        ee_decision::outcomes::TypedEvidenceOutcome::from_cli_json(surface, envelope)
+            .map(Into::into)
+    }
+}
 
-        // Direct embedded outcome object emitted by `ask`, `why`, `proof admit`, `proof status`.
-        for pointer in ["/data/evidenceOutcome", "/data/outcome"] {
-            if let Some(raw) = envelope.pointer(pointer)
-                && let Ok(mut parsed) = serde_json::from_value::<Self>(raw.clone())
-            {
-                parsed.canonicalize();
-                return Some(parsed);
-            }
-        }
-
-        // Surface-specific projection for envelopes whose wire schema keeps
-        // existing fields unchanged (`resume`, `pack`, `remember`, `orient`).
-        match surface {
-            "resume" => decode_resume_cli_outcome(envelope),
-            "pack" => decode_pack_cli_outcome(envelope),
-            "remember" => decode_remember_cli_outcome(envelope),
-            "orient" => decode_orient_cli_outcome(envelope),
-            _ => None,
+impl From<ee_decision::outcomes::TypedEvidenceOutcome> for TypedEvidenceOutcome {
+    fn from(value: ee_decision::outcomes::TypedEvidenceOutcome) -> Self {
+        Self {
+            schema: value.schema,
+            surface: value.surface,
+            status: value.status,
+            coverage: value.coverage,
+            source_validity: value.source_validity,
+            run_identity: value.run_identity,
+            verified: value.verified,
+            passive_read_only: value.passive_read_only,
+            reason_codes: value.reason_codes,
+            incomplete_coverage_reasons: value.incomplete_coverage_reasons,
         }
     }
 }
 
-fn collect_degraded_codes(envelope: &JsonValue) -> Vec<String> {
-    let mut codes = Vec::new();
-    for pointer in ["/degraded", "/data/degraded"] {
-        if let Some(items) = envelope.pointer(pointer).and_then(JsonValue::as_array) {
-            for item in items {
-                if let Some(code) = item.get("code").and_then(JsonValue::as_str) {
-                    codes.push(code.to_owned());
-                } else if let Some(code) = item.as_str() {
-                    codes.push(code.to_owned());
-                }
-            }
+impl From<TypedEvidenceOutcome> for ee_decision::outcomes::TypedEvidenceOutcome {
+    fn from(value: TypedEvidenceOutcome) -> Self {
+        Self {
+            schema: value.schema,
+            surface: value.surface,
+            status: value.status,
+            coverage: value.coverage,
+            source_validity: value.source_validity,
+            run_identity: value.run_identity,
+            verified: value.verified,
+            passive_read_only: value.passive_read_only,
+            reason_codes: value.reason_codes,
+            incomplete_coverage_reasons: value.incomplete_coverage_reasons,
         }
     }
-    codes.sort();
-    codes.dedup();
-    codes
-}
-
-fn decode_resume_cli_outcome(envelope: &JsonValue) -> Option<TypedEvidenceOutcome> {
-    let report = envelope.pointer("/data/report")?;
-    let continuity = report.get("continuityState").and_then(JsonValue::as_str)?;
-    let workspace_id = report
-        .get("workspaceId")
-        .and_then(JsonValue::as_str)
-        .map(str::to_owned);
-    let mut reasons = collect_degraded_codes(envelope);
-    let mut incomplete = Vec::new();
-    if let Some(missing_entries) = report
-        .pointer("/evidenceLedger/missing")
-        .and_then(JsonValue::as_array)
-    {
-        for entry in missing_entries {
-            if let Some(code) = entry.get("code").and_then(JsonValue::as_str) {
-                reasons.push(code.to_owned());
-            }
-        }
-    }
-    if let Some(nearby_outcome) = report
-        .pointer("/nearbyStores/outcome")
-        .and_then(JsonValue::as_str)
-        && matches!(
-            nearby_outcome,
-            "truncated" | "truncated_registry_unavailable" | "unavailable"
-        )
-    {
-        incomplete.push(format!("nearby_store_discovery_{nearby_outcome}"));
-    }
-    let (status, coverage, source_validity) = match continuity {
-        "missing" => {
-            incomplete.push("workspace_store_uninitialized".to_owned());
-            (
-                TypedOutcomeStatus::MissingStore,
-                EvidenceCoverageState::Incomplete,
-                SourceValidityState::Unknown,
-            )
-        }
-        "empty" => (
-            TypedOutcomeStatus::Empty,
-            EvidenceCoverageState::Complete,
-            SourceValidityState::NotApplicable,
-        ),
-        "stale" => (
-            TypedOutcomeStatus::StaleSource,
-            EvidenceCoverageState::Complete,
-            SourceValidityState::Stale,
-        ),
-        "conflicting" => (
-            TypedOutcomeStatus::Conflicting,
-            EvidenceCoverageState::Complete,
-            SourceValidityState::Valid,
-        ),
-        "observed" => (
-            TypedOutcomeStatus::Observed,
-            EvidenceCoverageState::Complete,
-            SourceValidityState::Valid,
-        ),
-        "inferred_only" => {
-            incomplete.push("heuristic_inferred_only".to_owned());
-            (
-                TypedOutcomeStatus::Unknown,
-                EvidenceCoverageState::Incomplete,
-                SourceValidityState::Unknown,
-            )
-        }
-        _ => {
-            incomplete.push("resume_continuity_unknown".to_owned());
-            (
-                TypedOutcomeStatus::Unknown,
-                EvidenceCoverageState::Unknown,
-                SourceValidityState::Unknown,
-            )
-        }
-    };
-    let mut run_identity = OutcomeRunIdentity {
-        workspace_id,
-        ..OutcomeRunIdentity::default()
-    };
-    if let Some(scope_hash) = report
-        .pointer("/scopeEnforcement/scopeHash")
-        .and_then(JsonValue::as_str)
-    {
-        run_identity.fingerprint_id = Some(scope_hash.to_owned());
-    }
-    Some(
-        TypedEvidenceOutcome::new("resume", status, coverage, source_validity, true)
-            .with_run_identity(run_identity)
-            .with_reason_codes(reasons)
-            .with_incomplete_coverage_reasons(incomplete),
-    )
-}
-
-fn decode_pack_cli_outcome(envelope: &JsonValue) -> Option<TypedEvidenceOutcome> {
-    let data = envelope.get("data")?;
-    let pack = data.get("pack")?;
-    let item_count = pack
-        .get("items")
-        .and_then(JsonValue::as_array)
-        .map(Vec::len)
-        .unwrap_or(0);
-    let reasons: Vec<String> = collect_degraded_codes(envelope)
-        .into_iter()
-        .filter(|code| {
-            !crate::pack::is_non_canonical_telemetry_degradation_code(code)
-                && crate::pack::category_for_code(code).included_by_default()
-        })
-        .collect();
-    let has_missing_anchor = reasons
-        .iter()
-        .any(|code| code == "memory_drift_source_missing");
-    let has_changed_anchor = reasons
-        .iter()
-        .any(|code| code == "memory_drift_source_changed");
-    let has_unverifiable_anchor = reasons
-        .iter()
-        .any(|code| code == "memory_drift_source_unverifiable");
-    let mut incomplete = Vec::new();
-    for code in &reasons {
-        if matches!(
-            code.as_str(),
-            "semantic_unavailable"
-                | "embed_fallback"
-                | "search_lexical_only"
-                | "search_timeout"
-                | "index_unavailable"
-                | "memory_drift_report_partial"
-        ) {
-            incomplete.push(code.clone());
-        }
-    }
-    let source_validity = if has_missing_anchor {
-        SourceValidityState::MissingAnchor
-    } else if has_changed_anchor {
-        SourceValidityState::Stale
-    } else if has_unverifiable_anchor {
-        SourceValidityState::Unknown
-    } else if item_count == 0 {
-        SourceValidityState::NotApplicable
-    } else {
-        SourceValidityState::Valid
-    };
-    let coverage = if incomplete.is_empty() {
-        EvidenceCoverageState::Complete
-    } else {
-        EvidenceCoverageState::Incomplete
-    };
-    let status = if has_missing_anchor || has_changed_anchor {
-        TypedOutcomeStatus::StaleSource
-    } else if item_count == 0 {
-        if coverage == EvidenceCoverageState::Complete {
-            TypedOutcomeStatus::Empty
-        } else {
-            TypedOutcomeStatus::Unknown
-        }
-    } else {
-        TypedOutcomeStatus::Observed
-    };
-    let run_id = data
-        .get("ledgerPackId")
-        .and_then(JsonValue::as_str)
-        .or_else(|| pack.get("hash").and_then(JsonValue::as_str))
-        .map(str::to_owned);
-    Some(
-        TypedEvidenceOutcome::new("pack", status, coverage, source_validity, true)
-            .with_run_identity(OutcomeRunIdentity {
-                run_id,
-                ..OutcomeRunIdentity::default()
-            })
-            .with_reason_codes(reasons)
-            .with_incomplete_coverage_reasons(incomplete),
-    )
-}
-
-fn decode_remember_cli_outcome(envelope: &JsonValue) -> Option<TypedEvidenceOutcome> {
-    let data = envelope.get("data")?;
-    let status_str = data
-        .get("status")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("created");
-    let entity_id = data
-        .get("memoryId")
-        .or_else(|| data.get("id"))
-        .and_then(JsonValue::as_str)
-        .map(str::to_owned);
-    let workspace_id = data
-        .get("workspaceId")
-        .and_then(JsonValue::as_str)
-        .map(str::to_owned);
-    let idempotency_key = data
-        .get("idempotencyKey")
-        .and_then(JsonValue::as_str)
-        .map(str::to_owned);
-    let (status, reason) = match status_str {
-        "already_recorded" => (TypedOutcomeStatus::AlreadyRecorded, "already_recorded"),
-        "reinforced" => (TypedOutcomeStatus::Observed, "reinforced"),
-        _ => (TypedOutcomeStatus::Observed, "created"),
-    };
-    Some(
-        TypedEvidenceOutcome::new(
-            "remember",
-            status,
-            EvidenceCoverageState::Complete,
-            SourceValidityState::Valid,
-            false,
-        )
-        .with_run_identity(OutcomeRunIdentity {
-            workspace_id,
-            entity_id,
-            idempotency_key,
-            ..OutcomeRunIdentity::default()
-        })
-        .with_reason_codes([reason]),
-    )
-}
-
-fn decode_orient_cli_outcome(envelope: &JsonValue) -> Option<TypedEvidenceOutcome> {
-    let data = envelope.get("data")?;
-    let reasons: Vec<String> = collect_degraded_codes(envelope)
-        .into_iter()
-        .filter(|code| !crate::pack::is_non_canonical_telemetry_degradation_code(code))
-        .collect();
-    let has_items = data
-        .pointer("/fastContent/recent")
-        .and_then(JsonValue::as_array)
-        .is_some_and(|items| !items.is_empty())
-        || data
-            .pointer("/fastContent/relevant")
-            .and_then(JsonValue::as_array)
-            .is_some_and(|items| !items.is_empty())
-        || data
-            .pointer("/pack/items")
-            .and_then(JsonValue::as_array)
-            .is_some_and(|items| !items.is_empty());
-    let mut incomplete = Vec::new();
-    for code in &reasons {
-        if code.contains("unavailable") || code.contains("truncated") || code.contains("missing") {
-            incomplete.push(code.clone());
-        }
-    }
-    let coverage = if incomplete.is_empty() {
-        EvidenceCoverageState::Complete
-    } else {
-        EvidenceCoverageState::Incomplete
-    };
-    let status = if has_items {
-        TypedOutcomeStatus::Observed
-    } else if coverage == EvidenceCoverageState::Complete {
-        TypedOutcomeStatus::Empty
-    } else {
-        TypedOutcomeStatus::Unknown
-    };
-    let source_validity = if has_items {
-        SourceValidityState::Valid
-    } else {
-        SourceValidityState::NotApplicable
-    };
-    Some(
-        TypedEvidenceOutcome::new("orient", status, coverage, source_validity, true)
-            .with_reason_codes(reasons)
-            .with_incomplete_coverage_reasons(incomplete),
-    )
 }
 
 // ============================================================================

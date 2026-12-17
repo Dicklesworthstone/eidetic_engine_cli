@@ -22,6 +22,7 @@ pub mod core;
 pub mod curate;
 pub mod daemon;
 pub mod db;
+pub use ee_decision as decision;
 pub mod eval;
 pub mod graph;
 pub mod hooks;

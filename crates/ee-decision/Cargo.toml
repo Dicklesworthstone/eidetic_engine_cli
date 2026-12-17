@@ -1,0 +1,30 @@
+[package]
+name = "ee-decision"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Portable, dependency-clean Eidetic Engine decision library with injected records, clock, search, cancellation, digest, and byte accounting."
+repository = "https://github.com/Dicklesworthstone/eidetic_engine_cli"
+documentation = "https://docs.rs/ee-decision"
+keywords = ["memory", "agents", "decision", "deterministic", "portable"]
+categories = ["algorithms", "data-structures", "development-tools"]
+publish = true
+
+[lib]
+name = "ee_decision"
+path = "src/lib.rs"
+
+[dependencies]
+blake3 = "1.8.9"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["arbitrary_precision", "preserve_order"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+expect_used = "warn"

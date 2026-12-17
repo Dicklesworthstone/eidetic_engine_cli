@@ -55,6 +55,8 @@ mod plan_doc_completeness;
 mod plan_drift_gate;
 #[path = "../policy_secret_detector_corpora.rs"]
 mod policy_secret_detector_corpora;
+#[path = "../portable_decision_library_acceptance.rs"]
+mod portable_decision_library_acceptance;
 #[path = "../posture_aggregation_unit.rs"]
 mod posture_aggregation_unit;
 #[path = "../ppr_context_pack.rs"]

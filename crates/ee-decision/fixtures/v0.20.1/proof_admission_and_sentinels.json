@@ -1,0 +1,71 @@
+{
+  "schema": "ee.decision.v1",
+  "cliVersion": "0.20.1",
+  "evaluatedAt": "2027-06-15T12:00:00Z",
+  "workspaceId": "wsp_portable_proof_sentinel",
+  "commandClass": "cargo_test_locked",
+  "commandHash": "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "currentSourceHash": "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "staleSourceHash": "blake3:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "sentinels": [
+    {
+      "sentinelId": "sent_fresh_01",
+      "memoryId": "mem_01SENT00000000000000000001",
+      "kind": "file_hash_or_marker",
+      "target": "docs/policy.md",
+      "enabled": true,
+      "maxAgeSecs": 3600,
+      "expectedDigest": "blake3:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    },
+    {
+      "sentinelId": "sent_stale_02",
+      "memoryId": "mem_01SENT00000000000000000001",
+      "kind": "file_hash_or_marker",
+      "target": "docs/old.md",
+      "enabled": true,
+      "maxAgeSecs": 60,
+      "expectedDigest": "blake3:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    },
+    {
+      "sentinelId": "sent_drifted_03",
+      "memoryId": "mem_01SENT00000000000000000001",
+      "kind": "json_value_compare",
+      "target": "config.json#retries<=3",
+      "enabled": true,
+      "compareOperator": "le",
+      "expectedValue": 3
+    },
+    {
+      "sentinelId": "sent_hidden_99",
+      "memoryId": "mem_01SENT00000000000000000099",
+      "kind": "path_exists",
+      "target": "secret/hidden.md",
+      "enabled": true
+    }
+  ],
+  "observations": [
+    {
+      "sentinelId": "sent_fresh_01",
+      "observedAt": "2027-06-15T11:45:00Z",
+      "sourcePresent": true,
+      "observedDigest": "blake3:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    },
+    {
+      "sentinelId": "sent_stale_02",
+      "observedAt": "2027-06-15T10:00:00Z",
+      "sourcePresent": true,
+      "observedDigest": "blake3:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    },
+    {
+      "sentinelId": "sent_drifted_03",
+      "observedAt": "2027-06-15T11:55:00Z",
+      "sourcePresent": true,
+      "observedValue": 9
+    },
+    {
+      "sentinelId": "sent_hidden_99",
+      "observedAt": "2027-06-15T11:55:00Z",
+      "sourcePresent": false
+    }
+  ]
+}

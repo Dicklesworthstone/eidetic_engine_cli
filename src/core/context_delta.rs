@@ -584,7 +584,7 @@ impl ContextDeltaError {
         )
     }
 
-    pub(crate) fn unsupported_digest_version(reason: &'static str) -> Self {
+    pub(crate) fn unsupported_digest_version(reason: &str) -> Self {
         Self::with_kind(
             ContextDeltaErrorKind::UnsupportedDigestVersion,
             format!("context delta cannot be applied: {reason}; request a fresh full pack"),
@@ -701,27 +701,20 @@ pub fn canonical_context_delta_snapshot_bytes(
 
 #[must_use]
 pub fn compute_canonical_context_delta_snapshot_digest(canonical_bytes: &[u8]) -> String {
-    let digest = blake3::hash(canonical_bytes);
-    format!(
-        "{CONTEXT_DELTA_SNAPSHOT_DIGEST_PREFIX_V1}{}",
-        digest.to_hex()
-    )
+    ee_decision::context_delta::compute_canonical_context_delta_snapshot_digest(canonical_bytes)
 }
 
 pub(crate) fn validate_canonical_snapshot_digest_format(
     digest: &str,
 ) -> Result<(), ContextDeltaError> {
-    if let Some(hex) = digest.strip_prefix(CONTEXT_DELTA_SNAPSHOT_DIGEST_PREFIX_V1) {
-        if hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-            return Ok(());
+    ee_decision::context_delta::validate_canonical_snapshot_digest_format(digest).map_err(|err| {
+        match err {
+            ee_decision::DecisionError::ContextDeltaInvalid { message, .. } => {
+                ContextDeltaError::unsupported_digest_version(&message)
+            }
+            other => ContextDeltaError::unsupported_digest_version(&other.to_string()),
         }
-        return Err(ContextDeltaError::unsupported_digest_version(
-            "truncated or malformed canonical pack digest",
-        ));
-    }
-    Err(ContextDeltaError::unsupported_digest_version(
-        "unsupported or unversioned canonical pack digest version",
-    ))
+    })
 }
 
 impl fmt::Display for ContextDeltaError {
