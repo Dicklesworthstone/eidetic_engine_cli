@@ -54,9 +54,9 @@ SETUP = {
 }
 ROOTS = {"HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"}
 # end_temp_workspace can restore these even after a fresh child setup.
-SAVED_ROOTS = {name: f"_HARNESS_SAVED_{name}" for name in ROOTS | {"XDG_RUNTIME_DIR"}}
+SAVED_ROOTS = {name: f"_HARNESS_SAVED_{name}" for name in ROOTS | {"XDG_RUNTIME_DIR", "EE_PROFILE"}}
 REDIRECTS = {
-    "EE_DATABASE_PATH", "EE_INDEX_DIR", "EE_WORKSPACE", "EE_WORKSPACE_REGISTRY",
+    "EE_DATABASE_PATH", "EE_INDEX_DIR", "EE_WORKSPACE", "EE_WORKSPACE_REGISTRY", "EE_PROFILE",
     "EE_SHARDS_DIR", "XDG_RUNTIME_DIR", "EE_FLIGHT_RECORDER_DIR",
     "EE_AMBIENT_CONTEXT_STATE_DIR", "EE_L2_PACK_CACHE_DIR", "EE_REFLECTION_HMAC_KEY_PATH",
     "CASS_DATA_DIR", "CASS_DB_PATH", "EE_CASS_BINARY", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
@@ -96,11 +96,18 @@ ENV_EXPANSION = re.compile(r"""\\.|'[^']*'|"(?:[^"\\]|\\.)*"|\$|\{(?=[^,}]*,[^}]
 STANDALONE = re.compile(
     rf"(?P<export>export\s+)?(?P<assignments>{ASSIGNMENT.pattern}(?:\s+{ASSIGNMENT.pattern})*)(?:\s+#.*)?"
 )
+# Recognize a path only in command position. A value such as NOTE=/bin/ee
+# is still an env assignment, and -C/tmp/ee is an option with an operand.
+EE_PATH = (
+    r"""(?!["']?-)(?:(?:[^\s'"\\;&|()=<>]|\\.|'[^'=]*'|"(?:[^"\\=]|\\.)*")*/ee|"""
+    r"""'[^'=]*/ee'|"(?:[^"\\=]|\\.)*/ee")"""
+)
 EE_COMMAND = re.compile(
+    rf"""(?:{EE_PATH}|"""
     r"""["']?(?:\$\{?(?:REAL_EE|LIVE_EE_BIN|EE_BIN(?:ARY|_RESOLVED|_ABS)?)\}?|ee|"""
     r"""harness_ee(?:_with_env|_expect_error|_timed)?|run_ee(?:_json)?(?:_env)?|ee_json|ee_workspace|"""
     r"""run_capture|capture_ee|ee_capture|invoke_ee|ee_assert_(?:ok|fail|json|exit))"""
-    r"""["']?(?=[\s;&|)]|$)"""
+    r"""["']?)(?=[\s;&|)<>]|$)"""
 )
 # Require a command here. An optional prefix alone would consume the
 # start of a substitution such as result=$(ee status) as an assignment.
@@ -686,6 +693,10 @@ def self_test() -> int:
     arm("teardown can restore a runtime redirect",
         isolation_status(harness + setup + "export XDG_RUNTIME_DIR=/other\n" + temporary + finish + spawn)
         == "unresolved")
+    profile = harness + setup + "export EE_PROFILE=custom\n" + temporary
+    arm("temporary setup clears the profile", isolation_status(profile + spawn) == "isolated")
+    arm("teardown restores a profile override",
+        isolation_status(profile + finish + spawn) == "unresolved")
     reader = 'read_pack() { "$EE_BIN" pack query; }\n'
     capture = 'result="$(read_pack "$query")"\n'
     prepare = source + "prepare() { " + setup.strip() + "; }\n"
@@ -860,7 +871,30 @@ def self_test() -> int:
         spawns_ee(driver) and isolation_status(driver) == "unresolved")
     arm("a log description alone is not a launch", not spawns_ee('command="resolve ee binary"'))
     for command in (
+        "exec ./ee status",
+        'command -- "/tmp/test bin/ee" status',
+        "'/tmp/a b'/ee status",
+        '"$ROOT/bin/ee" status',
+        "result=$(/usr/local/bin/ee)",
+        "./target/release/ee>result",
+    ):
+        arm(f"direct path launch {command!r}", unisolated_shell_spawn(command) == 1)
+        arm(f"protected path launch {command!r}",
+            isolation_status(source + setup + command) == "isolated")
+    for command in (
+        'echo "/tmp/test bin/ee" status',
+        'export BIN=/bin/ee',
+        'env "NOTE=/bin/ee" echo sample',
+        'env -C/tmp/ee echo sample',
+        'env -u /tmp/ee echo sample',
+        "exec ./ee-helper status",
+    ):
+        arm(f"path outside command position {command!r}", not spawns_ee(command))
+    for command in (
         "env -u HOME ee status",
+        'env -u HOME "$ROOT/bin/ee" status',
+        "env -S 'env -u HOME ./ee status'",
+        "env -i ./target/release/ee status",
         "env env -u HOME ee status",
         "env -- /usr/bin/env -uHOME ee status",
         "env HOME=/other 'env' -u HOME ee status",
