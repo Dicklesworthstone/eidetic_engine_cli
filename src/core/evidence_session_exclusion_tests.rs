@@ -670,6 +670,42 @@ fn acceptance_1_similar_sessions_durable_exclusion_survives_restart_reimport_ext
 
 #[test]
 fn acceptance_2_race_import_with_exclusion_crash_rollback_cache_and_recovery() -> TestResult {
+    // An existing global store makes --no-global emit an advisory, which
+    // correctly bypasses L2 replay. Give this case its own home and cache
+    // without changing the environment of other tests in this process.
+    const CHILD: &str = "EE_TEST_SESSION_EXCLUSION_CACHE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().canonicalize()?;
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .arg("--exact")
+            .arg("core::evidence::session::exclusion_tests::acceptance_2_race_import_with_exclusion_crash_rollback_cache_and_recovery")
+            .current_dir(&home)
+            .env_clear()
+            .envs(
+                ["PATH", "TMPDIR", "LD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"]
+                    .into_iter()
+                    .filter_map(|key| std::env::var_os(key).map(|value| (key, value))),
+            )
+            .env(CHILD, "1")
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("EE_L2_PACK_CACHE_DIR", home.join("pack-l2"))
+            .env("EE_EMBED_DOWNLOAD", "off")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success()
+                && stdout.lines().any(|line| {
+                    line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")
+                }),
+            "isolated exclusion case did not pass ({})\n{stdout}\n{}",
+            child.status,
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return Ok(());
+    }
+
     // --- Part A: Race an in-flight import against durable exclusion on two OS threads ---
     let root = tempfile::tempdir()?;
     let workspace = root.path().join("workspace");
@@ -904,6 +940,11 @@ fn acceptance_2_race_import_with_exclusion_crash_rollback_cache_and_recovery() -
             .as_ref()
             .is_some_and(|r| r.was_cache_hit),
         "L2 pack cache receipt must confirm cache hit before exclusion"
+    );
+    assert_eq!(
+        warm_pack.l2_store_receipt.as_ref().map(|r| &r.key),
+        first_pack.l2_store_receipt.as_ref().map(|r| &r.key),
+        "the read-only request must reuse the producer's exact entry"
     );
     assert!(
         context_response_dump(&warm_pack.response).contains("Cached context canary"),
