@@ -2500,6 +2500,31 @@ mod tests {
         apply_schema_migrations_deterministically(&source).map_err(|error| error.to_string())?;
         seed_two_workspace_source(&source)?;
         seed_recorder_link_fanout(&source)?;
+        for workspace in [WSP_A, WSP_B] {
+            source
+                .execute_raw(&format!(
+                    "INSERT INTO situation_records (situation_id, workspace_scope, schema_version,
+                     input_hash, category, confidence, confidence_score, adopted_by, created_at,
+                     adopted_at, classifier_algorithm, classifier_version, build_version)
+                     VALUES ('sit_{workspace}', '{workspace}', 'v1', '{HASH_A}', 'debugging',
+                     'high', 0.9, 'operator', '{MIGRATION_AUDIT_TIMESTAMP}',
+                     '{MIGRATION_AUDIT_TIMESTAMP}', 'rules', '1', '1')"
+                ))
+                .map_err(|error| error.to_string())?;
+        }
+        // A fresh shard seeds its own defaults. Row counts alone cannot
+        // distinguish them from a policy changed in the source.
+        source
+            .execute_raw(
+                "UPDATE curation_ttl_policies SET threshold_seconds = 1234
+                 WHERE id = 'curation.proposed.default'",
+            )
+            .map_err(|error| error.to_string())?;
+        let policies = source
+            .list_curation_ttl_policies()
+            .map_err(|error| error.to_string())?;
+        let policy_count = u64::try_from(policies.len()).map_err(|error| error.to_string())?;
+        assert!(policies.iter().any(|row| row.threshold_seconds == 1234));
         let surface = crate::models::CreateMemoryAnchorInput::from_stored_code_surface(
             MEM_A,
             crate::models::MemoryAnchorKind::Path,
@@ -2619,6 +2644,36 @@ mod tests {
             (&shard_a, WSP_A, "run_alpha", "run_bravo"),
             (&shard_b, WSP_B, "run_bravo", "run_alpha"),
         ] {
+            let situation = shard
+                .get_situation_record(&format!("sit_{workspace}"))
+                .map_err(|error| error.to_string())?;
+            let copied_policies = shard
+                .list_curation_ttl_policies()
+                .map_err(|error| error.to_string())?;
+            assert_eq!(
+                (situation.is_some(), copied_policies == policies),
+                (true, true),
+                "the adopted situation and exact curation policies must survive fan-out"
+            );
+            let situation = situation.ok_or("missing adopted situation")?;
+            assert_eq!(situation.workspace_scope, workspace);
+            assert_eq!(situation.adopted_by.as_deref(), Some("operator"));
+            assert_eq!(
+                scalar_count(shard, "SELECT COUNT(*) FROM situation_records")?,
+                1
+            );
+            let receipt = first
+                .workspaces
+                .iter()
+                .find(|row| row.workspace_id == workspace)
+                .ok_or("missing workspace copy receipt")?;
+            for (table, count) in [
+                ("situation_records", 1),
+                ("curation_ttl_policies", policy_count),
+            ] {
+                assert_eq!(receipt.row_counts_by_table.get(table), Some(&count));
+                assert_eq!(receipt.copied_row_counts_by_table.get(table), Some(&count));
+            }
             let runs = shard
                 .list_recorder_runs_for_recovery(workspace)
                 .map_err(|error| error.to_string())?;
@@ -2891,13 +2946,26 @@ mod tests {
         let shard_path = workspace.shard_path.as_ref().ok_or("missing shard path")?;
         let shard =
             DbConnection::open_file_read_only(shard_path).map_err(|error| error.to_string())?;
-        for table in ["workspaces", "memories", "pack_items", "audit_log"] {
+        for table in [
+            "workspaces",
+            "memories",
+            "pack_items",
+            "audit_log",
+            "situation_records",
+        ] {
             assert_eq!(
                 scalar_count(&shard, &format!("SELECT COUNT(*) FROM {table}"))?,
                 0,
                 "failed verification committed rows in {table}"
             );
         }
+        assert_eq!(
+            scalar_count(
+                &shard,
+                "SELECT COUNT(*) FROM curation_ttl_policies WHERE threshold_seconds = 1234",
+            )?,
+            0
+        );
         Ok(())
     }
 
