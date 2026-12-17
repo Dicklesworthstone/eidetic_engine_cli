@@ -10,6 +10,8 @@
 //! * refuses to advance when the planner reported blockers, returning an
 //!   `Outcome::Blocked` report rather than partially mutating state;
 //! * copies workspace-owned rows and shared curation policies into each shard;
+//! * leaves retrieval affinity cold so the next accumulation reads local
+//!   positions in the copied pack and audit histories;
 //! * writes a thin catalog row for each migrated workspace with source,
 //!   target, rollback, and verification hashes;
 //! * uses stable ordering, fixed schema-migration timestamps, and deterministic
@@ -57,6 +59,13 @@ const MIGRATION_AUDIT_ACTION: &str = "migration.shard_fanout";
 const MIGRATION_ACTOR: &str = "ee migrate shard-fanout";
 const CATALOG_TABLE: &str = "shard_fanout_catalog";
 const POLICY_TABLE: &str = "curation_ttl_policies";
+// A cursor stores source database rowids. Partitioning packs and rechaining
+// audits both change those positions. As on backup restore, rebuild the
+// weights and cursor together or the first local pass will double count.
+const REBUILD_ON_SHARD: [&str; 2] = [
+    "retrieval_affinity_cursor",
+    "retrieval_affinity_accumulation",
+];
 const MIGRATION_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS ee_schema_migrations (
     version INTEGER PRIMARY KEY CHECK (version > 0),
     name TEXT NOT NULL CHECK (length(trim(name)) > 0),
@@ -579,7 +588,15 @@ fn annotate_workspace_row_counts(
     plan: &mut ShardFanoutMigrationPlan,
 ) -> Result<(), DomainError> {
     for workspace in &mut plan.workspaces {
-        let counts = workspace_row_counts(source, source_tables, &workspace.workspace_id, None)?;
+        let mut counts =
+            workspace_row_counts(source, source_tables, &workspace.workspace_id, None)?;
+        // Keep explicit zeroes in the plan. Normal target counting still
+        // checks both tables, including on a previously catalogued copy.
+        for table in REBUILD_ON_SHARD {
+            if let Some(count) = counts.get_mut(table) {
+                *count = 0;
+            }
+        }
         workspace.planned_row_count = Some(counts.values().copied().sum());
         workspace.row_counts_by_table = counts;
     }
@@ -949,7 +966,10 @@ fn copy_workspace_to_shard(
             before_counts.remove(POLICY_TABLE);
         }
         for table in ordered_copy_tables(source_tables, &target_tables) {
-            if table == "audit_log" || table == POLICY_TABLE {
+            if table == "audit_log"
+                || table == POLICY_TABLE
+                || REBUILD_ON_SHARD.contains(&table.as_str())
+            {
                 continue;
             }
             copy_table_for_workspace(
@@ -1494,11 +1514,13 @@ fn copy_table_for_workspace(
         .map(|column| format!("row.{}", sqlite_identifier(column)))
         .collect::<Vec<_>>()
         .join(", ");
-    let order_by = columns
-        .iter()
-        .map(|column| format!("row.{}", sqlite_identifier(column)))
-        .collect::<Vec<_>>()
-        .join(", ");
+    // The pack ledger is consumed in admission order. Sorting by ID changes
+    // that order for backdated or caller-supplied identifiers.
+    let order_by = if table == "pack_records" {
+        "row.rowid"
+    } else {
+        select_columns.as_str()
+    };
     let sql = format!(
         "INSERT OR IGNORE INTO {} ({}) SELECT {} FROM {} AS row WHERE {} ORDER BY {}",
         sqlite_identifier(table),
@@ -2533,6 +2555,38 @@ mod tests {
     }
 
     #[test]
+    fn pack_conflicts_cannot_hide_behind_matching_counts() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let db = DbConnection::open_memory()?;
+        apply_schema_migrations_deterministically(&db)?;
+        seed_two_workspace_source(&db)?;
+        // The exact mirror in each pack represents one selection.
+        assert!(db.check_reference_integrity()?.is_clean());
+        // Move one rule to another rank. In the other pack add a different
+        // entity at the existing evidence rank. Both totals still match.
+        db.execute_raw(&format!(
+            "UPDATE pack_rule_items SET rank = 3 WHERE pack_id = '{PACK_A}';
+             INSERT INTO pack_rule_items (pack_id, rule_id, entity_revision, rank, section, \
+                 estimated_tokens, relevance, utility, why, provenance_json, trust_class) \
+             SELECT '{PACK_B}', id, '{HASH_B}', 2, 'procedural_rules', 5, 1, 1, \
+                 'check release', '{{}}', 'human_explicit' FROM procedural_rules WHERE workspace_id = '{WSP_B}';
+             UPDATE pack_records SET item_count = 3, used_tokens = 15"
+        ))?;
+        let report = db.check_reference_integrity()?;
+        assert_eq!(report.issues.len(), 2);
+        for (issue, (pack, observed)) in report.issues.iter().zip([
+            (PACK_A, "3 ranks, 2 entities"),
+            (PACK_B, "2 ranks, 3 entities"),
+        ]) {
+            assert_eq!(issue.code.as_str(), "pack_selection_conflict");
+            assert_eq!(issue.owner_id, pack);
+            assert_eq!(issue.actual.as_deref(), Some(observed));
+        }
+        assert!(check_migration_references(&db, "source").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn fanout_refuses_unassigned_links_and_miscounted_packs()
     -> Result<(), Box<dyn std::error::Error>> {
         assert_source_refused(
@@ -2672,6 +2726,121 @@ mod tests {
         let error =
             verify_source_audit(&source).expect_err("audit verify must parse each timestamp");
         assert!(!error.to_string().contains("PRIVATE_TIMESTAMP"));
+        Ok(())
+    }
+
+    #[test]
+    fn shard_affinity_rebuilds_once_from_local_pack_positions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::core::retrieval_affinity::accumulate_retrieval_affinity;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let path = root.join("source.db");
+        let source = DbConnection::open_file(&path)?;
+        apply_schema_migrations_deterministically(&source)?;
+        seed_two_workspace_source(&source)?;
+        let now = "2026-01-02T00:00:00Z";
+        let second = "mem_cccccccccccccccccccccccccc";
+        let beyond_cap = "mem_dddddddddddddddddddddddddd";
+        let later_pack = "pack_00000000000000000000000001";
+        // Rank two is occupied by a native rule. Rank 33 must stay outside
+        // the pair budget even when the memory-only projection is short.
+        for (id, rank) in [(second, 3), (beyond_cap, 33)] {
+            source.execute_raw(&format!(
+                "INSERT INTO memories (id, workspace_id, level, kind, content, confidence, utility, importance, created_at, updated_at) \
+                 VALUES ('{id}', '{WSP_A}', 'semantic', 'fact', 'item {rank}', 1, 1, 1, '{now}', '{now}');
+                 INSERT INTO pack_items (pack_id, memory_id, rank, section, estimated_tokens, relevance, utility, why) \
+                 VALUES ('{PACK_A}', '{id}', {rank}, 'decisions', 5, 1, 1, 'ranked memory')"
+            ))?;
+        }
+        // A later admission sorts first by ID. The last search observation
+        // belongs to B, so its rowid cannot be a valid cursor in A.
+        source.execute_raw(&format!(
+            "UPDATE pack_records SET item_count = 4, used_tokens = 20 WHERE id = '{PACK_A}';
+             INSERT INTO pack_records (id, workspace_id, query, profile, max_tokens, used_tokens, item_count, omitted_count, pack_hash, created_at) \
+             VALUES ('{later_pack}', '{WSP_A}', 'empty', 'compact', 100, 0, 0, 0, '{HASH_B}', '{now}');
+             INSERT INTO audit_log (id, workspace_id, timestamp, actor, action, target_type, target_id, details) \
+             VALUES ('audit_cccccccccccccccccccccccccc', '{WSP_B}', '{now}', 'tester', 'search.returned_mem', 'memory', '{MEM_B}', '{{\"queryHash\":\"other\",\"rank\":1}}')"
+        ))?;
+        let original = accumulate_retrieval_affinity(&source, WSP_A, now)?;
+        assert_eq!(
+            (original.pack_records_consumed, original.pairs_updated),
+            (2, 1)
+        );
+        assert!(original.search_cursor > 0);
+        let expected = source.list_retrieval_affinity_edges(WSP_A)?;
+        assert_eq!(expected.len(), 1);
+        assert_eq!(
+            (expected[0].0.as_str(), expected[0].1.as_str()),
+            (MEM_A, second)
+        );
+        assert!((expected[0].2 - 1.0 / 3.0).abs() < 1e-9);
+        source.wal_checkpoint(WalCheckpointMode::Truncate)?;
+        drop(source);
+
+        let plan = plan_shard_fanout_migration_from_database(path, Some(root.join("shards")))?;
+        let workspace = plan
+            .workspaces
+            .iter()
+            .find(|w| w.workspace_id == WSP_A)
+            .ok_or("missing A")?;
+        for table in REBUILD_ON_SHARD {
+            assert_eq!(workspace.row_counts_by_table.get(table), Some(&0));
+        }
+        let report = apply_shard_fanout_migration(&plan)?;
+        assert_eq!(report.outcome, ShardFanoutMigrationOutcome::Applied);
+        assert_eq!(
+            apply_shard_fanout_migration(&plan)?.outcome,
+            ShardFanoutMigrationOutcome::AlreadyApplied
+        );
+        // Exercise writes on a disposable copy. The catalogued image stays sealed.
+        let scratch = root.join("rebuild.db");
+        fs::copy(
+            workspace.shard_path.as_ref().ok_or("missing path")?,
+            &scratch,
+        )?;
+        let shard = DbConnection::open_file(&scratch)?;
+        assert_eq!(shard.retrieval_affinity_cursor(WSP_A)?, (0, 0));
+        assert!(shard.list_retrieval_affinity_edges(WSP_A)?.is_empty());
+        assert_eq!(
+            shard.list_pack_record_ids_for_recovery(WSP_A)?,
+            [PACK_A, later_pack]
+        );
+        let drift = shard.list_pack_items_for_memory_drift(WSP_A, 2)?;
+        assert_eq!(
+            drift.iter().map(|row| row.2.rank).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert!(matches!(
+            shard.get_pack_history_for_recovery(PACK_A),
+            Err(DbError::MalformedRow { message, .. }) if message.contains("memory_id")
+        ));
+        let local = accumulate_retrieval_affinity(&shard, WSP_A, now)?;
+        assert_eq!((local.pack_records_consumed, local.pairs_updated), (2, 1));
+        assert!(local.pack_cursor < original.pack_cursor);
+        assert_eq!(local.search_cursor, 0);
+        let replay = accumulate_retrieval_affinity(&shard, WSP_A, now)?;
+        assert_eq!((replay.pack_records_consumed, replay.pairs_updated), (0, 0));
+        assert_eq!(shard.list_retrieval_affinity_edges(WSP_A)?, expected);
+        // The first new row can reuse the old source cursor's number.
+        let fresh = "pack_00000000000000000000000002";
+        shard.execute_raw(&format!(
+            "INSERT INTO pack_records (id, workspace_id, query, profile, max_tokens, used_tokens, item_count, omitted_count, pack_hash, created_at) \
+             VALUES ('{fresh}', '{WSP_A}', 'new pair', 'compact', 100, 10, 2, 0, '{HASH_A}', '{now}');
+             INSERT INTO pack_items (pack_id, memory_id, rank, section, estimated_tokens, relevance, utility, why) VALUES \
+             ('{fresh}', '{MEM_A}', 1, 'decisions', 5, 1, 1, 'first'), \
+             ('{fresh}', '{second}', 2, 'decisions', 5, 1, 1, 'second')"
+        ))?;
+        let next = accumulate_retrieval_affinity(&shard, WSP_A, now)?;
+        assert_eq!((next.pack_records_consumed, next.pairs_updated), (1, 1));
+        assert_eq!(next.pack_cursor, original.pack_cursor);
+        let updated = shard.list_retrieval_affinity_edges(WSP_A)?;
+        assert_eq!(updated.len(), 1);
+        assert!((updated[0].2 - (1.0 / 3.0 + 0.5)).abs() < 1e-9);
+        let idle = accumulate_retrieval_affinity(&shard, WSP_A, now)?;
+        assert_eq!((idle.pack_records_consumed, idle.pairs_updated), (0, 0));
+        assert_eq!(shard.list_retrieval_affinity_edges(WSP_A)?, updated);
         Ok(())
     }
 

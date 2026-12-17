@@ -2309,12 +2309,16 @@ impl DbConnection {
         // The writer stores native rules and evidence separately. Historical
         // packs can also project them into pack_items. Only collapse a mirror
         // when both rank and the typed entity ID agree within the same pack.
-        let pack_item_count_mismatches = self.query_for(
+        // The per-table UNIQUE constraints cannot catch a rank reused by a
+        // different entity, or one entity assigned two ranks across tables.
+        let pack_selection_issues = self.query_for(
             DbOperation::Query,
-            "SELECT pr.id, pr.item_count, COALESCE(pi.actual_count, 0)
+            "SELECT pr.id, pr.item_count, COALESCE(pi.actual_count, 0),
+                    COALESCE(pi.rank_count, 0), COALESCE(pi.entity_count, 0)
              FROM pack_records pr
              LEFT JOIN (
-                SELECT pack_id, COUNT(*) AS actual_count
+                SELECT pack_id, COUNT(*) AS actual_count, COUNT(DISTINCT rank) AS rank_count,
+                       COUNT(DISTINCT entity_id) AS entity_count
                 FROM (
                     SELECT pack_id, rank, COALESCE(memory_id, rule_id, evidence_span_id) AS entity_id
                     FROM pack_items
@@ -2326,13 +2330,33 @@ impl DbConnection {
                 GROUP BY pack_id
              ) pi ON pi.pack_id = pr.id
              WHERE pr.item_count <> COALESCE(pi.actual_count, 0)
+                OR pi.actual_count <> pi.rank_count
+                OR pi.actual_count <> pi.entity_count
              ORDER BY pr.id ASC",
             &[],
         )?;
-        for row in pack_item_count_mismatches {
+        for row in pack_selection_issues {
             let pack_id = required_text(&row, 0, DbOperation::Query, "id")?.to_string();
             let expected_item_count = required_i64(&row, 1, DbOperation::Query, "item_count")?;
             let actual_item_count = required_i64(&row, 2, DbOperation::Query, "actual_count")?;
+            let ranks = required_i64(&row, 3, DbOperation::Query, "rank_count")?;
+            let entities = required_i64(&row, 4, DbOperation::Query, "entity_count")?;
+            if ranks != actual_item_count || entities != actual_item_count {
+                issues.push(ReferenceIntegrityIssue {
+                    scope: ReferenceIntegrityScope::PackRecord,
+                    code: ReferenceIntegrityCode::PackSelectionConflict,
+                    owner_id: pack_id.clone(),
+                    referenced_id: None,
+                    expected: Some(actual_item_count.to_string()),
+                    actual: Some(format!("{ranks} ranks, {entities} entities")),
+                    detail: format!(
+                        "pack record {pack_id} has {actual_item_count} selections but only {ranks} distinct ranks and {entities} distinct entities."
+                    ),
+                });
+            }
+            if actual_item_count == expected_item_count {
+                continue;
+            }
             issues.push(ReferenceIntegrityIssue {
                 scope: ReferenceIntegrityScope::PackRecord,
                 code: ReferenceIntegrityCode::PackItemCountMismatch,
@@ -3809,6 +3833,7 @@ pub enum ReferenceIntegrityCode {
     CrossWorkspacePackItem,
     CrossWorkspacePackOmission,
     PackItemCountMismatch,
+    PackSelectionConflict,
     PackOmissionCountMismatch,
 }
 
@@ -3820,6 +3845,7 @@ impl ReferenceIntegrityCode {
             Self::CrossWorkspacePackItem => "cross_workspace_pack_item",
             Self::CrossWorkspacePackOmission => "cross_workspace_pack_omission",
             Self::PackItemCountMismatch => "pack_item_count_mismatch",
+            Self::PackSelectionConflict => "pack_selection_conflict",
             Self::PackOmissionCountMismatch => "pack_omission_count_mismatch",
         }
     }
@@ -41563,7 +41589,8 @@ impl DbConnection {
         rows.first().map(stored_pack_record_from_row).transpose()
     }
 
-    /// Get pack items for a pack.
+    /// Load complete memory item rows for replay and recovery. Reject typed
+    /// projections this representation cannot round-trip instead of losing them.
     pub fn get_pack_items(&self, pack_id: &str) -> Result<Vec<StoredPackItem>> {
         let rows = self.query_for(
             DbOperation::Query,
@@ -41854,7 +41881,8 @@ impl DbConnection {
             .collect()
     }
 
-    /// Bounded pack-item admission for the memory-drift claim collector.
+    /// Bounded memory-item admission for the memory-drift claim collector.
+    /// Exclude native projections before applying the memory limit.
     ///
     /// The returned database-local `rowid` is an ordering cursor only. This
     /// legacy projection returns an explicit metadata type with no ledger body;
@@ -41867,7 +41895,7 @@ impl DbConnection {
     ) -> Result<Vec<(i64, StoredPackRecordMetadata, StoredPackItem)>> {
         let rows = self.query_for(
             DbOperation::Query,
-            "SELECT pr.id, pr.workspace_id, pr.query, pr.profile, pr.max_tokens, pr.used_tokens, pr.item_count, pr.omitted_count, pr.pack_hash, pr.degraded_json, pr.ledger_hash, pr.created_at, pr.created_by, pi.pack_id, pi.memory_id, pi.rank, pi.section, pi.estimated_tokens, pi.relevance, pi.utility, pi.why, pi.diversity_key, pi.provenance_json, pi.trust_class, pi.trust_subclass, pr.rowid FROM pack_items pi JOIN pack_records pr ON pi.pack_id = pr.id WHERE pr.workspace_id = ?1 ORDER BY pr.rowid DESC, pi.rank ASC, pi.memory_id ASC LIMIT ?2",
+            "SELECT pr.id, pr.workspace_id, pr.query, pr.profile, pr.max_tokens, pr.used_tokens, pr.item_count, pr.omitted_count, pr.pack_hash, pr.degraded_json, pr.ledger_hash, pr.created_at, pr.created_by, pi.pack_id, pi.memory_id, pi.rank, pi.section, pi.estimated_tokens, pi.relevance, pi.utility, pi.why, pi.diversity_key, pi.provenance_json, pi.trust_class, pi.trust_subclass, pr.rowid FROM pack_items pi JOIN pack_records pr ON pi.pack_id = pr.id WHERE pr.workspace_id = ?1 AND pi.memory_id IS NOT NULL ORDER BY pr.rowid DESC, pi.rank ASC, pi.memory_id ASC LIMIT ?2",
             &[
                 Value::Text(workspace_id.to_string()),
                 Value::BigInt(i64::from(limit)),
@@ -45710,6 +45738,33 @@ impl DbConnection {
             ));
         }
         Ok(out)
+    }
+
+    /// Only memory selections contribute affinity edges. Keep their original
+    /// ranks, including gaps occupied by native rules and evidence. Avoid
+    /// loading provenance and explanation bodies for this bounded projection.
+    pub(crate) fn pack_memory_ranks_for_affinity(
+        &self,
+        pack_id: &str,
+        max_rank: u32,
+    ) -> Result<Vec<(String, u32)>> {
+        self.query_for(
+            DbOperation::Query,
+            "SELECT memory_id, rank FROM pack_items
+             WHERE pack_id = ?1 AND memory_id IS NOT NULL AND rank <= ?2 ORDER BY rank",
+            &[
+                Value::Text(pack_id.to_owned()),
+                Value::BigInt(i64::from(max_rank)),
+            ],
+        )?
+        .iter()
+        .map(|row| {
+            Ok((
+                required_text(row, 0, DbOperation::Query, "memory_id")?.to_owned(),
+                required_u32(row, 1, DbOperation::Query, "rank")?,
+            ))
+        })
+        .collect()
     }
 
     /// New pack-record rows after `after_rowid`, bounded. Returns

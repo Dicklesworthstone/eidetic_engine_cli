@@ -40,7 +40,7 @@ pub const AFFINITY_HALF_LIFE_DAYS_DEFAULT: f64 = 30.0;
 pub const ACCUMULATION_BATCH_LIMIT: u32 = 512;
 
 /// Result-set size cap when expanding co-occurrence pairs, bounding the
-/// per-set pair expansion at `k·(k−1)/2` for `k ≤ 32`. Search observations
+/// per-set pair expansion at `k·(k−1)/2` for `k ≤ 32`. Packs and searches
 /// use original one-based result ranks, including native non-memory slots;
 /// a later storage page cannot reset this cap. Total pair work is O(rows · k),
 /// never O(n²) over the corpus.
@@ -192,12 +192,8 @@ fn accumulate_in_transaction(
             continue;
         }
         let event_at = parse_rfc3339(&created_at).ok_or_else(search_observation_error)?;
-        let items = connection.get_pack_items(&pack_id)?;
-        let mut ranked: Vec<(String, u32)> = items
-            .iter()
-            .map(|item| (item.memory_id.clone(), item.rank))
-            .collect();
-        ranked.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let ranked =
+            connection.pack_memory_ranks_for_affinity(&pack_id, RESULT_SET_PAIR_CAP as u32)?;
         report.pairs_updated += accumulate_pairs(&mut deltas, &ranked, event_at);
         report.pack_records_consumed += 1;
     }
