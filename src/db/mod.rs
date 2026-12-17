@@ -2258,6 +2258,7 @@ impl DbConnection {
                 required_text(&row, 4, DbOperation::Query, "provenance_json")?.to_string();
             if pack_item_cross_shard_reference_is_explicit(
                 &provenance_json,
+                &memory_id,
                 &pack_workspace_id,
                 &memory_workspace_id,
             ) {
@@ -2302,6 +2303,72 @@ impl DbConnection {
                 actual: Some(memory_workspace_id.clone()),
                 detail: format!(
                     "pack omission references memory in workspace {memory_workspace_id}, expected workspace {pack_workspace_id}."
+                ),
+            });
+        }
+
+        // Foreign keys prove existence, not ownership. The V126 parent
+        // guards predate pack_rule_items, and imported history may also
+        // predate the child guards. Check both projections, reporting a
+        // mirrored reference only once. Only the memory path above accepts
+        // explicit cross-shard provenance.
+        let native_references = self.query_for(
+            DbOperation::Query,
+            "SELECT i.pack_id, i.rule_id AS entity_id, p.workspace_id AS expected,
+                    r.workspace_id AS actual, i.omitted, 'rule' AS kind
+             FROM (
+                SELECT pack_id, rule_id, 0 AS omitted FROM pack_rule_items
+                UNION SELECT pack_id, rule_id, 0 FROM pack_items WHERE rule_id IS NOT NULL
+                UNION SELECT pack_id, rule_id, 1 FROM pack_omissions WHERE rule_id IS NOT NULL
+             ) i
+             JOIN pack_records p ON p.id = i.pack_id
+             JOIN procedural_rules r ON r.id = i.rule_id
+             WHERE p.workspace_id <> r.workspace_id
+             UNION ALL
+             SELECT i.pack_id, i.evidence_id, p.workspace_id,
+                    CASE WHEN p.workspace_id <> e.workspace_id THEN e.workspace_id ELSE s.workspace_id END,
+                    i.omitted,
+                    CASE WHEN p.workspace_id <> e.workspace_id THEN 'evidence' ELSE 'evidence session' END
+             FROM (
+                SELECT pack_id, evidence_id, 0 AS omitted FROM pack_evidence_items
+                UNION SELECT pack_id, evidence_span_id, 0 FROM pack_items WHERE evidence_span_id IS NOT NULL
+                UNION SELECT pack_id, evidence_span_id, 1 FROM pack_omissions WHERE evidence_span_id IS NOT NULL
+             ) i
+             JOIN pack_records p ON p.id = i.pack_id
+             JOIN evidence_spans e ON e.id = i.evidence_id
+             JOIN sessions s ON s.id = e.session_id
+             WHERE p.workspace_id <> e.workspace_id OR p.workspace_id <> s.workspace_id
+             ORDER BY 1, 5, 2",
+            &[],
+        )?;
+        for row in native_references {
+            let pack_id = required_text(&row, 0, DbOperation::Query, "pack_id")?;
+            let entity_id = required_text(&row, 1, DbOperation::Query, "entity_id")?;
+            let expected = required_text(&row, 2, DbOperation::Query, "expected")?;
+            let actual = required_text(&row, 3, DbOperation::Query, "actual")?;
+            let omitted = required_bool(&row, 4, DbOperation::Query, "omitted")?;
+            let kind = required_text(&row, 5, DbOperation::Query, "kind")?;
+            let (scope, code) = if omitted {
+                (
+                    ReferenceIntegrityScope::PackOmission,
+                    ReferenceIntegrityCode::CrossWorkspacePackOmission,
+                )
+            } else {
+                (
+                    ReferenceIntegrityScope::PackItem,
+                    ReferenceIntegrityCode::CrossWorkspacePackItem,
+                )
+            };
+            issues.push(ReferenceIntegrityIssue {
+                scope,
+                code,
+                owner_id: pack_id.to_owned(),
+                referenced_id: Some(entity_id.to_owned()),
+                expected: Some(expected.to_owned()),
+                actual: Some(actual.to_owned()),
+                detail: format!(
+                    "{} references {kind} in workspace {actual}, expected workspace {expected}.",
+                    scope.as_str()
                 ),
             });
         }
@@ -3887,12 +3954,24 @@ impl ReferenceIntegrityReport {
 
 fn pack_item_cross_shard_reference_is_explicit(
     provenance_json: &str,
+    memory_id: &str,
     pack_workspace_id: &str,
     memory_workspace_id: &str,
 ) -> bool {
     let Ok(provenance) = serde_json::from_str::<serde_json::Value>(provenance_json) else {
         return false;
     };
+    if provenance.get("schema").and_then(serde_json::Value::as_str)
+        != Some(crate::pack::PACK_ITEM_PROVENANCE_SCHEMA_V1)
+    {
+        return false;
+    }
+    // Bind one entry to this memory and both exact workspace IDs. Substring
+    // matches accept a note about another memory or a longer workspace ID.
+    let current = format!("Memory {memory_id} from cross_shard_read");
+    let selected = format!("Memory {memory_id} selected by cross_shard_read");
+    let origin = format!("origin_workspace_id={memory_workspace_id}");
+    let pack = format!("pack_workspace_id={pack_workspace_id}");
     provenance
         .get("entries")
         .and_then(serde_json::Value::as_array)
@@ -3902,9 +3981,15 @@ fn pack_item_cross_shard_reference_is_explicit(
                     .get("note")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or_default();
-                note.contains("cross_shard_read")
-                    && note.contains(&format!("origin_workspace_id={memory_workspace_id}"))
-                    && note.contains(&format!("pack_workspace_id={pack_workspace_id}"))
+                let mut fields = note.split(';').map(str::trim);
+                let subject = fields.next().unwrap_or_default();
+                (subject == current || subject == selected)
+                    && fields.next() == Some(origin.as_str())
+                    && fields.next() == Some(pack.as_str())
+                    && fields
+                        .next()
+                        .is_none_or(|s| s.starts_with("evidenceFreshness="))
+                    && fields.next().is_none()
             })
         })
 }
@@ -73605,6 +73690,7 @@ UPDATE memories
 
     #[test]
     fn cross_shard_pack_item_provenance_allows_intentional_workspace_reference() {
+        let memory = "mem_00000000000000000000000102";
         let provenance_json = serde_json::json!({
             "schema": "ee.pack_item.provenance.v1",
             "entries": [{
@@ -73614,16 +73700,31 @@ UPDATE memories
         })
         .to_string();
 
-        assert!(super::pack_item_cross_shard_reference_is_explicit(
-            &provenance_json,
-            "wsp_local",
-            "wsp_peer"
-        ));
-        assert!(!super::pack_item_cross_shard_reference_is_explicit(
-            &provenance_json,
-            "wsp_other",
-            "wsp_peer"
-        ));
+        let explicit = |json: &str| {
+            super::pack_item_cross_shard_reference_is_explicit(
+                json,
+                memory,
+                "wsp_local",
+                "wsp_peer",
+            )
+        };
+        assert!(explicit(&provenance_json));
+        assert!(explicit(&provenance_json.replace("selected by", "from")));
+        for (field, invalid) in [
+            ("wsp_local", "wsp_other"),
+            ("wsp_local", "wsp_local_extra"),
+            ("wsp_peer", "wsp_peer_extra"),
+            (memory, "mem_00000000000000000000000103"),
+            ("cross_shard_read", "not_cross_shard_read"),
+            ("origin_workspace_id=", "previous_origin_workspace_id="),
+            ("evidenceFreshness=current", "pack_workspace_id=wsp_other"),
+            ("ee.pack_item.provenance.v1", "unknown"),
+        ] {
+            assert!(
+                !explicit(&provenance_json.replace(field, invalid)),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

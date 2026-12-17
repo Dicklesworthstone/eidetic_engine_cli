@@ -2587,6 +2587,84 @@ mod tests {
     }
 
     #[test]
+    fn fanout_refuses_displaced_native_rule_before_copying()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // V126's pack parent guard predates the native-only rule table.
+        // This move leaves all foreign keys, ranks and counts intact.
+        let pack = "pack_cccccccccccccccccccccccccc";
+        assert_source_refused(
+            &format!(
+                "INSERT INTO pack_records (id, workspace_id, query, profile, max_tokens, used_tokens, item_count, omitted_count, pack_hash, created_at) \
+                 VALUES ('{pack}', '{WSP_A}', 'native only', 'compact', 100, 5, 1, 0, '{HASH_A}', '2026-01-02T00:00:00Z');
+                 INSERT INTO pack_rule_items (pack_id, rule_id, entity_revision, rank, section, \
+                     estimated_tokens, relevance, utility, why, provenance_json, trust_class) \
+                 SELECT '{pack}', id, '{HASH_A}', 1, 'procedural_rules', 5, 1, 1, \
+                     'PRIVATE_AUDIT_CANARY', '{{}}', 'human_explicit' FROM procedural_rules WHERE workspace_id = '{WSP_A}';
+                 UPDATE pack_records SET workspace_id = '{WSP_B}' WHERE id = '{pack}'"
+            ),
+            "source links and pack references",
+        )
+    }
+
+    #[test]
+    fn native_pack_ownership_checks_mirrors_omissions_and_sessions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let db = DbConnection::open_memory()?;
+        apply_schema_migrations_deterministically(&db)?;
+        seed_two_workspace_source(&db)?;
+        assert!(db.check_reference_integrity()?.is_clean());
+
+        // Simulate an imported database with damaged ownership in memory.
+        // A and B each have a mirrored selection. B also omitted a rule.
+        // Add an evidence omission in A whose span belongs to B but whose
+        // session now belongs to A. Neither ownership check can substitute
+        // for the other.
+        db.execute_raw(&format!(
+            "DROP TRIGGER procedural_rules_pack_workspace_update;
+             DROP TRIGGER sessions_pack_workspace_update;
+             DROP TRIGGER pack_omissions_native_workspace_insert;
+             UPDATE procedural_rules SET workspace_id = CASE workspace_id \
+                 WHEN '{WSP_A}' THEN '{WSP_B}' ELSE '{WSP_A}' END;
+             UPDATE sessions SET workspace_id = '{WSP_A}' WHERE id = 'sess_bbbbbbbbbbbbbbbbbbbbbbbbbb';
+             INSERT INTO pack_omissions (pack_id, evidence_span_id, estimated_tokens, reason) \
+                 VALUES ('{PACK_A}', 'ev_bbbbbbbbbbbbbbbbbbbbbbbbbb', 5, 'excluded_by_filter');
+             UPDATE pack_records SET omitted_count = 1 WHERE id = '{PACK_A}'"
+        ))?;
+        assert!(db.check_foreign_keys()?.passed);
+        let report = db.check_reference_integrity()?;
+        let evidence = "ev_bbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let expected = [
+            (PACK_A, "rule_aaaaaaaaaaaaaaaaaaaaaaaaaa", "rule", false),
+            (PACK_A, evidence, "evidence", true),
+            (PACK_B, evidence, "evidence session", false),
+            (PACK_B, "rule_bbbbbbbbbbbbbbbbbbbbbbbbbb", "rule", true),
+        ];
+        assert_eq!(report.issues.len(), expected.len(), "{report:?}");
+        for (issue, (pack, id, kind, omitted)) in report.issues.iter().zip(expected) {
+            let (owner, actual) = if pack == PACK_A {
+                (WSP_A, WSP_B)
+            } else {
+                (WSP_B, WSP_A)
+            };
+            assert_eq!(issue.owner_id, pack);
+            assert_eq!(issue.referenced_id.as_deref(), Some(id));
+            assert_eq!(issue.expected.as_deref(), Some(owner));
+            assert_eq!(issue.actual.as_deref(), Some(actual));
+            assert!(issue.detail.contains(kind), "{issue:?}");
+            assert_eq!(
+                issue.code.as_str(),
+                if omitted {
+                    "cross_workspace_pack_omission"
+                } else {
+                    "cross_workspace_pack_item"
+                }
+            );
+        }
+        assert!(check_migration_references(&db, "shard").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn fanout_refuses_unassigned_links_and_miscounted_packs()
     -> Result<(), Box<dyn std::error::Error>> {
         assert_source_refused(
