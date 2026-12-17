@@ -187,6 +187,14 @@ pub fn isolated_ee_command(root: &Path) -> Result<Command, String> {
         "GIT_CONFIG_PARAMETERS",
         "GIT_CONFIG_COUNT",
         "GIT_TEMPLATE_DIR",
+        // ee forwards the archive selector to cass and treats an explicit
+        // binary as trusted. Neither should come from the test runner.
+        "CASS_DATA_DIR",
+        "CASS_DB_PATH",
+        "EE_CASS_BINARY",
+        "CODEX_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "EE_PROFILE",
         "EE_WORKSPACE",
         "EE_DATABASE_PATH",
         "EE_INDEX_DIR",

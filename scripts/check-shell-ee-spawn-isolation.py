@@ -86,6 +86,9 @@ ASSIGNMENT = re.compile(r"""([A-Za-z_]\w*)(\+?)=((?:[^\s'"\\;&|]|\\.|'[^']*'|"(?
 # assignments, after shell quote removal (even in the middle of a name).
 ENV_WORD = re.compile(r"""(?!#)(?:[^\s'"\\;&|]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+(?:\s+|$)""")
 ENV_OPTION = re.compile(r"-(i*)([uCS])(.*)|--(unset|chdir|split-string)(?:=(.*))?")
+# In env -S a bare \_ separates arguments. Leave quoted text and escaped
+# backslashes intact so they cannot introduce another option or command.
+ENV_SPLIT_TOKEN = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.""")
 ENV_SUBSTITUTION = re.compile(r"\$\([^()]*\)|`(?:[^`\\]|\\.)*`")
 ENV_EXPANSION = re.compile(r"""\\.|'[^']*'|"(?:[^"\\]|\\.)*"|\$|\{(?=[^,}]*,[^}]*\})""")
 STANDALONE = re.compile(
@@ -173,9 +176,12 @@ def launches(line: str) -> Iterator[tuple[set[str], set[str], set[str], bool, bo
                 options = False
             elif options and (arg in ("--ignore-environment", "-") or re.fullmatch("-i+", arg)):
                 clear = True
+                restored.clear()
             elif options and (option := ENV_OPTION.fullmatch(arg)):
                 flags, short, attached, long_name, value = option.groups()
-                clear |= bool(flags)
+                if flags:
+                    clear = True
+                    restored.clear()
                 if short:
                     value = attached or None
                 if value is None:
@@ -189,6 +195,7 @@ def launches(line: str) -> Iterator[tuple[set[str], set[str], set[str], bool, bo
                     # Follow visible options and the command, but do not
                     # certify env's own expansion language as shell syntax.
                     dynamic = True
+                    value = ENV_SPLIT_TOKEN.sub(lambda m: " " if m[0] == r"\_" else m[0], value)
                     args = f"{value} {args[pos:]}".lstrip()
                     pos = 0
                 elif short == "C" or long_name == "chdir":
@@ -197,6 +204,11 @@ def launches(line: str) -> Iterator[tuple[set[str], set[str], set[str], bool, bo
                 else:
                     dynamic |= "$" in value
                     removed.add(value)
+                    restored.discard(value)
+            elif arg in ("env", "/usr/bin/env", "/bin/env"):
+                # The next env parses its own options even after an outer
+                # assignment or --. Its unsets can undo prior assignments.
+                options = True
             elif "=" in arg and not arg.startswith("-"):
                 options = False
                 name = arg.partition("=")[0]
@@ -809,6 +821,14 @@ def self_test() -> int:
     arm("a log description alone is not a launch", not spawns_ee('command="resolve ee binary"'))
     for command in (
         "env -u HOME ee status",
+        "env env -u HOME ee status",
+        "env -- /usr/bin/env -uHOME ee status",
+        "env HOME=/other 'env' -u HOME ee status",
+        "env -u env env -u XDG_STATE_HOME ee status",
+        "env -S 'env -u HOME' ee status",
+        r"env -S 'env\_-u\_HOME\_ee\_status'",
+        "env HOME=/a XDG_CONFIG_HOME=/b XDG_CACHE_HOME=/c XDG_STATE_HOME=/d XDG_DATA_HOME=/e env -i ee status",
+        "env HOME=/a XDG_CONFIG_HOME=/b XDG_CACHE_HOME=/c XDG_STATE_HOME=/d XDG_DATA_HOME=/e env -iuNOTE ee status",
         "/usr/bin/env -u HOME ee status",
         'command "/bin/env" -u HOME ee status',
         "'env' -u HOME ee status",
@@ -841,6 +861,9 @@ def self_test() -> int:
             isolation_status(source + setup + spawn + command) == "unisolated")
     for command in (
         "env -u HOME HOME=/other ee status",
+        "env -u HOME env HOME=/other ee status",
+        "env env EE_CASS_BINARY=/other ee import cass",
+        "env -u CASS_DB_PATH env CASS_DB_PATH=/other ee import cass",
         '"/usr/bin/env" EE_DATABASE_PATH=/other ee status',
         'env "$name=$value" ee status',
         'env {NOTE=x,EE_DATABASE_PATH=/other} ee status',
@@ -877,6 +900,13 @@ def self_test() -> int:
     arm("absolute env command arguments are inert", not spawns_ee('/usr/bin/env echo ee status'))
     arm("env operand is inert", not spawns_ee('env -u ee echo sample'))
     arm("env split-string echo is inert", not spawns_ee('env -S "echo ee status"'))
+    arm("nested env operand is inert", not spawns_ee("env env -u ee echo sample"))
+    arm("nested env command arguments are inert", not spawns_ee("env env echo ee status"))
+    arm("split-string quoted separator belongs to the argument",
+        not spawns_ee(r"""env -S 'echo "arg\_ee" status'"""))
+    arm("inner unset cancels outer redirect",
+        isolation_status(source + setup + "env CASS_DB_PATH=/other env -u CASS_DB_PATH ee status")
+        == "isolated")
     arm("unquoted capture counts as a launch",
         isolation_status(source + setup + 'result=$(ee_workspace status)') == "isolated")
     arm("unquoted capture loses HOME",
