@@ -172,39 +172,38 @@ can explain provenance.
 
 ## Migration
 
-Target command:
+**The legacy database stays authoritative.** Ordinary commands continue to
+read and write it after a copy. With `EE_SHARD_FANOUT_ENABLED=1`, the resolver
+reports `shard_fanout_routing_unsupported` when it finds both catalog and shard.
+Keep the copied databases intact for verification.
+
+Preview the copy first.
 
 ```bash
 ee migrate shard-fanout --workspace . --dry-run --json
+```
+
+Inspect `data.plan.blockers` even when the preview succeeds. The plan lists
+the source path and hash, preserved image, catalog, shard paths and expected
+row counts. Each workspace's `rowCountsByTable` describes the rows to copy.
+The plan sets `retrieval_affinity_cursor` and
+`retrieval_affinity_accumulation` to zero when present. Partitioning changes
+row numbers, so a future consumer must rebuild both from the shard's pack
+and audit history. The source retains its original weights and cursors.
+
+Omitting `--dry-run` **applies** the plan. The command preserves the source
+as `.pre-shard-fanout.db` before copying workspace rows, checking references
+and counts, and recording verified shard hashes in the catalog.
+
+```bash
 ee migrate shard-fanout --workspace . --json
 ```
 
-Dry-run must report:
-
-- source `ee.db` path;
-- catalog path;
-- shard path for each workspace;
-- row counts per table/workspace;
-- source DB hash;
-- target DB hash if materialized in a temp plan;
-- preserved legacy DB path;
-- migration phase;
-- degraded codes;
-- recovery actions.
-
-Apply must be deterministic:
-
-1. Inspect and hash the source DB.
-2. Build the catalog and shard plan.
-3. Copy rows into per-workspace shards.
-4. Verify row counts and hashes.
-5. Preserve original `ee.db` as `.pre-shard-fanout.db` or another documented
-   no-delete path.
-6. Emit `ee.migration.shard_fanout.v1` audit events.
-7. Mark the shard layout authoritative only after verification succeeds.
-
-Second run must be idempotent. Interrupted or corrupt migrations must leave a
-clear phase and recovery action.
+Read `data.dryRun` for the invocation mode. The nested plan remains a preview
+in both modes. On apply, inspect `data.apply.outcome` and `data.apply.routingMode`.
+A verified repeat can return `already_applied` with routing mode `legacy`.
+A blocked apply exits 6. Preserve both stores and inspect a fresh preview
+before retrying.
 
 ## Rollback And Off Switch
 

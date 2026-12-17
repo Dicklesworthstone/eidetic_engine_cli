@@ -1886,7 +1886,7 @@ the store path, including `.ee` and `ee.db`, remain refused.
 | `ee workspace resolve` / `list` / `alias <name>` | Identity, monorepo subscopes, and aliases |
 | `ee workspace rebind --expected-workspace-id <id> --expected-source-path <path> --source-keys-dir <path>` | Preview authenticated recovery of a moved local store; apply the returned commitment with `--apply-plan <token>` |
 | `ee workspace hygiene [--mode report\|precommit] --json` | Dirty-path hygiene, secret-risk, generated/scratch/local-machine classification, and commit-readiness guidance |
-| `ee migrate status` / `run` / `shard-fanout --dry-run` | Migration posture and shard-fanout planning |
+| `ee migrate status` / `run` / `shard-fanout` | Inspect or apply migrations. `shard-fanout` **writes copies by default**. Preview with `--dry-run`. The [legacy database stays authoritative](docs/architecture/shard-fanout.md#migration). |
 | `ee db status` / `inspect <table>` / `check-integrity` / `reindex --dry-run` | Inspect FrankenSQLite schema, table rows, integrity, and derived-index rebuild plans without bypassing `ee` |
 | `ee model status` / `list` | Inspect embedding model registry posture |
 | `ee schema list` / `export <schema-id>` | Inspect stable machine-output schemas |
