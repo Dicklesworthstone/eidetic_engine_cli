@@ -57,10 +57,10 @@ pub mod read_pool;
 mod search_index_job_posture;
 pub mod shard;
 
+pub(crate) use evidence_lifecycle::{CassEvidenceWithdrawal, CassEvidenceWithdrawalError};
 pub use evidence_lifecycle::{
     StoredSessionExclusion, cass_session_source_identity_hash, stored_session_source_identity_hash,
 };
-pub(crate) use evidence_lifecycle::{CassEvidenceWithdrawal, CassEvidenceWithdrawalError};
 pub use evidence_reader_projection::EvidenceReaderProjection;
 pub(crate) use search_index_job_posture::SearchIndexJobPosture;
 
@@ -1744,24 +1744,11 @@ impl DbConnection {
 
     /// Execute one parameterized statement and return how many rows changed.
     ///
-    /// `execute_raw` cannot bind parameters. Fixture updates that address a
-    /// row by id go through the same owner gate, statement epoch, and
-    /// contention retry as every other parameterized write.
-    ///
-    /// TEST-ONLY, which is what `3511c12fa` restored it for: "so fixture
-    /// updates that bind parameters can compile". All twelve callers sit inside
-    /// `#[cfg(test)]` modules, and `dead_code` on the non-test lib target is
-    /// the compiler proving no product code calls it. Ungated it is the lib's
-    /// only warning and therefore the sole thing failing
-    /// `cargo clippy --all-targets -- -D warnings`.
-    ///
-    /// Being `pub(crate)`, it is unreachable from `tests/` either way, so the
-    /// gate costs nothing. **If product code ever needs a parameterized write,
-    /// drop this attribute rather than adding a second raw-SQL path** --
-    /// `src/workspace_rebind.rs` hand-encodes eight values as checked SQL
-    /// literals precisely because no parameter-binding counterpart is available
-    /// to it, and that comment is accurate only while this gate is here.
-    #[cfg(test)]
+    /// `execute_raw` cannot bind parameters. Product snapshot-view projection
+    /// (`crate::core::snapshot_store`) and test fixture updates go through the
+    /// same owner gate, statement epoch, and contention retry as every other
+    /// parameterized write. Being `pub(crate)`, this method stays unreachable
+    /// outside the crate.
     pub(crate) fn execute(&self, sql: &str, params: &[Value]) -> Result<u64> {
         self.execute_for(DbOperation::Execute, sql, params)
     }
@@ -18900,8 +18887,10 @@ impl DbConnection {
         const CHUNK: usize = 128;
 
         let mut loaded = Vec::with_capacity(ids.len());
-        let mut exclusions_by_workspace =
-            std::collections::BTreeMap::<String, evidence_lifecycle::WorkspaceSessionExclusionSet>::new();
+        let mut exclusions_by_workspace = std::collections::BTreeMap::<
+            String,
+            evidence_lifecycle::WorkspaceSessionExclusionSet,
+        >::new();
         for chunk in ids.chunks(CHUNK) {
             if chunk.is_empty() {
                 continue;

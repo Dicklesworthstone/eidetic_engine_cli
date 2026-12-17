@@ -3,7 +3,8 @@
 use serde::Serialize;
 
 use crate::core::read_fence::{
-    ConsistencyBlock, ConsistencySeverity, ConsistencyVerdict, ReadFence, evaluate_consistency,
+    ConsistencyBlock, ConsistencySeverity, ConsistencyVerdict, ReadFence, SnapshotCutSelection,
+    evaluate_consistency,
 };
 use crate::core::write_owner::{
     SourceWriteStats, WriteImmuneQuarantineConfig, WriteImmuneQuarantineDecision,
@@ -114,6 +115,19 @@ pub struct StoreIntegrityReadFenceReport {
     /// The requested snapshot generation. This identifies the request, not a
     /// completed replay; `verdict` states whether it could be honored.
     pub snapshot_generation: Option<u64>,
+    /// Derived assets reconstructed from eligible historical source records
+    /// when fulfilling a `snapshot:<N>` read. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reconstructed_assets: Vec<String>,
+    /// Immutable BLAKE3 digest of the selected historical record cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_digest: Option<String>,
+    /// Digest of present authorization and withdrawals enforced for this read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_digest: Option<String>,
+    /// Machine-readable refusal cause when a snapshot cut is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_reason: Option<String>,
     pub repair: Option<String>,
 }
 
@@ -237,12 +251,33 @@ pub fn run_store_integrity_report(options: StoreIntegrityOptions) -> StoreIntegr
 }
 
 impl StoreIntegrityReadFenceReport {
+    #[must_use]
+    pub fn from_snapshot_selection(
+        consistency: &ConsistencyBlock,
+        selection: Option<&SnapshotCutSelection>,
+        generation_source: GenerationSource,
+    ) -> Self {
+        let mut report = Self::from_consistency(consistency, generation_source);
+        if let Some(sel) = selection {
+            if !sel.snapshot_digest.is_empty() {
+                report.snapshot_digest = Some(sel.snapshot_digest.clone());
+            }
+            if !sel.authorization_digest.is_empty() {
+                report.authorization_digest = Some(sel.authorization_digest.clone());
+            }
+            if let Some(reason) = sel.refusal_reason {
+                report.refusal_reason = Some(reason.as_str().to_owned());
+            }
+        }
+        report
+    }
+
     fn from_consistency(
         consistency: &ConsistencyBlock,
         generation_source: GenerationSource,
     ) -> Self {
-        let (stale_assets, snapshot_generation) = match &consistency.verdict {
-            ConsistencyVerdict::Coherent => (Vec::new(), None),
+        let (stale_assets, snapshot_generation, reconstructed_assets) = match &consistency.verdict {
+            ConsistencyVerdict::Coherent => (Vec::new(), None, Vec::new()),
             ConsistencyVerdict::AssetsBehind { .. } => (
                 consistency
                     .asset_generations
@@ -255,10 +290,15 @@ impl StoreIntegrityReadFenceReport {
                     })
                     .collect(),
                 None,
+                Vec::new(),
             ),
+            ConsistencyVerdict::SnapshotCoherent {
+                generation,
+                reconstructed_assets,
+            } => (Vec::new(), Some(*generation), reconstructed_assets.clone()),
             ConsistencyVerdict::SnapshotUnavailable {
                 requested_generation,
-            } => (Vec::new(), Some(*requested_generation)),
+            } => (Vec::new(), Some(*requested_generation), Vec::new()),
         };
 
         Self {
@@ -279,6 +319,10 @@ impl StoreIntegrityReadFenceReport {
                 .collect(),
             stale_assets,
             snapshot_generation,
+            reconstructed_assets,
+            snapshot_digest: None,
+            authorization_digest: None,
+            refusal_reason: None,
             repair: consistency.repair.clone(),
         }
     }

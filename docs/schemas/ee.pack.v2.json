@@ -78,6 +78,11 @@
           }
         },
         "scopeStats": { "type": "object", "additionalProperties": { "$ref": "#/$defs/jsonValue" } },
+        "readFence": {
+          "type": "object",
+          "description": "Present on snapshot-fenced reads (ee.store_integrity.read_fence.v1); omitted on the default eventual path.",
+          "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+        },
         "rerank": { "$ref": "#/$defs/rerankPosture" },
         "consensus": { "type": "array", "items": { "$ref": "#/$defs/jsonValue" } },
         "conflicts": { "type": "array", "items": { "$ref": "#/$defs/jsonValue" } },

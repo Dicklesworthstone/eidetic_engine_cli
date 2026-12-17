@@ -21,16 +21,22 @@ A read fence states the coherence a caller wants from a `search` / `pack` /
 |---|---|---|
 | **`Eventual`** (default) | Fast path; derived assets may trail the DB. | Lag is **reported** as a `warning`, never enforced. |
 | **`Latest`** | High-stakes opt-in; every derived asset must be ≥ the DB generation. | Lag escalates to `high`; in `--strict` it fails closed. |
-| **`Snapshot(n)`** | Request a pinned workspace generation. | Historical database and asset selection is unavailable; refuse with `snapshot_unavailable`, including without strict mode. |
+| **`Snapshot(n)`** | Request a pinned workspace generation. | Selects an immutable generation-`n` record cut and compatible (or bounded-reconstructed) derived views under present authorization; refuses with `snapshot_unavailable` when missing, compacted, corrupted, or unreconstructible, including without strict mode. |
 
 `evaluate_consistency(fence, db_generation, asset_generations, strict)` returns a
 `ConsistencyBlock { schema, mode, db_generation, asset_generations, verdict,
-severity, repair, strict_failed }`. The verdict is one of:
+severity, repair, strict_failed }`. Bare generation numbers alone never certify a
+historical replay (`evaluate_consistency(ReadFence::Snapshot(n), ...)` still
+returns `SnapshotUnavailable`). Verified historical cuts use
+`evaluate_snapshot_consistency(n, selection, strict)`. The verdict is one of:
 
 - `Coherent` — no asset trails the DB (`info`, no repair).
 - `AssetsBehind { max_lag, behind_assets }` — `max_lag` is the largest gap;
   `behind_assets` names the lagging assets, **sorted**. Carries the repair
   `ee index rebuild --workspace .`.
+- `SnapshotCoherent { generation, reconstructed_assets }` — verified immutable
+  cut at exact `generation` with compatible or bounded-reconstructed derived
+  views (`info`, no repair, `strict_failed = false`).
 - `SnapshotUnavailable { requested_generation }` — `high`, always fails closed.
   Matching observed generation numbers do not establish that a historical
   database and its derived assets were selected and pinned.
@@ -39,13 +45,16 @@ severity, repair, strict_failed }`. The verdict is one of:
 every unavailable `Snapshot(n)` request. The caller must fail closed (exit code
 6 / `degraded_required`) before serving rows, writing pack output, or streaming.
 For snapshot requests, `ee.store_integrity.read_fence.v1` preserves the requested
-generation in its existing `snapshotGeneration` field; the
-`snapshot_unavailable` verdict explicitly says it was not replayed. The field
-does not attest a pinned read. The response field set is unchanged.
+generation in `snapshotGeneration`; `verdict: "snapshot_coherent"` attests a
+verified immutable replay (with `snapshotDigest`, `authorizationDigest`, and any
+`reconstructedAssets`), while `verdict: "snapshot_unavailable"` explicitly states
+it was not replayed (with optional `refusalReason`).
 
-If a caller can use current state, it can explicitly retry with
-`--read-fence latest --strict-read-fence`. Rebuilding an index does not restore
-historical database state. Historical replay remains unimplemented.
+If a requested historical generation was never captured or has been compacted,
+the store never substitutes current live rows. Callers that can use current
+state may explicitly retry with `--read-fence latest --strict-read-fence`. See
+`docs/snapshot-reads.md` for capture, reconstruction, compaction, and
+present-authorization overlay details.
 
 ### Two hard invariants
 

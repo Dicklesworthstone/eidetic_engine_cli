@@ -1554,23 +1554,63 @@ impl QueryPagination {
 }
 
 /// Decoded cursor state for pagination.
-#[derive(Clone, Debug, Default, PartialEq)]
+///
+/// Optionally binds authorized scope (`scope_hash`), present withdrawal/access
+/// posture (`auth_epoch_hash`), and pinned historical generation
+/// (`snapshot_generation`) so replaying a cursor across scopes or after source
+/// access withdrawal fails closed rather than accepting a stale grant.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PaginationCursor {
     /// Offset into the result set.
     pub offset: u32,
     /// Hash of query shape for stale cursor detection.
     pub query_hash: String,
+    /// Hash of workspace, memory/evidence scope, and read-fence policy.
+    pub scope_hash: Option<String>,
+    /// Hash of present authorization and source-withdrawal posture when minted.
+    pub auth_epoch_hash: Option<String>,
+    /// Pinned historical snapshot generation, when minted under `Snapshot(n)`.
+    pub snapshot_generation: Option<u64>,
 }
 
 impl PaginationCursor {
+    /// Construct an unbound query-shape cursor (legacy tests/callers).
+    #[must_use]
+    pub fn new(offset: u32, query_hash: String) -> Self {
+        Self {
+            offset,
+            query_hash,
+            scope_hash: None,
+            auth_epoch_hash: None,
+            snapshot_generation: None,
+        }
+    }
+
     /// Encode cursor to opaque base64 token.
     #[must_use]
     pub fn encode(&self) -> String {
-        let json = serde_json::json!({
-            "o": self.offset,
-            "h": self.query_hash,
-        });
-        base64_encode(json.to_string().as_bytes())
+        let mut obj = serde_json::Map::new();
+        obj.insert("o".to_owned(), serde_json::Value::from(self.offset));
+        obj.insert(
+            "h".to_owned(),
+            serde_json::Value::String(self.query_hash.clone()),
+        );
+        if let Some(scope_hash) = &self.scope_hash {
+            obj.insert(
+                "s".to_owned(),
+                serde_json::Value::String(scope_hash.clone()),
+            );
+        }
+        if let Some(auth_epoch_hash) = &self.auth_epoch_hash {
+            obj.insert(
+                "a".to_owned(),
+                serde_json::Value::String(auth_epoch_hash.clone()),
+            );
+        }
+        if let Some(snapshot_generation) = self.snapshot_generation {
+            obj.insert("g".to_owned(), serde_json::Value::from(snapshot_generation));
+        }
+        base64_encode(serde_json::Value::Object(obj).to_string().as_bytes())
     }
 
     /// Decode cursor from opaque base64 token.
@@ -1592,11 +1632,67 @@ impl PaginationCursor {
             .ok_or(PaginationCursorError::MissingQueryHash)?
             .to_string();
         let offset = u32::try_from(offset).map_err(|_| PaginationCursorError::OffsetOutOfRange)?;
-        Ok(Self { offset, query_hash })
+        let scope_hash = match obj.get("s") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+            Some(_) => return Err(PaginationCursorError::MalformedJson),
+        };
+        let auth_epoch_hash = match obj.get("a") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+            Some(_) => return Err(PaginationCursorError::MalformedJson),
+        };
+        let snapshot_generation = match obj.get("g") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(value.as_u64().ok_or(PaginationCursorError::MalformedJson)?),
+        };
+        Ok(Self {
+            offset,
+            query_hash,
+            scope_hash,
+            auth_epoch_hash,
+            snapshot_generation,
+        })
+    }
+
+    /// Validate a decoded cursor against the current request's query shape,
+    /// scope, present authorization epoch, and pinned snapshot generation.
+    ///
+    /// Fails closed whenever scope, present authorization/withdrawals, or
+    /// pinned snapshot generation differ from the cursor's grant, including
+    /// rejecting unbound cursors when a scope or authorization epoch is active.
+    pub fn validate_against(
+        &self,
+        expected_query_hash: &str,
+        expected_scope_hash: Option<&str>,
+        expected_auth_epoch_hash: Option<&str>,
+        expected_snapshot_generation: Option<u64>,
+    ) -> Result<(), PaginationCursorError> {
+        if self.query_hash != expected_query_hash {
+            return Err(PaginationCursorError::QueryShapeMismatch);
+        }
+        if let Some(expected_scope) = expected_scope_hash {
+            if self.scope_hash.as_deref() != Some(expected_scope) {
+                return Err(PaginationCursorError::ScopeMismatch);
+            }
+        } else if self.scope_hash.is_some() {
+            return Err(PaginationCursorError::ScopeMismatch);
+        }
+        if let Some(expected_auth) = expected_auth_epoch_hash {
+            if self.auth_epoch_hash.as_deref() != Some(expected_auth) {
+                return Err(PaginationCursorError::AuthorizationRevoked);
+            }
+        } else if self.auth_epoch_hash.is_some() {
+            return Err(PaginationCursorError::AuthorizationRevoked);
+        }
+        if self.snapshot_generation != expected_snapshot_generation {
+            return Err(PaginationCursorError::SnapshotGenerationMismatch);
+        }
+        Ok(())
     }
 }
 
-/// Error decoding a pagination cursor.
+/// Error decoding or validating a pagination cursor.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PaginationCursorError {
     MalformedBase64,
@@ -1605,6 +1701,9 @@ pub enum PaginationCursorError {
     OffsetOutOfRange,
     MissingQueryHash,
     QueryShapeMismatch,
+    ScopeMismatch,
+    AuthorizationRevoked,
+    SnapshotGenerationMismatch,
 }
 
 impl std::fmt::Display for PaginationCursorError {
@@ -1617,6 +1716,15 @@ impl std::fmt::Display for PaginationCursorError {
             Self::MissingQueryHash => f.write_str("cursor missing query hash field"),
             Self::QueryShapeMismatch => {
                 f.write_str("cursor was generated for a different query shape")
+            }
+            Self::ScopeMismatch => {
+                f.write_str("cursor was generated under a different authorized scope")
+            }
+            Self::AuthorizationRevoked => f.write_str(
+                "cursor authorization grant is no longer valid after source access or withdrawal changes",
+            ),
+            Self::SnapshotGenerationMismatch => {
+                f.write_str("cursor was generated for a different snapshot generation")
             }
         }
     }
@@ -2573,10 +2681,7 @@ mod tests {
 
     #[test]
     fn pagination_cursor_roundtrip() -> TestResult {
-        let cursor = PaginationCursor {
-            offset: 42,
-            query_hash: "abc123def456".to_string(),
-        };
+        let cursor = PaginationCursor::new(42, "abc123def456".to_string());
         let encoded = cursor.encode();
         let decoded =
             PaginationCursor::decode(&encoded).map_err(|e| format!("decode failed: {e}"))?;
@@ -2584,6 +2689,55 @@ mod tests {
         ensure(
             decoded.query_hash == "abc123def456",
             "query_hash should survive roundtrip",
+        )?;
+
+        let bound = PaginationCursor {
+            offset: 10,
+            query_hash: "blake3:q".to_owned(),
+            scope_hash: Some("blake3:s1".to_owned()),
+            auth_epoch_hash: Some("blake3:a1".to_owned()),
+            snapshot_generation: Some(7),
+        };
+        let decoded_bound = PaginationCursor::decode(&bound.encode())
+            .map_err(|e| format!("bound decode failed: {e}"))?;
+        ensure(decoded_bound == bound, "bound cursor should roundtrip")?;
+        ensure(
+            decoded_bound
+                .validate_against("blake3:q", Some("blake3:s1"), Some("blake3:a1"), Some(7))
+                .is_ok(),
+            "matching scope/auth/generation validates",
+        )?;
+        ensure(
+            decoded_bound.validate_against(
+                "blake3:q",
+                Some("blake3:s2"),
+                Some("blake3:a1"),
+                Some(7),
+            ) == Err(PaginationCursorError::ScopeMismatch),
+            "different scope must fail closed",
+        )?;
+        ensure(
+            decoded_bound.validate_against(
+                "blake3:q",
+                Some("blake3:s1"),
+                Some("blake3:a2"),
+                Some(7),
+            ) == Err(PaginationCursorError::AuthorizationRevoked),
+            "changed authorization epoch must fail closed",
+        )?;
+        ensure(
+            decoded_bound.validate_against(
+                "blake3:q",
+                Some("blake3:s1"),
+                Some("blake3:a1"),
+                Some(8),
+            ) == Err(PaginationCursorError::SnapshotGenerationMismatch),
+            "different snapshot generation must fail closed",
+        )?;
+        ensure(
+            decoded.validate_against("abc123def456", Some("blake3:s1"), Some("blake3:a1"), None)
+                == Err(PaginationCursorError::ScopeMismatch),
+            "unbound legacy cursor cannot bypass active scope binding",
         )
     }
 

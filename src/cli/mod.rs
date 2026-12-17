@@ -266,8 +266,9 @@ use crate::core::search::{
     SearchReport, SearchScoreRecalibrationReport, SearchSourceMode, SearchStatus, SimilarError,
     SimilarOptions, SimilarReport, TypedMemoryFieldFilter, elapsed_timing_json,
     normalize_memory_kind_filter, recalibrate_search_score_calibration, run_diag_search,
-    run_family_retrieval, run_search_with_filters, run_search_with_performance_and_filters,
-    run_similar,
+    run_family_retrieval, run_search_unaudited_with_filters,
+    run_search_unaudited_with_performance_and_filters, run_search_with_filters,
+    run_search_with_performance_and_filters, run_similar,
 };
 use crate::core::sentinel::{SentinelCheckContext, observe_sentinel, observe_sentinel_explicit};
 use crate::core::session_budget::{BudgetPlannerInput, plan_cheapest_next_command};
@@ -1083,6 +1084,12 @@ struct ActiveOutputGovernor {
     /// audit timeline's query-level pagination) never register one, so the
     /// governed render path stays inert for them.
     resume_cursor: Option<String>,
+    /// Pinned snapshot generation when serving under `ReadFence::Snapshot(n)`.
+    snapshot_generation: Option<u64>,
+    /// Digest of present authorization and withdrawal posture when serving
+    /// against a workspace store; mixed into the cursor MAC scope so any
+    /// source access withdrawal invalidates previously minted cursors.
+    authorization_epoch_hash: Option<String>,
 }
 
 impl ActiveOutputGovernor {
@@ -1104,6 +1111,21 @@ fn set_governor_resume_cursor(cursor: Option<&str>) {
     ACTIVE_OUTPUT_GOVERNOR.with(|governor| {
         if let Some(active) = governor.borrow_mut().as_mut() {
             active.resume_cursor = Some(token.to_owned());
+        }
+    });
+}
+
+/// Bind pinned snapshot generation and present authorization digest onto the
+/// active output governor so `ee.cursor.v1` continuation tokens stay scoped to
+/// the exact generation and fail closed when source access is withdrawn.
+fn set_governor_snapshot_and_auth_context(
+    snapshot_generation: Option<u64>,
+    authorization_epoch_hash: Option<&str>,
+) {
+    ACTIVE_OUTPUT_GOVERNOR.with(|governor| {
+        if let Some(active) = governor.borrow_mut().as_mut() {
+            active.snapshot_generation = snapshot_generation;
+            active.authorization_epoch_hash = authorization_epoch_hash.map(str::to_owned);
         }
     });
 }
@@ -5746,6 +5768,14 @@ pub struct DiagStoreIntegrityArgs {
     /// Source ID allowed to bypass advisory quarantine. May be repeated.
     #[arg(long = "source-whitelist", value_name = "SOURCE_ID")]
     pub source_whitelist: Vec<String>,
+
+    /// Capture an immutable generation-pinned snapshot of the current workspace cut.
+    #[arg(long = "capture-snapshot", action = ArgAction::SetTrue)]
+    pub capture_snapshot: bool,
+
+    /// Compact a captured historical generation cut so future snapshot reads refuse it.
+    #[arg(long = "compact-snapshot", value_name = "GENERATION")]
+    pub compact_snapshot: Option<u64>,
 }
 
 /// Arguments for `ee diag write-spool`.
@@ -14769,6 +14799,8 @@ where
                 )),
                 workspace_root: (!parser_metadata_only).then(|| cli.resolve_workspace()),
                 resume_cursor: None,
+                snapshot_generation: None,
+                authorization_epoch_hash: None,
             });
     });
 
@@ -15098,7 +15130,9 @@ where
                 handle_diag_toolchain_provenance(&cli, args, stdout)
             }
             DiagCommand::Tripwire(args) => handle_diag_tripwire(&cli, args, stdout, stderr),
-            DiagCommand::StoreIntegrity(args) => handle_diag_store_integrity(&cli, args, stdout),
+            DiagCommand::StoreIntegrity(args) => {
+                handle_diag_store_integrity(&cli, args, stdout, stderr)
+            }
             DiagCommand::WriteOwner(args) => handle_diag_write_owner(&cli, args, stdout),
             DiagCommand::WriteSpool(args) => handle_diag_write_spool(&cli, args, stdout),
         },
@@ -16481,21 +16515,47 @@ where
             // fences before opening any store; checking only the addressed
             // workspace must not imply that every destination was fenced.
             if args.all_workspaces {
-                handle_search(process, &cli, args, invocation_started, stdout, stderr)
-            } else if let Some(exit) = read_fence_preflight(
-                || IndexStatusOptions {
-                    workspace_path: cli.resolve_workspace(),
-                    database_path: args.database.clone(),
-                    index_dir: args.index_dir.clone(),
-                },
-                "search",
-                args.read_fence,
-                args.strict_read_fence,
-                stdout,
-            ) {
-                exit
+                handle_search(
+                    process,
+                    &cli,
+                    args,
+                    invocation_started,
+                    None,
+                    stdout,
+                    stderr,
+                )
             } else {
-                handle_search(process, &cli, args, invocation_started, stdout, stderr)
+                match resolve_read_fence_preflight(
+                    || IndexStatusOptions {
+                        workspace_path: cli.resolve_workspace(),
+                        database_path: args.database.clone(),
+                        index_dir: args.index_dir.clone(),
+                    },
+                    "search",
+                    args.read_fence,
+                    args.strict_read_fence,
+                    stdout,
+                ) {
+                    ReadFencePreflightOutcome::Admit => handle_search(
+                        process,
+                        &cli,
+                        args,
+                        invocation_started,
+                        None,
+                        stdout,
+                        stderr,
+                    ),
+                    ReadFencePreflightOutcome::AdmitSnapshot(snapshot) => handle_search(
+                        process,
+                        &cli,
+                        args,
+                        invocation_started,
+                        Some(&snapshot),
+                        stdout,
+                        stderr,
+                    ),
+                    ReadFencePreflightOutcome::Refuse(exit) => exit,
+                }
             }
         }
         Some(Command::Similar(ref args)) => handle_similar(&cli, args, stdout, stderr),
@@ -16748,23 +16808,23 @@ where
             }
         }
         Some(Command::Update(ref args)) => handle_update(&cli, args, stdout, stderr),
-        Some(Command::Why(ref args)) => {
-            if let Some(exit) = read_fence_preflight(
-                || IndexStatusOptions {
-                    workspace_path: cli.resolve_workspace(),
-                    database_path: args.database.clone(),
-                    index_dir: None,
-                },
-                "why",
-                args.read_fence,
-                args.strict_read_fence,
-                stdout,
-            ) {
-                exit
-            } else {
-                handle_why(&cli, args, stdout, stderr)
+        Some(Command::Why(ref args)) => match resolve_read_fence_preflight(
+            || IndexStatusOptions {
+                workspace_path: cli.resolve_workspace(),
+                database_path: args.database.clone(),
+                index_dir: None,
+            },
+            "why",
+            args.read_fence,
+            args.strict_read_fence,
+            stdout,
+        ) {
+            ReadFencePreflightOutcome::Admit => handle_why(&cli, args, None, stdout, stderr),
+            ReadFencePreflightOutcome::AdmitSnapshot(snapshot) => {
+                handle_why(&cli, args, Some(&snapshot), stdout, stderr)
             }
-        }
+            ReadFencePreflightOutcome::Refuse(exit) => exit,
+        },
         Some(Command::WhyNot(ref args)) => handle_why_not(&cli, args, stdout, stderr),
     }
 }
@@ -23961,12 +24021,15 @@ fn response_schema_stdout(
     // remainder unbounded (modeled as a u64::MAX ceiling).
     let governed = if let Some(active) = governor.filter(|active| active.engaged()) {
         let db_generation = || {
+            if let Some(pinned) = active.snapshot_generation {
+                return pinned;
+            }
             active
                 .workspace_root
                 .as_deref()
                 .map_or(0, governed_db_generation)
         };
-        let cursor_scope = active.workspace_root.as_ref().map_or_else(
+        let mut cursor_scope = active.workspace_root.as_ref().map_or_else(
             || {
                 format!(
                     "ee.cli.metadata:{}:{}",
@@ -23976,6 +24039,10 @@ fn response_schema_stdout(
             },
             |workspace_root| workspace_root.to_string_lossy().into_owned(),
         );
+        if let Some(auth_epoch) = active.authorization_epoch_hash.as_deref() {
+            cursor_scope.push_str("|auth=");
+            cursor_scope.push_str(auth_epoch);
+        }
         let ctx = output::governor::GovernorContext {
             ceiling_tokens: active.ceiling_tokens.unwrap_or(u64::MAX),
             params_hash: active.params_hash.clone(),
@@ -34760,6 +34827,13 @@ fn observed_store_generations(options: &IndexStatusOptions) -> Option<ObservedSt
 /// `strict_failed`, so the two surfaces cannot disagree about what a failed
 /// fence means. The payload carries the whole read-fence report rather than a
 /// bare message, because "stale" without the generations is not actionable.
+enum ReadFencePreflightOutcome {
+    Admit,
+    AdmitSnapshot(Box<crate::core::snapshot_store::ResolvedWorkspaceSnapshot>),
+    Refuse(ProcessExitCode),
+}
+
+#[cfg(test)]
 fn read_fence_preflight<W>(
     store_options: impl FnOnce() -> IndexStatusOptions,
     command: &str,
@@ -34770,15 +34844,86 @@ fn read_fence_preflight<W>(
 where
     W: Write,
 {
+    match resolve_read_fence_preflight(
+        store_options,
+        command,
+        read_fence,
+        strict_read_fence,
+        stdout,
+    ) {
+        ReadFencePreflightOutcome::Admit | ReadFencePreflightOutcome::AdmitSnapshot(_) => None,
+        ReadFencePreflightOutcome::Refuse(exit) => Some(exit),
+    }
+}
+
+fn resolve_read_fence_preflight<W>(
+    store_options: impl FnOnce() -> IndexStatusOptions,
+    command: &str,
+    read_fence: crate::core::read_fence::ReadFence,
+    strict_read_fence: bool,
+    stdout: &mut W,
+) -> ReadFencePreflightOutcome
+where
+    W: Write,
+{
     // The default asks nothing of the store. Return before any side effect.
     if read_fence == crate::core::read_fence::ReadFence::Eventual && !strict_read_fence {
-        return None;
+        return ReadFencePreflightOutcome::Admit;
+    }
+
+    let options = store_options();
+    if let crate::core::read_fence::ReadFence::Snapshot(generation) = read_fence {
+        let resolve_opts = crate::core::snapshot_store::SnapshotResolveOptions {
+            workspace_path: options.workspace_path.clone(),
+            database_path: options.database_path.clone(),
+            index_dir: options.index_dir.clone(),
+            requested_generation: generation,
+            strict_read_fence,
+            rebuild_policy: crate::core::snapshot_store::SnapshotRebuildPolicy::default(),
+            evidence_scope: None,
+        };
+        return match crate::core::snapshot_store::resolve_workspace_snapshot(&resolve_opts) {
+            Ok(resolved) => ReadFencePreflightOutcome::AdmitSnapshot(Box::new(resolved)),
+            Err(mut unavailable) => {
+                // Preserve observed live workspace/asset generations in the
+                // refusal report when no immutable cut existed at `generation`,
+                // so diagnostics distinguish an observed live store from an
+                // absent store without ever substituting current rows.
+                if unavailable.reason == crate::core::read_fence::SnapshotRefusalReason::MissingCut
+                {
+                    let (db_gen, assets, source) =
+                        resolve_store_integrity_generations(&options, None, None);
+                    unavailable.read_fence_report.workspace_generation = db_gen;
+                    unavailable.read_fence_report.generation_source = source;
+                    unavailable.read_fence_report.asset_generations = assets
+                        .into_iter()
+                        .map(|(name, generation)| {
+                            crate::core::store_integrity::StoreIntegrityAssetGeneration {
+                                name,
+                                generation,
+                            }
+                        })
+                        .collect();
+                }
+                let envelope = crate::core::snapshot_store::snapshot_unavailable_envelope_json(
+                    command,
+                    &unavailable,
+                );
+                let write_exit = write_stdout(stdout, &(envelope.to_string() + "\n"));
+                let exit = if write_exit == ProcessExitCode::Success {
+                    ProcessExitCode::UnsatisfiedDegradedMode
+                } else {
+                    write_exit
+                };
+                ReadFencePreflightOutcome::Refuse(exit)
+            }
+        };
     }
 
     // None/None means "observe the store", which is what a reader wants: it has
     // no generations of its own to pin.
     let (db_generation, asset_generations, generation_source) =
-        resolve_store_integrity_generations(&store_options(), None, None);
+        resolve_store_integrity_generations(&options, None, None);
     let generations_unavailable =
         generation_source == crate::core::store_integrity::GenerationSource::Unavailable;
 
@@ -34804,20 +34949,11 @@ where
     );
 
     if !report.read_fence.strict_failed {
-        return None;
+        return ReadFencePreflightOutcome::Admit;
     }
 
     let (code, message, repair) =
-        if let crate::core::read_fence::ReadFence::Snapshot(generation) = read_fence {
-            (
-                "snapshot_unavailable",
-                format!(
-                    "{command} refused to serve rows: requested workspace generation \
-                 {generation} cannot be replayed; historical snapshot selection is unavailable"
-                ),
-                crate::core::read_fence::READ_FENCE_SNAPSHOT_UNAVAILABLE_REPAIR.to_owned(),
-            )
-        } else if generations_unavailable {
+        if generations_unavailable {
             (
                 "read_fence_generation_unavailable",
                 format!(
@@ -34863,9 +34999,9 @@ where
     // handle_diag_store_integrity orders them: reporting an exit code for a
     // payload that never reached the caller would be a lie about what happened.
     if write_exit == ProcessExitCode::Success {
-        Some(ProcessExitCode::UnsatisfiedDegradedMode)
+        ReadFencePreflightOutcome::Refuse(ProcessExitCode::UnsatisfiedDegradedMode)
     } else {
-        Some(write_exit)
+        ReadFencePreflightOutcome::Refuse(write_exit)
     }
 }
 
@@ -34931,14 +35067,69 @@ fn resolve_store_integrity_generations(
     (db_generation, asset_generations, generation_source)
 }
 
-fn handle_diag_store_integrity<W>(
+fn handle_diag_store_integrity<W, E>(
     cli: &Cli,
     args: &DiagStoreIntegrityArgs,
     stdout: &mut W,
+    stderr: &mut E,
 ) -> ProcessExitCode
 where
     W: Write,
+    E: Write,
 {
+    if args.capture_snapshot {
+        return match crate::core::snapshot_store::capture_workspace_snapshot(
+            &crate::core::snapshot_store::SnapshotCaptureOptions {
+                workspace_path: cli.resolve_workspace(),
+                database_path: None,
+                index_dir: None,
+            },
+        ) {
+            Ok(captured) => {
+                let envelope = serde_json::json!({
+                    "schema": crate::models::RESPONSE_SCHEMA_V2,
+                    "success": true,
+                    "data": {
+                        "schema": crate::core::snapshot_store::WORKSPACE_SNAPSHOT_MANIFEST_SCHEMA_V1,
+                        "command": "diag store-integrity",
+                        "action": "capture_snapshot",
+                        "snapshot": captured.manifest,
+                    },
+                    "degraded": [],
+                });
+                write_stdout(stdout, &(envelope.to_string() + "\n"))
+            }
+            Err(error) => write_domain_error(&error, cli.renderer(), stdout, stderr),
+        };
+    }
+
+    if let Some(generation) = args.compact_snapshot {
+        return match crate::core::snapshot_store::compact_workspace_snapshot(
+            &crate::core::snapshot_store::SnapshotCompactOptions {
+                workspace_path: cli.resolve_workspace(),
+                database_path: None,
+                generation,
+                reason: "operator_compaction".to_owned(),
+            },
+        ) {
+            Ok(compacted) => {
+                let envelope = serde_json::json!({
+                    "schema": crate::models::RESPONSE_SCHEMA_V2,
+                    "success": true,
+                    "data": {
+                        "schema": crate::core::snapshot_store::WORKSPACE_SNAPSHOT_MANIFEST_SCHEMA_V1,
+                        "command": "diag store-integrity",
+                        "action": "compact_snapshot",
+                        "snapshot": compacted.manifest,
+                    },
+                    "degraded": [],
+                });
+                write_stdout(stdout, &(envelope.to_string() + "\n"))
+            }
+            Err(error) => write_domain_error(&error, cli.renderer(), stdout, stderr),
+        };
+    }
+
     let default_quarantine_config =
         crate::core::write_owner::WriteImmuneQuarantineConfig::default();
     let quarantine_config = crate::core::write_owner::WriteImmuneQuarantineConfig {
@@ -34993,7 +35184,7 @@ where
         (!args.asset_generations.is_empty()).then(|| args.asset_generations.clone()),
     );
 
-    let report = crate::core::store_integrity::run_store_integrity_report(
+    let mut report = crate::core::store_integrity::run_store_integrity_report(
         crate::core::store_integrity::StoreIntegrityOptions {
             read_fence: args.read_fence,
             db_generation,
@@ -35010,6 +35201,32 @@ where
             quarantine_config,
         },
     );
+    // When inspecting a live store (not supplied synthetic numbers) under
+    // `--read-fence snapshot:<N>`, check whether an immutable generation-N cut
+    // is genuinely available and upgrade the report from arithmetic refusal to
+    // verified `snapshot_coherent` when it is.
+    if let crate::core::read_fence::ReadFence::Snapshot(generation) = args.read_fence
+        && args.db_generation.is_none()
+        && args.asset_generations.is_empty()
+        && let Ok(resolved) = crate::core::snapshot_store::resolve_workspace_snapshot(
+            &crate::core::snapshot_store::SnapshotResolveOptions {
+                workspace_path: cli.resolve_workspace(),
+                database_path: None,
+                index_dir: None,
+                requested_generation: generation,
+                strict_read_fence: args.strict_read_fence,
+                rebuild_policy: crate::core::snapshot_store::SnapshotRebuildPolicy::default(),
+                evidence_scope: None,
+            },
+        )
+    {
+        report.read_fence = resolved.read_fence_report;
+        report.status = if report.write_immune.quarantined_source_count > 0 {
+            crate::core::store_integrity::StoreIntegrityStatus::Degraded
+        } else {
+            crate::core::store_integrity::StoreIntegrityStatus::Ok
+        };
+    }
 
     let write_exit = match cli.renderer() {
         output::Renderer::Human | output::Renderer::Markdown => {
@@ -44130,6 +44347,7 @@ struct ContextPackDelivery<'a> {
     snapshot: &'a ContextSearchAdvisorySnapshot,
     session: &'a mut SearchAdvisorySession,
     workspace_id: &'a str,
+    read_fence: Option<&'a crate::core::store_integrity::StoreIntegrityReadFenceReport>,
 }
 
 fn render_context_json_for_delivery(
@@ -44141,6 +44359,17 @@ fn render_context_json_for_delivery(
     let mut payload: serde_json::Value = serde_json::from_str(&rendered).map_err(|error| {
         format!("Failed to decode the canonical context JSON renderer: {error}")
     })?;
+    if let Some(read_fence) = delivery.read_fence {
+        let fence_value = serde_json::to_value(read_fence).map_err(|error| {
+            format!("Failed to serialize readFence metadata for pack delivery: {error}")
+        })?;
+        if let Some(data) = payload
+            .get_mut("data")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            data.insert("readFence".to_owned(), fence_value);
+        }
+    }
     if delivery.cards.include_cards()
         && let Some(pack) = payload.pointer("/data/pack")
         && let Some(card) = output::context_budget_card(pack)
@@ -45879,7 +46108,7 @@ where
     // Canonical `pack <task>` calls this handler directly, as does the
     // deprecated context alias. Keep admission before every output/cache/
     // streaming path so neither entry point can bypass the requested fence.
-    if let Some(exit) = read_fence_preflight(
+    let resolved_snapshot = match resolve_read_fence_preflight(
         || IndexStatusOptions {
             workspace_path: cli.resolve_workspace(),
             database_path: args.database.clone(),
@@ -45890,7 +46119,15 @@ where
         args.strict_read_fence,
         stdout,
     ) {
-        return exit;
+        ReadFencePreflightOutcome::Admit => None,
+        ReadFencePreflightOutcome::AdmitSnapshot(snapshot) => Some(snapshot),
+        ReadFencePreflightOutcome::Refuse(exit) => return exit,
+    };
+    if let Some(snap) = resolved_snapshot.as_deref() {
+        set_governor_snapshot_and_auth_context(
+            Some(snap.requested_generation),
+            Some(&snap.authorization_overlay.authorization_digest),
+        );
     }
     if let Some(output_path) = args.output.as_deref()
         && let Err(error) = validate_output_parent(output_path)
@@ -45986,8 +46223,16 @@ where
         // Preserve None when the caller did not pass an explicit override so
         // core::context keeps L2 pack cache eligibility and clean replay args,
         // while still resolving storage.database_path/index_dir fail-closed.
-        database_path: args.database.clone(),
-        index_dir: args.index_dir.clone(),
+        // Under an active Snapshot(N) fence, pin strictly to the verified
+        // immutable generation-N view and disable live persistence/daemon paths.
+        database_path: resolved_snapshot
+            .as_deref()
+            .map(|snap| snap.effective_database_path.clone())
+            .or_else(|| args.database.clone()),
+        index_dir: resolved_snapshot
+            .as_deref()
+            .map(|snap| snap.effective_index_dir.clone())
+            .or_else(|| args.index_dir.clone()),
         query: args.query.clone(),
         speed: args.speed,
         source_mode: args.source_mode,
@@ -46016,8 +46261,12 @@ where
         require_fresh_sentinels: args.require_fresh_sentinels,
         filters,
         output_options,
-        persist_pack: !args.read_only && !args.explain_gaps,
-        baseline_write: if args.read_only || args.explain_gaps || args.no_baseline_write {
+        persist_pack: resolved_snapshot.is_none() && !args.read_only && !args.explain_gaps,
+        baseline_write: if resolved_snapshot.is_some()
+            || args.read_only
+            || args.explain_gaps
+            || args.no_baseline_write
+        {
             None
         } else {
             crate::core::memory_scope::current_agent_name().map(|agent_name| {
@@ -46034,7 +46283,7 @@ where
         run_context_pack_with_daemon_retrieval(
             &options,
             command,
-            args.use_daemon,
+            args.use_daemon && resolved_snapshot.is_none(),
             args.daemon_socket.as_deref(),
             args.mesh_mode,
         )
@@ -46242,6 +46491,9 @@ where
                     snapshot: &search_advisory_snapshot,
                     session: &mut process.search_advisory_session,
                     workspace_id: &advisory_workspace_id,
+                    read_fence: resolved_snapshot
+                        .as_deref()
+                        .map(|snap| &snap.read_fence_report),
                 },
                 stdout,
                 stderr,
@@ -49872,7 +50124,7 @@ where
             Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
         };
 
-    if let Some(exit) = read_fence_preflight(
+    let resolved_snapshot = match resolve_read_fence_preflight(
         || IndexStatusOptions {
             workspace_path: workspace_root.clone(),
             database_path: args.database.clone(),
@@ -49883,8 +50135,10 @@ where
         args.strict_read_fence,
         stdout,
     ) {
-        return exit;
-    }
+        ReadFencePreflightOutcome::Admit => None,
+        ReadFencePreflightOutcome::AdmitSnapshot(snapshot) => Some(snapshot),
+        ReadFencePreflightOutcome::Refuse(exit) => return exit,
+    };
 
     match error_recall_query_seed(
         &workspace_root,
@@ -49931,6 +50185,38 @@ where
     )
     .with_pack_dna(args.explain);
 
+    let effective_memory_scope = args.memory_scope.or(lens_memory_scope).unwrap_or_default();
+    let cursor_workspace_id = resolved_snapshot
+        .as_deref()
+        .map(|snap| snap.workspace_id.clone())
+        .unwrap_or_else(|| crate::core::workspace::bound_workspace_id_from_path(&workspace_root));
+    let cursor_auth_epoch_hash = if let Some(snap) = resolved_snapshot.as_deref() {
+        Some(snap.authorization_overlay.authorization_digest.clone())
+    } else if resolved_database_path.exists() {
+        crate::core::snapshot_store::load_present_authorization_overlay(
+            &resolved_database_path,
+            &workspace_root,
+            None,
+        )
+        .ok()
+        .map(|overlay| overlay.authorization_digest)
+    } else {
+        None
+    };
+    let cursor_scope_hash = crate::core::snapshot_store::compute_cursor_scope_hash(
+        &cursor_workspace_id,
+        effective_memory_scope,
+        args.strict_scope,
+        args.no_global,
+        None,
+        args.read_fence,
+    );
+    let cursor_snapshot_generation = match args.read_fence {
+        crate::core::read_fence::ReadFence::Snapshot(generation) => Some(generation),
+        _ => None,
+    };
+    let mut cursor_query_hash_for_binding: Option<String> = None;
+
     let pagination = if request.pagination.is_empty() {
         None
     } else {
@@ -49951,16 +50237,21 @@ where
         let query_hash = crate::models::compute_query_shape_hash(&request.query, &request.filters);
         let query_hash = crate::core::context::task_paths_query_hash(&query_hash, &task_paths);
         let query_hash = pack_query_hash_with_global_policy(query_hash, args.no_global);
+        cursor_query_hash_for_binding = Some(query_hash.clone());
         let offset = match &request.pagination.cursor {
             Some(cursor_token) => match crate::models::PaginationCursor::decode(cursor_token) {
                 Ok(cursor) => {
-                    if cursor.query_hash != query_hash {
+                    if let Err(err) = cursor.validate_against(
+                        &query_hash,
+                        Some(&cursor_scope_hash),
+                        cursor_auth_epoch_hash.as_deref(),
+                        cursor_snapshot_generation,
+                    ) {
                         let error = QueryFileError::new(
                             QueryFileErrorCode::InvalidCursor,
-                            "Pagination cursor was generated for a different query shape.",
+                            format!("Pagination cursor rejected: {err}."),
                             Some(
-                                "Remove the cursor to start from the first page, or use the \
-                                     same query that generated the cursor."
+                                "Remove the cursor to start from the first page under the current scope and authorization posture."
                                     .to_string(),
                             ),
                         );
@@ -49998,9 +50289,15 @@ where
     let options = ContextPackOptions {
         task_paths: args.task_paths.clone(),
         workspace_path,
-        database_path: args.database.clone(),
+        database_path: resolved_snapshot
+            .as_deref()
+            .map(|snap| snap.effective_database_path.clone())
+            .or_else(|| args.database.clone()),
         bead_id: args.bead_id.clone(),
-        index_dir: args.index_dir.clone(),
+        index_dir: resolved_snapshot
+            .as_deref()
+            .map(|snap| snap.effective_index_dir.clone())
+            .or_else(|| args.index_dir.clone()),
         query: request.query,
         speed: args.speed.unwrap_or(request.speed),
         source_mode: args
@@ -50027,10 +50324,7 @@ where
         redaction_level: task_lens_redaction(resolved_lens.as_ref())
             .unwrap_or(BackupRedaction::Minimal)
             .to_model(),
-        memory_scope: args
-            .memory_scope
-            .or(lens_memory_scope)
-            .unwrap_or(MemoryScope::Swarm),
+        memory_scope: effective_memory_scope,
         no_global: args.no_global,
         strict_scope: args.strict_scope,
         ppr_weight: None,
@@ -50044,8 +50338,12 @@ where
             .map(|resolved| resolved.task_lens.clone()),
         require_fresh_sentinels: args.require_fresh_sentinels,
         output_options,
-        persist_pack: !args.read_only && !args.explain_gaps,
-        baseline_write: if args.read_only || args.explain_gaps || args.no_baseline_write {
+        persist_pack: resolved_snapshot.is_none() && !args.read_only && !args.explain_gaps,
+        baseline_write: if resolved_snapshot.is_some()
+            || args.read_only
+            || args.explain_gaps
+            || args.no_baseline_write
+        {
             None
         } else {
             crate::core::memory_scope::current_agent_name().map(|agent_name| {
@@ -50066,7 +50364,7 @@ where
                     &options,
                     PACK_COMMAND,
                     named_profile_input.as_ref(),
-                    args.use_daemon,
+                    args.use_daemon && resolved_snapshot.is_none(),
                     args.daemon_socket.as_deref(),
                     args.mesh_mode,
                 )
@@ -50110,6 +50408,22 @@ where
     match run_pack() {
         Ok(run) => {
             let mut response = run.response;
+            if let Some(page) = response.data.pagination.as_mut()
+                && page.has_more
+                && let Some(query_hash) = cursor_query_hash_for_binding.as_ref()
+            {
+                let next_offset = page.offset.saturating_add(page.limit);
+                page.next_cursor = Some(
+                    crate::models::PaginationCursor {
+                        offset: next_offset,
+                        query_hash: query_hash.clone(),
+                        scope_hash: Some(cursor_scope_hash.clone()),
+                        auth_epoch_hash: cursor_auth_epoch_hash.clone(),
+                        snapshot_generation: cursor_snapshot_generation,
+                    }
+                    .encode(),
+                );
+            }
             let search_advisory_snapshot = run.search_advisory_snapshot;
             response.data.degraded.extend(request.degraded);
             if args.explain_gaps {
@@ -50157,6 +50471,9 @@ where
                     snapshot: &search_advisory_snapshot,
                     session: &mut process.search_advisory_session,
                     workspace_id: &advisory_workspace_id,
+                    read_fence: resolved_snapshot
+                        .as_deref()
+                        .map(|snap| &snap.read_fence_report),
                 },
                 stdout,
                 stderr,
@@ -54204,6 +54521,7 @@ fn handle_search<W, E>(
     cli: &Cli,
     args: &SearchArgs,
     invocation_started: Instant,
+    resolved_snapshot: Option<&crate::core::snapshot_store::ResolvedWorkspaceSnapshot>,
     stdout: &mut W,
     stderr: &mut E,
 ) -> ProcessExitCode
@@ -54241,19 +54559,23 @@ where
         "command::workspaceResolve",
         workspace_start.elapsed(),
     ));
-    let addressed_database_path = match args.database.as_deref() {
-        Some(path) => resolve_cli_workspace_path(path),
-        None => match resolve_cli_database_path(&workspace_path, None) {
-            Ok(path) => path,
-            Err(error) => {
-                return write_domain_error(
-                    &error,
-                    cli.wants_json() || args.explain_performance,
-                    stdout,
-                    stderr,
-                );
-            }
-        },
+    let addressed_database_path = if let Some(snap) = resolved_snapshot {
+        snap.effective_database_path.clone()
+    } else {
+        match args.database.as_deref() {
+            Some(path) => resolve_cli_workspace_path(path),
+            None => match resolve_cli_database_path(&workspace_path, None) {
+                Ok(path) => path,
+                Err(error) => {
+                    return write_domain_error(
+                        &error,
+                        cli.wants_json() || args.explain_performance,
+                        stdout,
+                        stderr,
+                    );
+                }
+            },
+        }
     };
     if let Err(error) = crate::core::ensure_addressed_database_exists(&addressed_database_path) {
         return write_domain_error(
@@ -54269,8 +54591,26 @@ where
             stderr,
         );
     }
+    if let Some(snap) = resolved_snapshot {
+        set_governor_snapshot_and_auth_context(
+            Some(snap.requested_generation),
+            Some(&snap.authorization_overlay.authorization_digest),
+        );
+    } else if args.cursor.is_some()
+        || cli.max_output_tokens.is_some()
+        || crate::config::env_registry::read(crate::config::env_registry::EnvVar::MaxOutputTokens)
+            .is_some()
+    {
+        if let Ok(overlay) = crate::core::snapshot_store::load_present_authorization_overlay(
+            &addressed_database_path,
+            &workspace_path,
+            None,
+        ) {
+            set_governor_snapshot_and_auth_context(None, Some(&overlay.authorization_digest));
+        }
+    }
     let recalibration_start = Instant::now();
-    let recalibration = if args.recalibrate_now {
+    let recalibration = if args.recalibrate_now && resolved_snapshot.is_none() {
         match recalibrate_search_score_calibration(
             &workspace_path,
             Some(addressed_database_path.as_path()),
@@ -54296,7 +54636,9 @@ where
     let options = SearchOptions {
         workspace_path,
         database_path: Some(addressed_database_path),
-        index_dir: args.index_dir.clone(),
+        index_dir: resolved_snapshot
+            .map(|snap| snap.effective_index_dir.clone())
+            .or_else(|| args.index_dir.clone()),
         query: query.clone(),
         limit: args.limit,
         speed: args.speed,
@@ -54381,7 +54723,7 @@ where
         filter_parse_start.elapsed(),
     ));
 
-    let daemon_fallback = if args.use_daemon {
+    let daemon_fallback = if args.use_daemon && resolved_snapshot.is_none() {
         let startup_elapsed = invocation_started.elapsed();
         let daemon_round_trip_start = Instant::now();
         match search_via_daemon(args, &options, kind_filter.as_deref()) {
@@ -54426,11 +54768,20 @@ where
 
     if args.explain_performance {
         let core_search_start = Instant::now();
-        return match run_search_with_performance_and_filters(
-            &options,
-            kind_filter.as_deref(),
-            &typed_field_filters,
-        ) {
+        let perf_result = if resolved_snapshot.is_some() {
+            run_search_unaudited_with_performance_and_filters(
+                &options,
+                kind_filter.as_deref(),
+                &typed_field_filters,
+            )
+        } else {
+            run_search_with_performance_and_filters(
+                &options,
+                kind_filter.as_deref(),
+                &typed_field_filters,
+            )
+        };
+        return match perf_result {
             Ok(mut run) => {
                 if let Some(reason) = daemon_fallback {
                     run.report
@@ -54481,7 +54832,12 @@ where
         };
     }
 
-    match run_search_with_filters(&options, kind_filter.as_deref(), &typed_field_filters) {
+    let search_result = if resolved_snapshot.is_some() {
+        run_search_unaudited_with_filters(&options, kind_filter.as_deref(), &typed_field_filters)
+    } else {
+        run_search_with_filters(&options, kind_filter.as_deref(), &typed_field_filters)
+    };
+    match search_result {
         Ok(mut report) => {
             if let Some(reason) = daemon_fallback {
                 report
@@ -54519,9 +54875,8 @@ where
                 output::Renderer::Json
                 | output::Renderer::Jsonl
                 | output::Renderer::Compact
-                | output::Renderer::Hook => write_stdout(
-                    stdout,
-                    &(format_search_json_with_mesh_and_recalibration_in_process(
+                | output::Renderer::Hook => {
+                    let rendered = format_search_json_with_mesh_and_recalibration_in_process(
                         &report,
                         args.mesh_mode,
                         recalibration.as_ref(),
@@ -54530,8 +54885,22 @@ where
                         &advisory_workspace_id(),
                         preview,
                         Some(&serving),
-                    ) + "\n"),
-                ),
+                    ) + "\n";
+                    let rendered = if let Some(snap) = resolved_snapshot {
+                        match crate::core::snapshot_store::attach_read_fence_to_envelope_json(
+                            &rendered,
+                            &snap.read_fence_report,
+                        ) {
+                            Ok(with_fence) => with_fence,
+                            Err(error) => {
+                                return write_domain_error(&error, cli.renderer(), stdout, stderr);
+                            }
+                        }
+                    } else {
+                        rendered
+                    };
+                    write_stdout(stdout, &rendered)
+                }
             }
         }
         Err(error) => write_search_error(
@@ -58746,7 +59115,13 @@ fn attestation_markdown_inline(value: &str) -> String {
         .to_owned()
 }
 
-fn handle_why<W, E>(cli: &Cli, args: &WhyArgs, stdout: &mut W, stderr: &mut E) -> ProcessExitCode
+fn handle_why<W, E>(
+    cli: &Cli,
+    args: &WhyArgs,
+    resolved_snapshot: Option<&crate::core::snapshot_store::ResolvedWorkspaceSnapshot>,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ProcessExitCode
 where
     W: Write,
     E: Write,
@@ -58817,10 +59192,14 @@ where
     }
 
     let workspace_path = cli.resolve_workspace();
-    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
-        Ok(path) => path,
-        Err(domain_error) => {
-            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+    let database_path = if let Some(snap) = resolved_snapshot {
+        snap.effective_database_path.clone()
+    } else {
+        match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+            Ok(path) => path,
+            Err(domain_error) => {
+                return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+            }
         }
     };
 
@@ -59008,8 +59387,21 @@ where
                     &report,
                     cli.cards_level().to_cards_profile(),
                     sentinel_data.as_ref(),
-                );
-                write_stdout(stdout, &(json + "\n"))
+                ) + "\n";
+                let json = if let Some(snap) = resolved_snapshot {
+                    match crate::core::snapshot_store::attach_read_fence_to_envelope_json(
+                        &json,
+                        &snap.read_fence_report,
+                    ) {
+                        Ok(with_fence) => with_fence,
+                        Err(error) => {
+                            return write_domain_error(&error, cli.renderer(), stdout, stderr);
+                        }
+                    }
+                } else {
+                    json
+                };
+                write_stdout(stdout, &json)
             }
         }
     }
