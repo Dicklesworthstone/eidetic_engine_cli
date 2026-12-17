@@ -18,10 +18,9 @@
 # generator validates against its own table but real cass silently skips would
 # be a measuring stick measuring nothing.
 #
-# ISOLATION. cass discovers sessions from HOME (~/.claude, ~/.codex) and writes
-# its database under XDG_DATA_HOME. Both are redirected into --data-dir, and the
-# corpus is COPIED there first, because cass writes a raw mirror and we will not
-# have it writing into a git-tracked fixture.
+# cass discovers sessions under the private HOME. Its archive must be the
+# same one probe.py and the shell importer open under --data-dir/cass-data.
+# Copy the corpus first so cass cannot write a mirror into the fixture.
 #
 # NOTE: no `set -e`. Each phase reports and the script decides the exit code, so
 # a failed assertion cannot stop the summary from being printed.
@@ -29,6 +28,9 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck source=scripts/lib/e2e_tmproot.sh
+# shellcheck disable=SC1091
+source "$REPO_ROOT/scripts/lib/e2e_tmproot.sh" || exit 1
 
 # The pin the bead asks to be RECORDED. A measuring stick read by a different
 # indexer is a different measuring stick, so a mismatch is reported loudly and
@@ -39,6 +41,7 @@ EXPECTED_CASS_VERSION="0.8.0"
 
 CORPUS="$REPO_ROOT/tests/fixtures/real_shape_cass"
 DATA_DIR=""
+FIXTURE_WORKSPACE=""
 CASS_BIN="cass"
 ALLOW_VERSION_DRIFT="false"
 SHA256=""
@@ -49,9 +52,10 @@ usage() {
     cat >&2 <<'USAGE'
 usage: index_with_real_cass.sh --data-dir DIR [options]
 
-  --data-dir DIR         Private root for the copied corpus and the cass index.
-                         Required: it is written to, so it must not be the fixture.
+  --data-dir DIR         Private root with an empty or missing home and no
+                         existing cass-data. Use a fresh root for each run.
   --corpus DIR           Corpus to index (default: tests/fixtures/real_shape_cass).
+  --workspace DIR        Bind copied session cwd fields to this test workspace.
   --smoke-query STR      Query that must return >0 hits (default: "cargo publish").
   --cass PATH            Run this cass executable for every phase (default: cass on PATH).
                          The path basename must be cass and no component may be a symlink.
@@ -66,6 +70,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --data-dir) DATA_DIR="${2:?--data-dir requires a path}"; shift 2 ;;
         --corpus) CORPUS="${2:?--corpus requires a path}"; shift 2 ;;
+        --workspace) FIXTURE_WORKSPACE="${2:?--workspace requires a path}"; shift 2 ;;
         --smoke-query) SMOKE_QUERY="${2:?--smoke-query requires a string}"; shift 2 ;;
         --cass) CASS_BIN="${2:?--cass requires a path}"; shift 2 ;;
         --sha256) SHA256="${2:?--sha256 requires 64 hex digits}"; shift 2 ;;
@@ -107,12 +112,31 @@ with open(sys.argv[1], "rb") as handle:
 print(digest.hexdigest())' "$1"
 }
 
+run_cass() {
+    # CASS_DB_PATH and connector-specific roots can override HOME and XDG.
+    # Use the same allowlist for version, indexing, stats and retrieval.
+    env -i PATH="$PATH" HOME="$DATA_DIR/home" TMPDIR="$DATA_DIR" \
+        XDG_CONFIG_HOME="$DATA_DIR/xdg/config" \
+        XDG_DATA_HOME="$DATA_DIR/xdg/data" \
+        XDG_CACHE_HOME="$DATA_DIR/xdg/cache" \
+        XDG_STATE_HOME="$DATA_DIR/xdg/state" \
+        CASS_DATA_DIR="$DATA_DIR/cass-data" CASS_IGNORE_SOURCES_CONFIG=1 \
+        "$CASS_BIN" "$@"
+}
+
 self_test() {
-    local tmp fake digest err rc arms=0
-    tmp="$(mktemp -d "${TMPDIR:-/tmp}/ee-real-cass-selftest.XXXXXX")"
-    tmp="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$tmp")"
+    local tmp digest err rc root arms=0
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/ee-real-cass-selftest.XXXXXX")" || exit 1
+    tmp="$(cd "$tmp" && pwd -P)" || exit 1
     mkdir -p "$tmp/bin"
-    printf '%s\n' '#!/bin/sh' 'echo "cass 9.9.9"' >"$tmp/bin/cass"
+    cat >"$tmp/bin/cass" <<'SH'
+#!/bin/sh
+set -eu
+test "$CASS_DATA_DIR" = "${HOME%/home}/cass-data"
+test "$CASS_IGNORE_SOURCES_CONFIG" = 1
+test -z "${CASS_DB_PATH+x}${CLAUDE_CONFIG_DIR+x}${CODEX_HOME+x}"
+echo "cass 9.9.9"
+SH
     chmod 755 "$tmp/bin/cass"
     digest="$(file_sha256 "$tmp/bin/cass")"
     err="$tmp/err"
@@ -140,7 +164,9 @@ self_test() {
     mkdir -p "$tmp/linkdir"
     ln -s "$tmp/bin/cass" "$tmp/linkdir/cass"
     run_arm symlink-path 9 "$0" --data-dir "$tmp/data" --cass "$tmp/linkdir/cass" --sha256 "$digest"
-    run_arm version-pin 4 "$0" --data-dir "$tmp/data" --cass "$tmp/bin/cass" --sha256 "$digest"
+    run_arm version-pin 4 env PATH="$tmp/bin:$PATH" CASS_DATA_DIR="$tmp/parent" \
+        CASS_DB_PATH="$tmp/parent.db" CLAUDE_CONFIG_DIR="$tmp/claude" CODEX_HOME="$tmp/codex" \
+        "$0" --data-dir "$tmp/data" --sha256 "$digest"
     if grep -q 're-pin deliberately' "$err"; then
         : # the version-pin arm must name the pin failure
     else
@@ -158,6 +184,21 @@ self_test() {
         printf 'index_with_real_cass_self_test FAIL drift-still-checksums: drift still hard-failed the pin\n' >&2
         exit 1
     fi
+    mkdir -p "$tmp/corpus/home" "$tmp/used/cass-data" "$tmp/redirected"
+    printf '%s\n' '{"workspace":"/original","sessions":[{"path":"home/session.jsonl"}]}' >"$tmp/corpus/manifest.json"
+    printf '%s\n' '{"cwd":"/unexpected"}' >"$tmp/corpus/home/session.jsonl"
+    run_arm corpus-overlap 10 "$0" --data-dir "$tmp/corpus" --corpus "$tmp/corpus" \
+        --cass "$tmp/bin/cass" --sha256 "$digest" --allow-version-drift
+    test ! -e "$tmp/corpus/xdg"
+    ln -s "$tmp/parent" "$tmp/redirected/cass-data"
+    for root in used redirected; do
+        run_arm "$root" 10 "$0" --data-dir "$tmp/$root" --corpus "$tmp/corpus" \
+            --cass "$tmp/bin/cass" --sha256 "$digest" --allow-version-drift
+        grep -q 'fresh cass-data' "$err"
+    done
+    run_arm mismatched-cwd 10 "$0" --data-dir "$tmp/new" --corpus "$tmp/corpus" \
+        --cass "$tmp/bin/cass" --sha256 "$digest" --allow-version-drift --workspace "$tmp/ws"
+    grep -q 'unexpected workspace in home/session.jsonl' "$err"
     printf 'index_with_real_cass_self_test: %s/%s ok\n' "$arms" "$arms"
 }
 
@@ -174,14 +215,16 @@ SHA256="$(printf '%s' "$SHA256" | tr '[:upper:]' '[:lower:]')"
 
 # Identity is checked before the corpus is touched. A wrong binary must not
 # copy transcripts, and a self-test must not depend on the committed fixture.
-command -v "$CASS_BIN" >/dev/null 2>&1 || fail "cass is not on PATH; this script will not fall back to the stub emulator" 3
+CASS_BIN="$(type -P "$CASS_BIN")" || fail "cass executable not found" 3
 assert_cass_path_policy "$CASS_BIN" \
     || fail "cass path violates the import policy (basename cass, no symlink component)" 9
-ACTUAL_SHA256="$(file_sha256 "$CASS_BIN")"
+ACTUAL_SHA256="$(file_sha256 "$CASS_BIN")" || fail "cannot read cass executable" 8
 [ "$ACTUAL_SHA256" = "$SHA256" ] \
     || fail "cass sha256 $ACTUAL_SHA256 does not match --sha256 $SHA256" 8
 
-CASS_VERSION="$("$CASS_BIN" --version 2>&1 | head -1 | awk '{print $NF}')"
+DATA_DIR="$(ee_storage_root "$DATA_DIR")" || fail "unsafe data directory" 10
+CASS_VERSION="$(run_cass --version | awk 'NR == 1 {print $NF}')" || fail "cass --version failed" 3
+[ -n "$CASS_VERSION" ] || fail "cass --version returned no version" 3
 printf 'index_with_real_cass: cass_version=%s pinned=%s\n' "$CASS_VERSION" "$EXPECTED_CASS_VERSION" >&2
 if [ "$CASS_VERSION" != "$EXPECTED_CASS_VERSION" ]; then
     if [ "$ALLOW_VERSION_DRIFT" = "true" ]; then
@@ -193,30 +236,73 @@ fi
 
 [ -d "$CORPUS/home" ] || fail "no corpus at $CORPUS (expected a home/ subtree)"
 [ -f "$CORPUS/manifest.json" ] || fail "no manifest.json under $CORPUS"
+CORPUS_ROOT="$(cd "$CORPUS" && pwd -P)" || fail "cannot resolve corpus" 10
+case "$DATA_DIR/" in
+    "$CORPUS_ROOT/"*) fail "the data directory must be outside the corpus" 10 ;;
+esac
 
-mkdir -p "$DATA_DIR/home" "$DATA_DIR/xdg/config" "$DATA_DIR/xdg/data" \
-         "$DATA_DIR/xdg/cache" "$DATA_DIR/xdg/state" \
-    || fail "cannot create the private data dir under $DATA_DIR"
+# probe.py pre-creates an empty HOME and XDG tree. Refuse any old archive
+# before index --full, as well as a copy into an existing session tree.
+ee_isolate_data_dirs "$DATA_DIR"
+python3 - "$CORPUS" "$DATA_DIR" "$FIXTURE_WORKSPACE" <<'PY' || fail "cannot stage a private corpus" 10
+import json
+import shutil
+import sys
+from pathlib import Path
 
-cp -R "$CORPUS/home/." "$DATA_DIR/home/" || fail "could not copy the corpus into $DATA_DIR"
+corpus, root = map(Path, sys.argv[1:3])
+workspace = sys.argv[3]
+home = root / "home"
+if any(home.iterdir()):
+    sys.exit("the fixture requires an empty home")
+try:
+    (root / "cass-data").mkdir(mode=0o700)
+except FileExistsError:
+    sys.exit("a fresh cass-data directory is required")
+manifest = json.loads((corpus / "manifest.json").read_text(encoding="utf-8"))
+if not manifest.get("sessions"):
+    sys.exit("empty corpus")
+source_home = (corpus / "home").resolve()
+for session in manifest["sessions"]:
+    path = Path(session["path"])
+    if path.parts[:1] != ("home",) or ".." in path.parts or path.suffix != ".jsonl":
+        sys.exit(f"unexpected session path {path}")
+    source, target = corpus / path, root / path
+    if source_home not in source.resolve().parents or not source.is_file():
+        sys.exit(f"session outside the corpus {path}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with source.open("rb") as src, target.open("xb") as dst:
+        if not workspace:
+            shutil.copyfileobj(src, dst)
+            continue
+        # Only rebind discovery metadata. Keep the evidence, filenames and
+        # line numbers used by judgments intact, including tool arguments.
+        bound = False
+        for line in src:
+            row = json.loads(line)
+            fields = row.get("payload") if row.get("type") in ("session_meta", "turn_context") else row
+            if isinstance(fields, dict) and "cwd" in fields:
+                if fields["cwd"] != manifest["workspace"]:
+                    sys.exit(f"unexpected workspace in {path}")
+                fields["cwd"] = workspace
+                bound = True
+                line = (json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+            dst.write(line)
+        if not bound:
+            sys.exit(f"missing workspace in {path}")
+PY
 
-EXPECTED_SESSIONS="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["sessions"]))' "$CORPUS/manifest.json")"
-COPIED_SESSIONS="$(find "$DATA_DIR/home" -name '*.jsonl' | wc -l | tr -d ' ')"
+EXPECTED_SESSIONS="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["sessions"]))' "$CORPUS/manifest.json")" || exit 1
+COPIED_SESSIONS="$(find "$DATA_DIR/home" -name '*.jsonl' | wc -l | tr -d ' ')" || exit 1
 printf 'index_with_real_cass: sessions manifest=%s copied=%s\n' "$EXPECTED_SESSIONS" "$COPIED_SESSIONS" >&2
 [ "$COPIED_SESSIONS" = "$EXPECTED_SESSIONS" ] \
     || fail "copied $COPIED_SESSIONS sessions but the manifest lists $EXPECTED_SESSIONS"
 
-run_cass() {
-    env HOME="$DATA_DIR/home" \
-        XDG_CONFIG_HOME="$DATA_DIR/xdg/config" \
-        XDG_DATA_HOME="$DATA_DIR/xdg/data" \
-        XDG_CACHE_HOME="$DATA_DIR/xdg/cache" \
-        XDG_STATE_HOME="$DATA_DIR/xdg/state" \
-        "$CASS_BIN" "$@"
-}
-
+if [ -e "$DATA_DIR/index.log" ] || [ -L "$DATA_DIR/index.log" ]; then
+    fail "the private index log must be new" 10
+fi
 printf 'index_with_real_cass: indexing with REAL cass (not the stub emulator)\n' >&2
-run_cass index --full >"$DATA_DIR/index.log" 2>&1
+(set -C; run_cass index --full >"$DATA_DIR/index.log" 2>&1)
 INDEX_RC=$?
 if [ "$INDEX_RC" -ne 0 ]; then
     tail -20 "$DATA_DIR/index.log" >&2

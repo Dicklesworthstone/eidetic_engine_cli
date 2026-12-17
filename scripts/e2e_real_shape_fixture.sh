@@ -11,12 +11,7 @@
 # `stub` precisely so a run like this cannot be confused with one, and it is the
 # right default for unit-level work and useless for this question.
 #
-# NOT WIRED INTO verify.sh, deliberately. The import alone takes minutes (308
-# sessions, each span captured through a `cass view` subprocess) and the
-# non-benchmark p50 budget has roughly 31s of headroom at 608s. A stage this
-# size has to be an opt-in gate or a separate job, which is a budget decision
-# for the operator, not something to smuggle in with a script. bd-2di61 made
-# opt-in-flag gating a general budget exclusion if that is the chosen route.
+# verify.sh runs this as an opt-in stage. The import alone takes minutes.
 #
 # THREE GATES MUST BE ALIGNED OR THIS REPORTS SUCCESS HAVING IMPORTED NOTHING,
 # and two of them fail silently. Each cost a dispatch to find:
@@ -24,10 +19,8 @@
 #      and a `cass_unavailable` degraded entry. There is no --trust flag; the
 #      mechanism is EE_CASS_BINARY (one process) or `[cass] binary` in config.
 #   2. --limit DEFAULTS TO 10. "Import every session" without it covers 10.
-#   3. DISCOVERY FILTERS BY WORKSPACE. `sourceId` is
-#      cass://sessions?workspace=...&limit=..., and every transcript records
-#      `cwd: /work/ledger`, so the ee workspace path must EQUAL that cwd or
-#      sessionsDiscovered is 0 with success:true.
+#   3. DISCOVERY FILTERS BY WORKSPACE. Bind the private copy's cwd to the
+#      fresh workspace that owns the store and its authentication key.
 #
 # NOTE: no `set -e` -- the harness assert_* helpers accumulate failures and
 # harness_summary decides the exit code.
@@ -44,11 +37,6 @@ CORPUS="$REPO_ROOT/tests/fixtures/real_shape_cass"
 MANIFEST="$CORPUS/manifest.json"
 JUDGMENTS="$CORPUS/judgments.json"
 
-# The ee workspace path is NOT free: it must equal the cwd recorded in the
-# transcripts, which the generator writes from its --workspace default.
-CORPUS_CWD="$(jq -r '.sessions[0].path' "$MANIFEST" 2>/dev/null | sed -n 's#^home/\.claude/projects/-\([^/]*\)/.*#/\1#p' | tr '-' '/')"
-WORKSPACE="${EE_REAL_SHAPE_WORKSPACE:-$CORPUS_CWD}"
-
 step "preflight: corpus, judgments and a real cass"
 
 if [ ! -f "$MANIFEST" ] || [ ! -f "$JUDGMENTS" ]; then
@@ -57,12 +45,7 @@ if [ ! -f "$MANIFEST" ] || [ ! -f "$JUDGMENTS" ]; then
     exit "$?"
 fi
 
-EXPECTED_SESSIONS="$(jq -r '.sessions | length' "$MANIFEST")"
-EXPECTED_RECORDS="$(jq -r '.total_records' "$MANIFEST")"
-CASS_PINNED="$(jq -r '.claude_code_version' "$MANIFEST")"
-e2e_log_note "real_shape_corpus sessions=$EXPECTED_SESSIONS records=$EXPECTED_RECORDS claude_code_version=$CASS_PINNED workspace=$WORKSPACE"
-
-if ! command -v cass >/dev/null 2>&1; then
+if ! CASS_BIN="$(type -P cass)"; then
     # A DROP, not a failure: a host without cass cannot answer this question,
     # and pretending otherwise by reaching for the emulator is the exact
     # substitution this script exists to refuse.
@@ -70,35 +53,48 @@ if ! command -v cass >/dev/null 2>&1; then
     harness_summary
     exit "$?"
 fi
-CASS_BIN="$(command -v cass)"
-CASS_VERSION="$(cass --version 2>&1 | head -1 | awk '{print $NF}')"
 CASS_SHA256="$(python3 -c 'import hashlib,sys
 digest = hashlib.sha256()
 with open(sys.argv[1], "rb") as handle:
     for chunk in iter(lambda: handle.read(1024 * 1024), b""):
         digest.update(chunk)
-print(digest.hexdigest())' "$CASS_BIN")"
-e2e_log_note "real_cass binary=$CASS_BIN version=$CASS_VERSION sha256=$CASS_SHA256"
+print(digest.hexdigest())' "$CASS_BIN")" || exit 1
 
-DATA_DIR="$LOG_DIR/cass-data"
-mkdir -p "$DATA_DIR" || { log_drop 1 "cannot create $DATA_DIR"; harness_summary; exit "$?"; }
+# Never initialize a directory inferred from a transcript or reuse a store.
+ROOT="$(e2e_temp_root)" || exit 3
+ROOT="$(ee_storage_root "$ROOT")" || exit 3
+DATA_DIR="$(mktemp -d "$ROOT/ee-real-shape.XXXXXXXX")" || exit 3
+WORKSPACE="$(ee_storage_root "${EE_REAL_SHAPE_WORKSPACE:-$DATA_DIR/workspace}")" || exit 3
+if ! mkdir -m 700 "$WORKSPACE"; then
+    _harness_fail "a fresh real-shape workspace is required"
+    harness_summary
+    exit 1
+fi
+
+EXPECTED_SESSIONS="$(jq -er '.sessions | length | select(. > 0)' "$MANIFEST")" || exit 1
+EXPECTED_RECORDS="$(jq -er '.total_records' "$MANIFEST")" || exit 1
+CLAUDE_VERSION="$(jq -er '.claude_code_version' "$MANIFEST")" || exit 1
+e2e_log_note "real_shape_corpus sessions=$EXPECTED_SESSIONS records=$EXPECTED_RECORDS claude_code_version=$CLAUDE_VERSION workspace=$WORKSPACE"
 
 step "index the corpus with real cass"
 
 INDEX_START="$(_harness_now_ns)"
 INDEX_JSON="$LOG_DIR/real-index.json"
 if "$E2E_DIR/real_shape_corpus/index_with_real_cass.sh" \
-        --corpus "$CORPUS" --data-dir "$DATA_DIR" --sha256 "$CASS_SHA256" \
+        --corpus "$CORPUS" --data-dir "$DATA_DIR" --workspace "$WORKSPACE" \
+        --cass "$CASS_BIN" --sha256 "$CASS_SHA256" \
         --allow-version-drift \
         >"$INDEX_JSON" 2>"$LOG_DIR/real-index.err"; then
     INDEX_MS=$(( ( $(_harness_now_ns) - INDEX_START ) / 1000000 ))
     INDEX_PAYLOAD="$(cat "$INDEX_JSON")"
+    CASS_VERSION="$(jq -er '.cass_version' "$INDEX_JSON")" || exit 1
+    e2e_log_note "real_cass binary=$CASS_BIN version=$CASS_VERSION sha256=$CASS_SHA256"
     e2e_log_note "real_cass_index elapsed_ms=$INDEX_MS payload=$INDEX_JSON"
     assert_jq "$INDEX_PAYLOAD" \
         "(.conversations == $EXPECTED_SESSIONS) and (.indexer == \"real\") and (.binary_sha256 == \"$CASS_SHA256\") and (.path_policy == \"basename_cass_no_symlink\")" \
         "real cass indexed every session in the corpus and recorded the executable digest"
-    assert_jq "$INDEX_PAYLOAD" '.messages >= 3000' \
-        "indexing through real cass yields at least 3k spans"
+    assert_jq "$INDEX_PAYLOAD" '(.messages | type == "number") and .messages >= 3000' \
+        "indexing through real cass yields at least 3k messages"
     assert_jq "$INDEX_PAYLOAD" '.hits > 0' \
         "the index answers a smoke query, so it is retrievable and not merely populated"
 else
@@ -111,33 +107,45 @@ fi
 
 step "import through ee with explicit trust"
 
-mkdir -p "$WORKSPACE" 2>/dev/null
-if ! e2e_log_command "$EE_BIN" init --workspace "$WORKSPACE" >"$LOG_DIR/init.txt" 2>&1; then
-    e2e_log_note "ee_init_nonzero workspace=$WORKSPACE (continuing: an existing workspace is fine)"
+# Keep the importer on the exact archive that passed the indexing checks.
+# CASS_DB_PATH and connector-specific overrides must not cross this boundary.
+fixture_ee() {
+    env -i PATH="$PATH" HOME="$DATA_DIR/home" USERPROFILE="$DATA_DIR/home" \
+        XDG_CONFIG_HOME="$DATA_DIR/xdg/config" XDG_DATA_HOME="$DATA_DIR/xdg/data" \
+        XDG_CACHE_HOME="$DATA_DIR/xdg/cache" XDG_STATE_HOME="$DATA_DIR/xdg/state" \
+        XDG_RUNTIME_DIR="$DATA_DIR/xdg/run" TMPDIR="$DATA_DIR" \
+        CASS_DATA_DIR="$DATA_DIR/cass-data" CASS_IGNORE_SOURCES_CONFIG=1 \
+        EE_EMBED_DOWNLOAD=off EE_CASS_BINARY="$CASS_BIN" "$EE_BIN" "$@"
+}
+if ! fixture_ee init --workspace "$WORKSPACE" --json >"$LOG_DIR/init.json" 2>"$LOG_DIR/init.err" ||
+    ! jq -e --arg db "$WORKSPACE/.ee/ee.db" '.success and .data.databasePath == $db' "$LOG_DIR/init.json" >/dev/null; then
+    _harness_fail "ee init failed to create the isolated corpus store"
+    harness_summary
+    exit 1
 fi
 
 IMPORT_START="$(_harness_now_ns)"
 IMPORT_JSON="$LOG_DIR/import.json"
 # EE_CASS_BINARY is the explicit trust. Without it this is exit 5 with
 # cass_unavailable, which is the product behaving correctly, not a bug.
-env HOME="$DATA_DIR/home" \
-    XDG_CONFIG_HOME="$DATA_DIR/xdg/config" \
-    XDG_DATA_HOME="$DATA_DIR/xdg/data" \
-    XDG_CACHE_HOME="$DATA_DIR/xdg/cache" \
-    XDG_STATE_HOME="$DATA_DIR/xdg/state" \
-    EE_CASS_BINARY="$CASS_BIN" \
-    "$EE_BIN" import cass --workspace "$WORKSPACE" \
+fixture_ee import cass --workspace "$WORKSPACE" \
         --limit "$(( EXPECTED_SESSIONS + 50 ))" --json \
         >"$IMPORT_JSON" 2>"$LOG_DIR/import.err"
 IMPORT_RC=$?
 IMPORT_MS=$(( ( $(_harness_now_ns) - IMPORT_START ) / 1000000 ))
 IMPORT_PAYLOAD="$(cat "$IMPORT_JSON" 2>/dev/null)"
+if [ -z "$IMPORT_PAYLOAD" ]; then
+    _harness_fail "ee import cass produced no JSON"
+    harness_summary
+    exit 1
+fi
 e2e_log_note "ee_import_cass rc=$IMPORT_RC elapsed_ms=$IMPORT_MS payload=$IMPORT_JSON"
 
 # assert_eq, not assert_exit: assert_exit RUNS the command itself, and this rc
 # comes from an invocation that had to carry a bespoke env block. Arg order is
 # (actual, expected, label).
 assert_eq "$IMPORT_RC" "0" "ee import cass succeeds with explicit trust via EE_CASS_BINARY"
+assert_json "$IMPORT_PAYLOAD" '.data.databasePath' "$WORKSPACE/.ee/ee.db" "import uses the initialized store"
 assert_jq "$IMPORT_PAYLOAD" '.schema == "ee.response.v2" and .success == true' \
     "the import returns a success envelope"
 assert_jq "$IMPORT_PAYLOAD" \
