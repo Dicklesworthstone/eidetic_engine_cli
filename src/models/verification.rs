@@ -13,6 +13,17 @@ use sha2::{Digest, Sha256};
 
 use crate::models::{ProducerMetadata, ProducerSourceSystem};
 
+#[path = "verification_outcomes.rs"]
+mod outcomes;
+pub use outcomes::{
+    EVIDENCE_OUTCOME_SCHEMA_V1, EvidenceCoverageState, OutcomeRunIdentity,
+    PROOF_OUTCOME_VIEW_SCHEMA_V1, ProofAdmissionEvalRequest, ProofCoordinationDegradation,
+    ProofCoordinationPosture, ProofLedgerResultStatus, ProofLedgerValidation, ProofOutcomeView,
+    ProofOwnerStatus, ProofOwnerStatusKind, ProofRecordFreshness, ProofStatusEvalRequest,
+    SourceValidityState, TypedEvidenceOutcome, TypedOutcomeStatus, evaluate_proof_admission,
+    evaluate_proof_status, validate_proof_run_record,
+};
+
 pub const VERIFICATION_EVIDENCE_SCHEMA_V1: &str = "ee.verification.evidence.v1";
 pub const VERIFICATION_CLOSURE_GUIDANCE_SCHEMA_V1: &str = "ee.verification.closure_guidance.v1";
 pub const VERIFICATION_RUN_SCHEMA_V1: &str = "ee.verification.run.v1";

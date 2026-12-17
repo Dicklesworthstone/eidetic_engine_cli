@@ -12,8 +12,15 @@
 //! in `compose_answer`, never downgraded).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use chrono::{DateTime, Utc};
 
 use crate::db::{CreateAuditInput, DbConnection, audit_actions, generate_audit_id};
+use crate::models::{
+    DomainError, EvidenceCoverageState, MemoryScope, OutcomeRunIdentity, SourceValidityState,
+    TypedEvidenceOutcome, TypedOutcomeStatus,
+};
 use crate::obs::audit_events::query_hash as audit_query_hash;
 use crate::search::scoring::SearchScoringConfig;
 
@@ -313,6 +320,218 @@ pub struct AskReport {
     /// True when compose_answer returned an error (extractiveness invariant violation).
     pub extractiveness_violated: bool,
     pub candidates_scanned: usize,
+}
+
+impl AskReport {
+    /// Derive the exit-code-independent typed outcome for this ask report,
+    /// preserving explicit `Unknown` whenever coverage is incomplete (e.g.,
+    /// offline semantic fallback or candidate scan truncation).
+    #[must_use]
+    pub fn typed_outcome(
+        &self,
+        workspace_id: Option<&str>,
+        extra_incomplete_reasons: &[&str],
+    ) -> TypedEvidenceOutcome {
+        let mut reason_codes = Vec::new();
+        let mut incomplete = Vec::new();
+
+        if self.semantic_degraded {
+            reason_codes.push(DEGRADED_SEMANTIC.to_owned());
+            incomplete.push(DEGRADED_SEMANTIC.to_owned());
+        }
+        if self.conflict_detected {
+            reason_codes.push(DEGRADED_CONFLICT.to_owned());
+        }
+        if self.extractiveness_violated {
+            reason_codes.push(DEGRADED_EXTRACTIVENESS.to_owned());
+        }
+        if self.abstained {
+            reason_codes.push(DEGRADED_NO_ANSWER.to_owned());
+        }
+        if self.candidates_scanned >= ASK_CANDIDATE_SCAN_CAP {
+            reason_codes.push("ask_candidate_scan_capped".to_owned());
+            incomplete.push("ask_candidate_scan_capped".to_owned());
+        }
+        for reason in extra_incomplete_reasons {
+            if !reason.trim().is_empty() {
+                reason_codes.push((*reason).to_owned());
+                incomplete.push((*reason).to_owned());
+            }
+        }
+
+        let coverage = if incomplete.is_empty() {
+            EvidenceCoverageState::Complete
+        } else {
+            EvidenceCoverageState::Incomplete
+        };
+        let source_validity = if self.extractiveness_violated {
+            SourceValidityState::Invalid
+        } else if self.citations.is_empty() && self.sides.is_none() {
+            SourceValidityState::NotApplicable
+        } else {
+            SourceValidityState::Valid
+        };
+        let status = if self.extractiveness_violated {
+            TypedOutcomeStatus::Failed
+        } else if self.conflict_detected {
+            TypedOutcomeStatus::Conflicting
+        } else if self.abstained {
+            if coverage != EvidenceCoverageState::Complete {
+                TypedOutcomeStatus::Unknown
+            } else if self.candidates_scanned == 0 {
+                TypedOutcomeStatus::Empty
+            } else {
+                TypedOutcomeStatus::Abstained
+            }
+        } else {
+            TypedOutcomeStatus::Observed
+        };
+        let entity_id = (self.citations.len() == 1).then(|| self.citations[0].memory_id.clone());
+        let run_identity = OutcomeRunIdentity {
+            workspace_id: workspace_id.map(str::to_owned),
+            entity_id,
+            ..OutcomeRunIdentity::default()
+        };
+
+        TypedEvidenceOutcome::new("ask", status, coverage, source_validity, true)
+            .with_run_identity(run_identity)
+            .with_reason_codes(reason_codes)
+            .with_incomplete_coverage_reasons(incomplete)
+    }
+}
+
+/// Options for library-level passive workspace ask evaluation with CLI parity.
+#[derive(Clone, Debug)]
+pub struct AskWorkspaceOptions<'a> {
+    pub workspace_path: &'a Path,
+    pub database_path: &'a Path,
+    pub question: &'a str,
+    pub reference_time: DateTime<Utc>,
+    pub memory_scope: MemoryScope,
+    pub paths: &'a [String],
+    pub min_confidence: f32,
+    pub max_evidence: usize,
+    pub require_confidence: Option<f32>,
+    pub read_only: bool,
+}
+
+/// Combined library ask result carrying the report and its typed outcome.
+#[derive(Clone, Debug)]
+pub struct AskWorkspaceOutcome {
+    pub workspace_id: String,
+    pub report: AskReport,
+    pub outcome: TypedEvidenceOutcome,
+}
+
+/// Evaluate `ask` directly against a workspace store with strict read-only
+/// opening, missing-store `WorkspaceStoreMissing` reporting, and zero proof
+/// execution or network downloads.
+pub fn evaluate_ask_for_workspace(
+    options: &AskWorkspaceOptions<'_>,
+) -> Result<AskWorkspaceOutcome, DomainError> {
+    if options.question.trim().is_empty() {
+        return Err(DomainError::Usage {
+            message: "ee ask requires a question: ee ask \"<question>\" [--json]".to_owned(),
+            repair: Some("ee ask \"what port does the daemon use\" --json".to_owned()),
+        });
+    }
+    if !options.database_path.exists() {
+        return Err(crate::core::storeless_workspace_error(
+            options.database_path,
+        ));
+    }
+    let connection = DbConnection::open_file_read_only(options.database_path).map_err(|error| {
+        DomainError::Storage {
+            message: format!("Failed to open database: {error}"),
+            repair: Some("ee status --json".to_owned()),
+        }
+    })?;
+    if connection
+        .needs_migration()
+        .map_err(|error| DomainError::Storage {
+            message: format!("Failed to inspect migration state before ask: {error}"),
+            repair: Some("ee migrate status --workspace . --json".to_owned()),
+        })?
+    {
+        return Err(DomainError::MigrationRequired {
+            message: "Database migration is required before read-only ask.".to_owned(),
+            repair: Some("ee migrate run --workspace . --json".to_owned()),
+        });
+    }
+    let canonical =
+        crate::config::workspace::canonical_workspace_root_or_lexical(options.workspace_path);
+    let workspace_id = crate::core::workspace::addressed_workspace_row(
+        &connection,
+        &canonical,
+        options.database_path,
+    )
+    .map_err(|error| DomainError::Storage {
+        message: format!("Failed to resolve workspace for ask: {error}"),
+        repair: Some("ee status --workspace . --json".to_owned()),
+    })?
+    .map(|row| row.id)
+    .unwrap_or_else(|| crate::core::workspace::stable_workspace_id(&canonical));
+
+    let corpus = load_ask_corpus_for_paths(
+        &connection,
+        &workspace_id,
+        options.reference_time,
+        options.memory_scope,
+        options.paths,
+    )?;
+    let feedback_scoring_config = if corpus.evidence_harmful_counts.is_empty() {
+        SearchScoringConfig::default()
+    } else {
+        crate::core::search::resolved_search_scoring_config(options.workspace_path).map_err(
+            |_| DomainError::Configuration {
+                message: "Failed to resolve the ask evidence feedback policy; answer withheld"
+                    .to_owned(),
+                repair: Some("ee config show --json".to_owned()),
+            },
+        )?
+    };
+    let request = AskRequest {
+        question: options.question.to_owned(),
+        min_confidence: options.min_confidence,
+        max_evidence: if options.max_evidence == 0 {
+            ASK_MAX_EVIDENCE_DEFAULT
+        } else {
+            options.max_evidence
+        },
+        require_confidence: options.require_confidence,
+        contradictions: corpus.contradictions,
+        native_sources: corpus.native_sources,
+        evidence_harmful_counts: corpus.evidence_harmful_counts,
+        feedback_scoring_config,
+    };
+    let report =
+        evaluate_ask_with_local_model(&connection, &workspace_id, &request, &corpus.candidates)?;
+    if !options.read_only
+        && let Ok(audit_connection) = DbConnection::open_file(options.database_path)
+    {
+        record_ask_query_miss_best_effort(&audit_connection, &workspace_id, &report);
+        record_ask_retrieval_best_effort(&audit_connection, &workspace_id, &report);
+    }
+    if let Some(required) = request.require_confidence
+        && report.confidence < required
+    {
+        return Err(DomainError::UnsatisfiedDegradedMode {
+            message: format!(
+                "ask confidence {:.3} below required threshold {required:.3}",
+                report.confidence
+            ),
+            repair: Some(format!(
+                "ee remember \"<fact about {}>\" --json",
+                options.question
+            )),
+        });
+    }
+    let outcome = report.typed_outcome(None, &[]);
+    Ok(AskWorkspaceOutcome {
+        workspace_id,
+        report,
+        outcome,
+    })
 }
 
 // ─── sentence segmenter (ADR §1) ────────────────────────────────────────────
@@ -1694,6 +1913,9 @@ pub fn ask_data_json(report: &AskReport) -> serde_json::Value {
     }
     if let Some(query_assist) = ask_query_assist_json(report) {
         obj["queryAssist"] = query_assist;
+    }
+    if let Ok(outcome) = serde_json::to_value(report.typed_outcome(None, &[])) {
+        obj["evidenceOutcome"] = outcome;
     }
 
     obj

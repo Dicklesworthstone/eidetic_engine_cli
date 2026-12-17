@@ -142,6 +142,10 @@
     "queryAssist": {
       "$ref": "#/$defs/queryAssist",
       "description": "Deterministic query-assist guidance emitted when ask abstains."
+    },
+    "evidenceOutcome": {
+      "$ref": "#/$defs/evidenceOutcome",
+      "description": "Exit-code-independent typed outcome with coverage, source validity, and run identity; preserves explicit unknown when coverage is incomplete."
     }
   },
   "field_presets": {
@@ -372,6 +376,65 @@
         "captureTemplate": {
           "type": "object"
         }
+      }
+    },
+    "evidenceOutcome": {
+      "type": "object",
+      "required": [
+        "schema",
+        "surface",
+        "status",
+        "coverage",
+        "sourceValidity",
+        "runIdentity",
+        "verified",
+        "passiveReadOnly",
+        "reasonCodes",
+        "incompleteCoverageReasons"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "schema": { "type": "string", "const": "ee.evidence_outcome.v1" },
+        "surface": { "type": "string" },
+        "status": {
+          "type": "string",
+          "enum": [
+            "verified",
+            "observed",
+            "empty",
+            "missing_store",
+            "not_found",
+            "abstained",
+            "conflicting",
+            "already_recorded",
+            "stale_source",
+            "failed",
+            "in_flight",
+            "unknown"
+          ]
+        },
+        "coverage": { "type": "string", "enum": ["complete", "incomplete", "unknown"] },
+        "sourceValidity": {
+          "type": "string",
+          "enum": ["valid", "missing_anchor", "stale", "invalid", "not_applicable", "unknown"]
+        },
+        "runIdentity": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "runId": { "type": ["string", "null"] },
+            "fingerprintId": { "type": ["string", "null"] },
+            "workspaceId": { "type": ["string", "null"] },
+            "entityId": { "type": ["string", "null"] },
+            "sourceHash": { "type": ["string", "null"] },
+            "commandHash": { "type": ["string", "null"] },
+            "idempotencyKey": { "type": ["string", "null"] }
+          }
+        },
+        "verified": { "type": "boolean" },
+        "passiveReadOnly": { "type": "boolean" },
+        "reasonCodes": { "type": "array", "items": { "type": "string" } },
+        "incompleteCoverageReasons": { "type": "array", "items": { "type": "string" } }
       }
     }
   }

@@ -7962,6 +7962,8 @@ pub(crate) fn render_why_json_with_options(
             "verificationEvidence": verification_evidence,
             "coordinationFallbackEvidence": coordination_fallback_evidence,
             "attestationBundle": report.attestation_manifest.clone(),
+            "evidenceOutcome": serde_json::to_value(report.typed_outcome(None))
+                .unwrap_or(serde_json::Value::Null),
             "degraded": degraded.clone(),
         },
         "degraded": degraded,

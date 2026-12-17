@@ -8717,6 +8717,62 @@ pub enum RememberOutcome {
     Reinforced(RememberReinforceReport),
 }
 
+impl RememberOutcome {
+    /// Derive the exit-code-independent typed outcome for a controlled remember
+    /// write, distinguishing fresh creation, idempotent `already_recorded` replay
+    /// without reinforcement, and near-duplicate reinforcement.
+    #[must_use]
+    pub fn typed_outcome(&self) -> crate::models::TypedEvidenceOutcome {
+        use crate::models::{
+            EvidenceCoverageState, OutcomeRunIdentity, SourceValidityState, TypedEvidenceOutcome,
+            TypedOutcomeStatus,
+        };
+
+        match self {
+            Self::Created(report) => TypedEvidenceOutcome::new(
+                "remember",
+                TypedOutcomeStatus::Observed,
+                EvidenceCoverageState::Complete,
+                SourceValidityState::Valid,
+                false,
+            )
+            .with_run_identity(OutcomeRunIdentity {
+                workspace_id: Some(report.workspace_id.clone()),
+                entity_id: Some(report.memory_id.to_string()),
+                ..OutcomeRunIdentity::default()
+            })
+            .with_reason_codes(["created"]),
+            Self::AlreadyRecorded(report) => TypedEvidenceOutcome::new(
+                "remember",
+                TypedOutcomeStatus::AlreadyRecorded,
+                EvidenceCoverageState::Complete,
+                SourceValidityState::Valid,
+                false,
+            )
+            .with_run_identity(OutcomeRunIdentity {
+                workspace_id: Some(report.workspace_id.clone()),
+                entity_id: Some(report.memory_id.clone()),
+                idempotency_key: Some(report.idempotency_key.clone()),
+                ..OutcomeRunIdentity::default()
+            })
+            .with_reason_codes(["already_recorded"]),
+            Self::Reinforced(report) => TypedEvidenceOutcome::new(
+                "remember",
+                TypedOutcomeStatus::Observed,
+                EvidenceCoverageState::Complete,
+                SourceValidityState::Valid,
+                false,
+            )
+            .with_run_identity(OutcomeRunIdentity {
+                workspace_id: Some(report.workspace_id.clone()),
+                entity_id: Some(report.memory_id.clone()),
+                ..OutcomeRunIdentity::default()
+            })
+            .with_reason_codes(["reinforced"]),
+        }
+    }
+}
+
 /// Result of an idempotent `ee remember` replay (bd-1pi9m.4): the key and
 /// content hash matched a prior write, so no new row was created.
 #[derive(Clone, Debug, Eq, PartialEq)]

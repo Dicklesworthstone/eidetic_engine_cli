@@ -238,6 +238,28 @@ Example expired owner status:
 }
 ```
 
+## Admission vs. Ledger Verification Result
+
+Proof admission (`admission.verdict`) and the verification ledger's actual
+result (`ledgerVerification`, `proofSucceeded`, `outcome`) are strictly
+separate fields exported by both the Rust library (`evaluate_proof_admission`,
+`evaluate_proof_status`, `validate_proof_run_record`) and the CLI (`ee proof
+admit`, `ee proof status`):
+
+- `wait_for_inflight` and `dispatch_allowed` report admission policy only;
+  `proofSucceeded` is always `false` and `outcome.verified` is always `false`.
+- `reuse_existing` still requires independent validation of the referenced
+  `runId` against the verification ledger (`--runs-json` / `--evidence-json`
+  on the CLI or `verification_runs` / `verification_evidence` in library calls).
+  If the verification ledger is omitted or the referenced run record is missing,
+  `ledgerVerification.status` is `missing_run_record`, `outcome.status` is
+  `unknown`, and `proofSucceeded` is `false`. If the run failed or violated
+  policy (non-zero exit, `local_cargo`, missing provenance, hash mismatch, or
+  invalid remote artifact attestation), `ledgerVerification.status` is
+  `verified_failed` or `rejected_unusable` and `proofSucceeded` is `false`.
+- `proofExecutionTriggered` is always `false`: passive proof admission and
+  status reads never launch Cargo, RCH, Lean, TLC, or any proof command.
+
 ## Non-goals
 
 - No Cargo, RCH, Beads, Agent Mail, Git, or tracker mutation happens when this
