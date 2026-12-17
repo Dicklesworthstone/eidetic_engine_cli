@@ -7557,10 +7557,10 @@ fn apply_pagination_with_rules_and_probe(
 
     let next_cursor = if has_more {
         let next_offset = offset.saturating_add(limit);
-        let cursor = crate::models::PaginationCursor {
-            offset: u32::try_from(next_offset).unwrap_or(u32::MAX),
-            query_hash: pagination.query_hash.clone(),
-        };
+        let cursor = crate::models::PaginationCursor::new(
+            u32::try_from(next_offset).unwrap_or(u32::MAX),
+            pagination.query_hash.clone(),
+        );
         Some(cursor.encode())
     } else {
         None

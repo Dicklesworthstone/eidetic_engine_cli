@@ -9,12 +9,15 @@
 //! Design (per bead notes): `Eventual` is the fast default — lag is reported,
 //! never enforced — so the common path is not slowed. `Latest` is the opt-in
 //! high-stakes mode that fails (in strict) when any derived asset trails the DB.
-//! `Snapshot(n)` requests a pinned generation. Historical database and derived
-//! asset selection is not implemented, so this mode fails closed rather than
-//! claiming that the current store is a replay. The emitted [`ConsistencyBlock`]
+//! `Snapshot(n)` requests a pinned historical generation. Bare generation
+//! numbers alone (`evaluate_consistency`) never certify a historical replay and
+//! still fail closed with `snapshot_unavailable`. When a verified immutable
+//! record cut and compatible (or reconstructed) generation-`n` derived assets
+//! are selected via `core::snapshot_store`, `evaluate_snapshot_consistency`
+//! certifies `SnapshotCoherent` at generation `n` while keeping present
+//! authorization and withdrawals in force. The emitted [`ConsistencyBlock`]
 //! is intentionally cleanly-additive and stable-ordered so wiring it onto
-//! responses is a single coordinated golden update (the threading + emission is
-//! the follow-on; this module is pure and golden-free).
+//! responses is a single coordinated golden update.
 
 /// Stable schema id for the consistency block emitted onto responses.
 pub const READ_FENCE_CONSISTENCY_SCHEMA_V1: &str = "ee.read_fence.consistency.v1";
@@ -88,6 +91,13 @@ pub enum ConsistencyVerdict {
         max_lag: u64,
         behind_assets: Vec<String>,
     },
+    /// A verified immutable record cut and compatible (or freshly
+    /// reconstructed) derived assets at exact generation `generation` were
+    /// selected and replayed under present authorization.
+    SnapshotCoherent {
+        generation: u64,
+        reconstructed_assets: Vec<String>,
+    },
     /// The requested historical generation cannot be selected and replayed.
     /// Observing a matching current generation does not establish a pinned read.
     SnapshotUnavailable { requested_generation: u64 },
@@ -99,9 +109,53 @@ impl ConsistencyVerdict {
         match self {
             Self::Coherent => "coherent",
             Self::AssetsBehind { .. } => "assets_behind",
+            Self::SnapshotCoherent { .. } => "snapshot_coherent",
             Self::SnapshotUnavailable { .. } => "snapshot_unavailable",
         }
     }
+}
+
+/// Specific machine-readable cause for a `snapshot_unavailable` refusal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotRefusalReason {
+    MissingCut,
+    Compacted,
+    Corrupted,
+    IncompatibleDerivedAssets,
+    RebuildDisallowed,
+    RebuildOverBudget,
+    GenerationMismatch,
+    AuthorizationRevoked,
+}
+
+impl SnapshotRefusalReason {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MissingCut => "missing_cut",
+            Self::Compacted => "compacted",
+            Self::Corrupted => "corrupted",
+            Self::IncompatibleDerivedAssets => "incompatible_derived_assets",
+            Self::RebuildDisallowed => "rebuild_disallowed",
+            Self::RebuildOverBudget => "rebuild_over_budget",
+            Self::GenerationMismatch => "generation_mismatch",
+            Self::AuthorizationRevoked => "authorization_revoked",
+        }
+    }
+}
+
+/// Verified immutable snapshot cut evidence supplied by `core::snapshot_store`
+/// to [`evaluate_snapshot_consistency`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotCutSelection {
+    pub requested_generation: u64,
+    pub selected_generation: u64,
+    pub snapshot_digest: String,
+    pub asset_generations: Vec<(String, u64)>,
+    pub reconstructed_assets: Vec<String>,
+    pub authorization_digest: String,
+    pub refusal_reason: Option<SnapshotRefusalReason>,
 }
 
 /// A cleanly-additive, stable-ordered consistency block for response emission.
@@ -200,6 +254,87 @@ pub fn evaluate_consistency(
         },
         repair: Some(repair),
         strict_failed: latest && strict,
+    }
+}
+
+/// Evaluate read consistency for an explicit `ReadFence::Snapshot(requested_generation)`
+/// backed by a verified [`SnapshotCutSelection`].
+///
+/// Unlike [`evaluate_consistency`], which refuses bare generation numbers,
+/// this certifies `SnapshotCoherent` if and only if an immutable record cut at
+/// exact `requested_generation` was verified (non-empty digest), no refusal
+/// condition fired, at least one compatible derived asset is attested, and
+/// EVERY attested derived asset matches exact `requested_generation`. Any
+/// missing cut, compaction, corruption, disallowed/over-budget rebuild, or
+/// mixed-generation asset fails closed with `SnapshotUnavailable` regardless
+/// of `strict`.
+#[must_use]
+pub fn evaluate_snapshot_consistency(
+    requested_generation: u64,
+    selection: Option<&SnapshotCutSelection>,
+    _strict: bool,
+) -> ConsistencyBlock {
+    let Some(selection) = selection else {
+        return ConsistencyBlock {
+            schema: READ_FENCE_CONSISTENCY_SCHEMA_V1,
+            mode: ReadFence::Snapshot(requested_generation).mode_str(),
+            db_generation: 0,
+            asset_generations: Vec::new(),
+            verdict: ConsistencyVerdict::SnapshotUnavailable {
+                requested_generation,
+            },
+            severity: ConsistencySeverity::High,
+            repair: Some(READ_FENCE_SNAPSHOT_UNAVAILABLE_REPAIR.to_owned()),
+            strict_failed: true,
+        };
+    };
+
+    let mut asset_generations = selection.asset_generations.clone();
+    asset_generations.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut reconstructed_assets = selection.reconstructed_assets.clone();
+    reconstructed_assets.sort();
+    reconstructed_assets.dedup();
+
+    let all_assets_exact = !asset_generations.is_empty()
+        && asset_generations
+            .iter()
+            .all(|(_, asset_gen)| *asset_gen == requested_generation);
+
+    let cut_valid = selection.refusal_reason.is_none()
+        && selection.requested_generation == requested_generation
+        && selection.selected_generation == requested_generation
+        && !selection.snapshot_digest.trim().is_empty()
+        && !selection.authorization_digest.trim().is_empty()
+        && all_assets_exact;
+
+    if !cut_valid {
+        return ConsistencyBlock {
+            schema: READ_FENCE_CONSISTENCY_SCHEMA_V1,
+            mode: ReadFence::Snapshot(requested_generation).mode_str(),
+            db_generation: selection.selected_generation,
+            asset_generations,
+            verdict: ConsistencyVerdict::SnapshotUnavailable {
+                requested_generation,
+            },
+            severity: ConsistencySeverity::High,
+            repair: Some(READ_FENCE_SNAPSHOT_UNAVAILABLE_REPAIR.to_owned()),
+            strict_failed: true,
+        };
+    }
+
+    ConsistencyBlock {
+        schema: READ_FENCE_CONSISTENCY_SCHEMA_V1,
+        mode: ReadFence::Snapshot(requested_generation).mode_str(),
+        db_generation: requested_generation,
+        asset_generations,
+        verdict: ConsistencyVerdict::SnapshotCoherent {
+            generation: requested_generation,
+            reconstructed_assets,
+        },
+        severity: ConsistencySeverity::Info,
+        repair: None,
+        strict_failed: false,
     }
 }
 
@@ -385,5 +520,65 @@ mod tests {
 
         let expected = format!("{READ_FENCE_GRAPH_REPAIR} && {READ_FENCE_INDEX_REPAIR}");
         assert_eq!(block.repair.as_deref(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn verified_snapshot_cut_certifies_snapshot_coherent_and_rejects_mixed_assets() {
+        use super::{SnapshotCutSelection, SnapshotRefusalReason, evaluate_snapshot_consistency};
+
+        let coherent = SnapshotCutSelection {
+            requested_generation: 5,
+            selected_generation: 5,
+            snapshot_digest: "blake3:0123456789abcdef".to_owned(),
+            asset_generations: vec![
+                ("search".to_owned(), 5),
+                ("graph".to_owned(), 5),
+                ("pack_cache".to_owned(), 5),
+            ],
+            reconstructed_assets: vec!["search".to_owned(), "graph".to_owned()],
+            authorization_digest: "blake3:fedcba9876543210".to_owned(),
+            refusal_reason: None,
+        };
+        let block = evaluate_snapshot_consistency(5, Some(&coherent), true);
+        assert_eq!(
+            block.verdict,
+            ConsistencyVerdict::SnapshotCoherent {
+                generation: 5,
+                reconstructed_assets: vec!["graph".to_owned(), "search".to_owned()],
+            }
+        );
+        assert_eq!(block.db_generation, 5);
+        assert_eq!(block.severity, ConsistencySeverity::Info);
+        assert!(!block.strict_failed);
+        assert!(block.repair.is_none());
+
+        // Mixing an older index (4) with newer graph (6) MUST fail closed.
+        let mut mixed = coherent.clone();
+        mixed.asset_generations = vec![
+            ("search".to_owned(), 4),
+            ("graph".to_owned(), 6),
+            ("pack_cache".to_owned(), 6),
+        ];
+        let refused = evaluate_snapshot_consistency(5, Some(&mixed), false);
+        assert_eq!(
+            refused.verdict,
+            ConsistencyVerdict::SnapshotUnavailable {
+                requested_generation: 5
+            }
+        );
+        assert!(refused.strict_failed);
+        assert_eq!(refused.severity, ConsistencySeverity::High);
+
+        // Compacted cut MUST fail closed even if requested == selected.
+        let mut compacted = coherent;
+        compacted.refusal_reason = Some(SnapshotRefusalReason::Compacted);
+        let refused_compacted = evaluate_snapshot_consistency(5, Some(&compacted), false);
+        assert_eq!(
+            refused_compacted.verdict,
+            ConsistencyVerdict::SnapshotUnavailable {
+                requested_generation: 5
+            }
+        );
+        assert!(refused_compacted.strict_failed);
     }
 }

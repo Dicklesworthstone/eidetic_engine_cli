@@ -139,6 +139,7 @@ pub mod session_budget;
 pub mod shadow_tuning;
 pub mod singleflight;
 pub mod situation;
+pub mod snapshot_store;
 pub mod source_run;
 pub mod sprt;
 pub mod status;

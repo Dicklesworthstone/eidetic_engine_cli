@@ -50,6 +50,8 @@ mod skill_e2e;
 mod skill_standards;
 #[path = "../smoke.rs"]
 mod smoke;
+#[path = "../snapshot_read_fence_acceptance.rs"]
+mod snapshot_read_fence_acceptance;
 #[path = "../source_run_fixture_harness.rs"]
 mod source_run_fixture_harness;
 #[path = "../spec_pack_unit.rs"]

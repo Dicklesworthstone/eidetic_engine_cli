@@ -9138,6 +9138,40 @@ pub(crate) fn run_search_unaudited_with_runtime(
     run.map(|value| value.report)
 }
 
+pub fn run_search_unaudited_with_performance_and_filters(
+    options: &SearchOptions,
+    kind_filter: Option<&str>,
+    typed_field_filters: &[TypedMemoryFieldFilter],
+) -> Result<SearchPerformanceRun, SearchError> {
+    let request_timeout = search_request_timeout();
+    let reconcile_timeout = search_index_auto_reconcile_timeout();
+    crate::core::run_cli_with_cx(request_timeout, |cx| async move {
+        run_search_with_performance_and_filters_with_cx_and_reconcile_timeout(
+            &cx,
+            options,
+            kind_filter,
+            typed_field_filters,
+            reconcile_timeout,
+            request_timeout,
+            None,
+            false,
+            false,
+            false,
+        )
+        .await
+    })
+    .map_err(|error| SearchError::Index(format!("Failed to start search runtime: {error}")))?
+}
+
+pub fn run_search_unaudited_with_filters(
+    options: &SearchOptions,
+    kind_filter: Option<&str>,
+    typed_field_filters: &[TypedMemoryFieldFilter],
+) -> Result<SearchReport, SearchError> {
+    run_search_unaudited_with_performance_and_filters(options, kind_filter, typed_field_filters)
+        .map(|run| run.report)
+}
+
 pub fn run_search_with_filters(
     options: &SearchOptions,
     kind_filter: Option<&str>,
