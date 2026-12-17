@@ -668,6 +668,55 @@ fn acceptance_1_similar_sessions_durable_exclusion_survives_restart_reimport_ext
     Ok(())
 }
 
+// Reproduce a long-lived process that previously ran a semantic search.
+// Keep the model deterministic and independent of downloads or test order.
+#[cfg(feature = "lexical-bm25")]
+fn install_prior_semantic_backend() {
+    use crate::search::{Embedder, EmbedderStack};
+    use frankensearch::core::generation::EmbeddingIdentityBundleV1;
+
+    struct PriorModel(HashEmbedder);
+
+    impl Embedder for PriorModel {
+        fn embed<'a>(
+            &'a self,
+            cx: &'a asupersync::Cx,
+            text: &'a str,
+        ) -> frankensearch::SearchFuture<'a, Vec<f32>> {
+            self.0.embed(cx, text)
+        }
+
+        fn identity(&self) -> frankensearch::SearchResult<&EmbeddingIdentityBundleV1> {
+            self.0.identity()
+        }
+
+        fn dimension(&self) -> usize {
+            self.0.dimension()
+        }
+
+        fn id(&self) -> &str {
+            self.0.id()
+        }
+
+        fn model_name(&self) -> &str {
+            self.0.model_name()
+        }
+
+        fn is_semantic(&self) -> bool {
+            true
+        }
+
+        fn category(&self) -> frankensearch::core::traits::ModelCategory {
+            self.0.category()
+        }
+    }
+
+    crate::core::index::install_test_process_embedder(EmbedderStack::from_parts(
+        std::sync::Arc::new(PriorModel(HashEmbedder::default_256())),
+        None,
+    ));
+}
+
 #[test]
 fn acceptance_2_race_import_with_exclusion_crash_rollback_cache_and_recovery() -> TestResult {
     // An existing global store makes --no-global emit an advisory, which
@@ -705,6 +754,9 @@ fn acceptance_2_race_import_with_exclusion_crash_rollback_cache_and_recovery() -
         );
         return Ok(());
     }
+
+    #[cfg(feature = "lexical-bm25")]
+    install_prior_semantic_backend();
 
     // --- Part A: Race an in-flight import against durable exclusion on two OS threads ---
     let root = tempfile::tempdir()?;
@@ -928,6 +980,16 @@ fn acceptance_2_race_import_with_exclusion_crash_rollback_cache_and_recovery() -
 
     let mut read_pack_opts = populate_pack_opts.clone();
     read_pack_opts.persist_pack = false;
+    #[cfg(feature = "lexical-bm25")]
+    assert_eq!(
+        crate::core::index::active_embed_backend(),
+        crate::models::EmbedBackend::NeuralLocal,
+        "the process default must differ from the lexical pack backend"
+    );
+    assert_eq!(
+        first_pack.response.data.embed_backend,
+        crate::models::EmbedBackend::HashFallback
+    );
     let warm_pack = run_context_pack_with_performance(&read_pack_opts, "pack")?;
     assert_eq!(
         warm_pack.performance["data"]["cache"]["status"], "hit",
