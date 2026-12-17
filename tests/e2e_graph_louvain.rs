@@ -104,6 +104,16 @@ fn remember(workspace_arg: &str, content: &str) -> Result<String, String> {
 }
 
 fn insert_link(database_path: &std::path::Path, link_id: &str, src: &str, dst: &str) -> TestResult {
+    insert_link_with_weight(database_path, link_id, src, dst, 0.9)
+}
+
+fn insert_link_with_weight(
+    database_path: &std::path::Path,
+    link_id: &str,
+    src: &str,
+    dst: &str,
+    weight: f32,
+) -> TestResult {
     let connection = DbConnection::open_file(database_path).map_err(|error| error.to_string())?;
     connection
         .insert_memory_link(
@@ -112,7 +122,7 @@ fn insert_link(database_path: &std::path::Path, link_id: &str, src: &str, dst: &
                 src_memory_id: src.to_owned(),
                 dst_memory_id: dst.to_owned(),
                 relation: MemoryLinkRelation::Supports,
-                weight: 0.9,
+                weight,
                 confidence: 0.85,
                 directed: true,
                 evidence_count: 1,
@@ -470,6 +480,154 @@ fn graph_louvain_seeded_runs_are_byte_deterministic() -> TestResult {
         format!(
             "louvain --seed 42 stdout must be byte-deterministic across runs; first={first_stdout:?} second={second_stdout:?}"
         ),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn graph_louvain_declines_zero_weight_workspace_with_singletons_and_degraded_envelope() -> TestResult
+{
+    let workspace = unique_workspace("declined-zero-weight")?;
+    let workspace_arg = workspace
+        .to_str()
+        .ok_or_else(|| "workspace path must be UTF-8".to_string())?
+        .to_owned();
+    init_workspace(&workspace_arg)?;
+
+    let a = remember(&workspace_arg, "Declined louvain zero-weight node A.")?;
+    let b = remember(&workspace_arg, "Declined louvain zero-weight node B.")?;
+    let c = remember(&workspace_arg, "Declined louvain zero-weight node C.")?;
+    let d = remember(&workspace_arg, "Declined louvain zero-weight node D.")?;
+    let database_path = workspace.join(".ee").join("ee.db");
+    insert_link_with_weight(
+        &database_path,
+        "link_00000000000000000000000011",
+        &a,
+        &b,
+        0.0,
+    )?;
+    insert_link_with_weight(
+        &database_path,
+        "link_00000000000000000000000012",
+        &c,
+        &d,
+        0.0,
+    )?;
+
+    let (output, parsed) = run_graph_louvain(&workspace_arg, &["--seed", "0"])?;
+    ensure(
+        output.status.success(),
+        format!(
+            "graph louvain on zero-weight workspace failed: {} (code {:?})\nstdout={}\nstderr={}",
+            output.status,
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    )?;
+    ensure(
+        parsed["schema"].as_str() == Some("ee.response.v2"),
+        format!("envelope schema must be ee.response.v2; got {parsed}"),
+    )?;
+    ensure(
+        parsed["success"] == Value::Bool(true),
+        format!("success must be true; got {parsed}"),
+    )?;
+
+    let data = &parsed["data"];
+    ensure(
+        data["command"].as_str() == Some("graph louvain"),
+        format!("command must be graph louvain; got {data}"),
+    )?;
+    ensure(
+        data["status"].as_str() == Some("declined"),
+        format!("zero-weight workspace must report status=declined; got {data}"),
+    )?;
+    ensure(
+        data["graph"]["nodeCount"].as_u64() == Some(4),
+        format!("nodeCount must be 4; got {data}"),
+    )?;
+    ensure(
+        data["graph"]["edgeCount"].as_u64() == Some(2),
+        format!("edgeCount must be 2; got {data}"),
+    )?;
+    ensure(
+        data["communityCount"].as_u64() == Some(4),
+        format!("declined partition must report 4 singleton communities; got {data}"),
+    )?;
+
+    let communities = data["communities"]
+        .as_array()
+        .ok_or_else(|| format!("communities must be an array; got {data}"))?;
+    ensure(
+        communities.len() == 4,
+        format!(
+            "expected 4 singleton communities, got {}",
+            communities.len()
+        ),
+    )?;
+    let mut seen = BTreeSet::new();
+    for community in communities {
+        ensure(
+            community["size"].as_u64() == Some(1),
+            format!("declined community must be a singleton; got {community}"),
+        )?;
+        let nodes = community["nodes"]
+            .as_array()
+            .ok_or_else(|| format!("community.nodes must be an array; got {community}"))?;
+        ensure(
+            nodes.len() == 1,
+            format!("declined community must contain 1 node; got {nodes:?}"),
+        )?;
+        let id = nodes[0]
+            .as_str()
+            .ok_or_else(|| format!("node id must be a string; got {nodes:?}"))?;
+        seen.insert(id.to_owned());
+    }
+    let expected: BTreeSet<String> = [a, b, c, d].into_iter().collect();
+    ensure(
+        seen == expected,
+        format!(
+            "singleton communities must cover all 4 nodes; got {seen:?}, expected {expected:?}"
+        ),
+    )?;
+
+    // Both data.degraded and top-level envelope degraded must carry graph_louvain_declined.
+    let expected_code = ee::models::degradation::GRAPH_LOUVAIN_DECLINED_CODE;
+    ensure(
+        data["degraded"].as_array().is_some_and(|entries| {
+            entries.len() == 1 && entries[0]["code"].as_str() == Some(expected_code)
+        }),
+        format!(
+            "data.degraded must name {expected_code}; got {}",
+            data["degraded"]
+        ),
+    )?;
+    ensure(
+        parsed["degraded"].as_array().is_some_and(|entries| {
+            entries.len() == 1 && entries[0]["code"].as_str() == Some(expected_code)
+        }),
+        format!(
+            "top-level degraded must lift {expected_code}; got {}",
+            parsed["degraded"]
+        ),
+    )?;
+
+    // Repeated invocation with the same seed is byte-identical.
+    let (second_output, _) = run_graph_louvain(&workspace_arg, &["--seed", "0"])?;
+    ensure(
+        second_output.status.success(),
+        format!(
+            "second declined run failed: {} (code {:?})\nstdout={}\nstderr={}",
+            second_output.status,
+            second_output.status.code(),
+            String::from_utf8_lossy(&second_output.stdout),
+            String::from_utf8_lossy(&second_output.stderr)
+        ),
+    )?;
+    ensure(
+        output.stdout == second_output.stdout,
+        "declined graph louvain output must be byte-deterministic across repeated runs",
     )?;
     Ok(())
 }

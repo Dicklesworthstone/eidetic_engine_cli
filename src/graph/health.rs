@@ -540,6 +540,209 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "graph")]
+    #[test]
+    fn louvain_partition_handles_empty_graph_without_decline() {
+        let empty = Graph::new(CompatibilityMode::Strict);
+        let (partition, degradations) = louvain_with_degradation_events(&empty);
+        assert!(!partition.declined, "{partition:?}");
+        assert!(partition.communities.is_empty(), "{partition:?}");
+        assert!(degradations.is_empty(), "{degradations:?}");
+    }
+
+    #[cfg(feature = "graph")]
+    #[test]
+    fn louvain_partition_declines_all_native_boundary_triggers_with_singletons()
+    -> Result<(), String> {
+        let make_weighted =
+            |edges: &[(&str, &str, fnx_runtime::CgseValue)]| -> Result<Graph, String> {
+                let mut graph = Graph::new(CompatibilityMode::Strict);
+                for (left, right, value) in edges {
+                    let attrs = fnx_runtime::AttrMap::from([(
+                        LOUVAIN_WEIGHT_ATTR.to_owned(),
+                        value.clone(),
+                    )]);
+                    graph
+                        .add_edge_with_attrs(*left, *right, attrs)
+                        .map_err(|error| error.to_string())?;
+                }
+                Ok(graph)
+            };
+
+        let cases: Vec<(&str, Graph)> = vec![
+            (
+                "all_zero_float",
+                make_weighted(&[
+                    ("a", "b", fnx_runtime::CgseValue::Float(0.0)),
+                    ("b", "c", fnx_runtime::CgseValue::Float(0.0)),
+                ])?,
+            ),
+            (
+                "cancelling_signed_float",
+                make_weighted(&[
+                    ("a", "b", fnx_runtime::CgseValue::Float(1.0)),
+                    ("b", "c", fnx_runtime::CgseValue::Float(-1.0)),
+                ])?,
+            ),
+            (
+                "squared_total_underflow",
+                make_weighted(&[
+                    ("a", "b", fnx_runtime::CgseValue::Float(1e-170)),
+                    ("b", "c", fnx_runtime::CgseValue::Float(1e-170)),
+                ])?,
+            ),
+            (
+                "squared_total_overflow",
+                make_weighted(&[
+                    ("a", "b", fnx_runtime::CgseValue::Float(1e160)),
+                    ("b", "c", fnx_runtime::CgseValue::Float(1e160)),
+                ])?,
+            ),
+            (
+                "non_finite_inf",
+                make_weighted(&[
+                    ("a", "b", fnx_runtime::CgseValue::Float(f64::INFINITY)),
+                    ("b", "c", fnx_runtime::CgseValue::Float(1.0)),
+                ])?,
+            ),
+            (
+                "non_finite_nan",
+                make_weighted(&[
+                    ("a", "b", fnx_runtime::CgseValue::Float(f64::NAN)),
+                    ("b", "c", fnx_runtime::CgseValue::Float(1.0)),
+                ])?,
+            ),
+            (
+                "non_numeric_weight",
+                make_weighted(&[("a", "b", fnx_runtime::CgseValue::String("bad".to_owned()))])?,
+            ),
+            (
+                "int_magnitude_at_native_limit",
+                make_weighted(&[("a", "b", fnx_runtime::CgseValue::Int(1_i64 << 25))])?,
+            ),
+        ];
+
+        for (label, graph) in cases {
+            let (partition, degradations) = louvain_with_degradation_events(&graph);
+            assert!(
+                partition.declined,
+                "case {label} must decline: {partition:?}"
+            );
+            assert_eq!(
+                degradations.len(),
+                1,
+                "case {label} must emit exactly one decline warning: {degradations:?}"
+            );
+            assert_eq!(
+                degradations[0].get("degraded_code").map(String::as_str),
+                Some(GRAPH_LOUVAIN_DECLINED_CODE),
+                "case {label} warning code mismatch"
+            );
+            let expected_singletons = graph
+                .nodes_ordered()
+                .into_iter()
+                .map(|node| vec![node.to_owned()])
+                .collect::<Vec<_>>();
+            assert!(
+                !expected_singletons.is_empty(),
+                "case {label} test graph must have nodes"
+            );
+            assert_eq!(
+                partition.communities, expected_singletons,
+                "case {label} must return singleton communities, never an empty partition"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "graph")]
+    #[test]
+    fn louvain_partition_admits_weighted_boundaries_without_decline() -> Result<(), String> {
+        let build_two_cliques = |core_weight: fnx_runtime::CgseValue,
+                                 bridge_weight: fnx_runtime::CgseValue|
+         -> Result<Graph, String> {
+            let mut graph = Graph::new(CompatibilityMode::Strict);
+            for (left, right, weight) in [
+                ("a", "b", core_weight.clone()),
+                ("b", "c", core_weight.clone()),
+                ("a", "c", core_weight.clone()),
+                ("c", "d", bridge_weight),
+                ("d", "e", core_weight.clone()),
+                ("e", "f", core_weight.clone()),
+                ("d", "f", core_weight),
+            ] {
+                let attrs = fnx_runtime::AttrMap::from([(LOUVAIN_WEIGHT_ATTR.to_owned(), weight)]);
+                graph
+                    .add_edge_with_attrs(left, right, attrs)
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(graph)
+        };
+
+        // Just below INT_MAGNITUDE_LIMIT (1 << 25 = 33_554_432): 6 * 5_592_405 + 1 = 33_554_431.
+        let int_near_limit = build_two_cliques(
+            fnx_runtime::CgseValue::Int(5_592_405),
+            fnx_runtime::CgseValue::Int(1),
+        )?;
+        let tiny_above_underflow = build_two_cliques(
+            fnx_runtime::CgseValue::Float(1e-149),
+            fnx_runtime::CgseValue::Float(1e-150),
+        )?;
+        let large_below_overflow = build_two_cliques(
+            fnx_runtime::CgseValue::Float(1e150),
+            fnx_runtime::CgseValue::Float(1e149),
+        )?;
+
+        for (label, graph) in [
+            ("int_just_below_2_pow_25", int_near_limit),
+            ("tiny_above_m2_underflow", tiny_above_underflow),
+            ("large_below_m2_overflow", large_below_overflow),
+        ] {
+            let (partition, degradations) = louvain_with_degradation_events(&graph);
+            assert!(
+                !partition.declined,
+                "boundary case {label} should be admitted: {partition:?}"
+            );
+            assert!(
+                degradations.is_empty(),
+                "boundary case {label} must not emit decline warning: {degradations:?}"
+            );
+            let mut communities = partition.communities;
+            for community in &mut communities {
+                community.sort();
+            }
+            communities.sort();
+            assert_eq!(
+                communities,
+                vec![vec!["a", "b", "c"], vec!["d", "e", "f"]],
+                "boundary case {label} should recover both triangles"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "graph")]
+    #[test]
+    fn louvain_downstream_consumers_preserve_determinism_and_decline_safety() -> Result<(), String>
+    {
+        let valid = two_triangles_weighted(1.0)?;
+        let first = louvain_partition(&valid, 1.0, 1e-7, None, Some(42));
+        let second = louvain_partition(&valid, 1.0, 1e-7, None, Some(42));
+        assert_eq!(first, second);
+        assert!(!first.declined);
+
+        // Zero-weight declined graph yields singleton communities, so contradiction
+        // cluster detection (MIN_CLUSTER_SIZE == 3) returns zero clusters cleanly
+        // without panicking or dropping nodes into an empty partition.
+        let declined_graph = two_triangles_weighted(0.0)?;
+        let clusters = detect_contradiction_clusters(&declined_graph);
+        assert!(
+            clusters.is_empty(),
+            "declined singleton graph must yield 0 clusters: {clusters:?}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn contradiction_clusters_filter_by_density_threshold() {
         let mut graph = Graph::new(CompatibilityMode::Strict);
