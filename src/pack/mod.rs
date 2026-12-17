@@ -5142,6 +5142,100 @@ impl ContextResponse {
             },
         }
     }
+
+    /// Derive the exit-code-independent typed outcome for this context pack.
+    ///
+    /// Preserves missing/drifted source anchors (`memory_drift_source_missing` ->
+    /// `SourceValidityState::MissingAnchor` + `TypedOutcomeStatus::StaleSource`),
+    /// complete zero-hit lexical packs (`Empty`), and incomplete coverage (`Unknown`
+    /// when zero items match under degraded retrieval).
+    #[must_use]
+    pub fn typed_outcome(&self, workspace_id: Option<&str>) -> crate::models::TypedEvidenceOutcome {
+        use crate::models::{
+            EvidenceCoverageState, OutcomeRunIdentity, SourceValidityState, TypedEvidenceOutcome,
+            TypedOutcomeStatus,
+        };
+
+        let reasons: Vec<String> = self
+            .data
+            .degraded
+            .iter()
+            .filter(|entry| {
+                !is_non_canonical_telemetry_degradation_code(&entry.code)
+                    && entry.category().included_by_default()
+            })
+            .map(|entry| entry.code.clone())
+            .collect();
+        let has_missing_anchor = reasons
+            .iter()
+            .any(|code| code == "memory_drift_source_missing");
+        let has_changed_anchor = reasons
+            .iter()
+            .any(|code| code == "memory_drift_source_changed");
+        let has_unverifiable_anchor = reasons
+            .iter()
+            .any(|code| code == "memory_drift_source_unverifiable");
+
+        let mut incomplete = Vec::new();
+        for code in &reasons {
+            if matches!(
+                code.as_str(),
+                "semantic_unavailable"
+                    | "embed_fallback"
+                    | "search_lexical_only"
+                    | "search_timeout"
+                    | "index_unavailable"
+                    | "memory_drift_report_partial"
+            ) {
+                incomplete.push(code.clone());
+            }
+        }
+
+        let item_count = self.data.pack.items.len();
+        let source_validity = if has_missing_anchor {
+            SourceValidityState::MissingAnchor
+        } else if has_changed_anchor {
+            SourceValidityState::Stale
+        } else if has_unverifiable_anchor {
+            SourceValidityState::Unknown
+        } else if item_count == 0 {
+            SourceValidityState::NotApplicable
+        } else {
+            SourceValidityState::Valid
+        };
+        let coverage = if incomplete.is_empty() {
+            EvidenceCoverageState::Complete
+        } else {
+            EvidenceCoverageState::Incomplete
+        };
+        let status = if has_missing_anchor || has_changed_anchor {
+            TypedOutcomeStatus::StaleSource
+        } else if item_count == 0 {
+            if coverage == EvidenceCoverageState::Complete {
+                TypedOutcomeStatus::Empty
+            } else {
+                TypedOutcomeStatus::Unknown
+            }
+        } else {
+            TypedOutcomeStatus::Observed
+        };
+
+        let run_id = self
+            .data
+            .ledger_pack_id
+            .clone()
+            .or_else(|| self.data.pack.hash.clone());
+        let run_identity = OutcomeRunIdentity {
+            run_id,
+            workspace_id: workspace_id.map(str::to_owned),
+            ..OutcomeRunIdentity::default()
+        };
+
+        TypedEvidenceOutcome::new("pack", status, coverage, source_validity, true)
+            .with_run_identity(run_identity)
+            .with_reason_codes(reasons)
+            .with_incomplete_coverage_reasons(incomplete)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -217,6 +217,105 @@ pub struct ResumeReport {
     pub evidence_scope: Option<EvidenceScope>,
 }
 
+impl ResumeReport {
+    /// Derive the exit-code-independent typed outcome for this resume report.
+    ///
+    /// Preserves the distinction between an uninitialized store (`MissingStore`,
+    /// incomplete coverage), an initialized empty store (`Empty`, complete
+    /// coverage), stale branch/generation (`StaleSource`), and heuristic-only or
+    /// withdrawn continuity (`Unknown`).
+    #[must_use]
+    pub fn typed_outcome(&self) -> crate::models::TypedEvidenceOutcome {
+        use crate::models::{
+            EvidenceCoverageState, OutcomeRunIdentity, SourceValidityState, TypedEvidenceOutcome,
+            TypedOutcomeStatus,
+        };
+
+        let mut reasons = Vec::new();
+        let mut incomplete = Vec::new();
+
+        if self.episodic_total == 0 {
+            reasons.push("resume_no_session_evidence".to_owned());
+        }
+        for entry in &self.evidence_ledger.missing {
+            reasons.push(entry.code.clone());
+        }
+        if let Some(nearby) = &self.nearby_stores {
+            match nearby.outcome {
+                crate::core::orient::NearbyStoreScanOutcome::Complete => {}
+                crate::core::orient::NearbyStoreScanOutcome::Truncated => {
+                    incomplete.push("nearby_store_discovery_truncated".to_owned());
+                }
+                crate::core::orient::NearbyStoreScanOutcome::TruncatedRegistryUnavailable => {
+                    incomplete
+                        .push("nearby_store_discovery_truncated_registry_unavailable".to_owned());
+                }
+                crate::core::orient::NearbyStoreScanOutcome::Unavailable => {
+                    incomplete.push("nearby_store_discovery_unavailable".to_owned());
+                }
+            }
+        }
+
+        let (status, coverage, source_validity) = match self.continuity_state {
+            ContinuityState::Missing => {
+                incomplete.push("workspace_store_uninitialized".to_owned());
+                (
+                    TypedOutcomeStatus::MissingStore,
+                    EvidenceCoverageState::Incomplete,
+                    SourceValidityState::Unknown,
+                )
+            }
+            ContinuityState::Empty => (
+                TypedOutcomeStatus::Empty,
+                EvidenceCoverageState::Complete,
+                SourceValidityState::NotApplicable,
+            ),
+            ContinuityState::Stale => (
+                TypedOutcomeStatus::StaleSource,
+                EvidenceCoverageState::Complete,
+                SourceValidityState::Stale,
+            ),
+            ContinuityState::Conflicting => (
+                TypedOutcomeStatus::Conflicting,
+                EvidenceCoverageState::Complete,
+                SourceValidityState::Valid,
+            ),
+            ContinuityState::Observed => (
+                TypedOutcomeStatus::Observed,
+                EvidenceCoverageState::Complete,
+                SourceValidityState::Valid,
+            ),
+            ContinuityState::InferredOnly => {
+                incomplete.push("heuristic_inferred_only".to_owned());
+                (
+                    TypedOutcomeStatus::Unknown,
+                    EvidenceCoverageState::Incomplete,
+                    SourceValidityState::Unknown,
+                )
+            }
+            ContinuityState::Unknown => {
+                incomplete.push("resume_continuity_unknown".to_owned());
+                (
+                    TypedOutcomeStatus::Unknown,
+                    EvidenceCoverageState::Unknown,
+                    SourceValidityState::Unknown,
+                )
+            }
+        };
+
+        let run_identity = OutcomeRunIdentity {
+            workspace_id: Some(self.workspace_id.clone()),
+            fingerprint_id: self.scope_enforcement.scope_hash.clone(),
+            ..OutcomeRunIdentity::default()
+        };
+
+        TypedEvidenceOutcome::new("resume", status, coverage, source_validity, true)
+            .with_run_identity(run_identity)
+            .with_reason_codes(reasons)
+            .with_incomplete_coverage_reasons(incomplete)
+    }
+}
+
 /// Resume-surface wire shape for nearby-store discovery: the shared
 /// assessment rendering plus a per-store `provenance` discriminator
 /// (`child_scan` | `parent_scan` | `workspace_root` | `workspace_registry`).

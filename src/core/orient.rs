@@ -259,6 +259,62 @@ pub fn orient_hook_response(
     }))
 }
 
+/// Evaluate fast read-only orientation as an exit-code-independent typed outcome.
+///
+/// Missing workspace stores return `Err(DomainError::WorkspaceStoreMissing)`
+/// (matching CLI exit 10 and zero filesystem side effects); initialized stores
+/// return `Observed`, `Empty`, or `Unknown` when coverage issues exist.
+pub fn orient_fast_typed_outcome(
+    options: &OrientFastContentOptions<'_>,
+) -> Result<crate::models::TypedEvidenceOutcome, DomainError> {
+    use crate::models::{
+        EvidenceCoverageState, SourceValidityState, TypedEvidenceOutcome, TypedOutcomeStatus,
+    };
+
+    let database_path = match options.database_path {
+        Some(path) => path.to_path_buf(),
+        None => resolve_addressed_orient_database_path(options.workspace_path)?,
+    };
+    if !database_path.exists() {
+        return Err(super::storeless_workspace_error(&database_path));
+    }
+    let content = orient_fast_content(options);
+    let reasons: Vec<String> = content
+        .issues
+        .iter()
+        .map(|issue| issue.code.clone())
+        .collect();
+    let mut incomplete = Vec::new();
+    for code in &reasons {
+        if code.contains("unavailable") || code.contains("truncated") || code.contains("missing") {
+            incomplete.push(code.clone());
+        }
+    }
+    let has_items = !content.recent.is_empty() || !content.relevant.is_empty();
+    let coverage = if incomplete.is_empty() {
+        EvidenceCoverageState::Complete
+    } else {
+        EvidenceCoverageState::Incomplete
+    };
+    let status = if has_items {
+        TypedOutcomeStatus::Observed
+    } else if coverage == EvidenceCoverageState::Complete {
+        TypedOutcomeStatus::Empty
+    } else {
+        TypedOutcomeStatus::Unknown
+    };
+    let source_validity = if has_items {
+        SourceValidityState::Valid
+    } else {
+        SourceValidityState::NotApplicable
+    };
+    Ok(
+        TypedEvidenceOutcome::new("orient", status, coverage, source_validity, true)
+            .with_reason_codes(reasons)
+            .with_incomplete_coverage_reasons(incomplete),
+    )
+}
+
 /// Budget complete context blocks together with their redacted provenance.
 #[must_use]
 pub fn orient_ambient_context(data: &JsonValue, degraded: &[JsonValue], budget: u32) -> JsonValue {

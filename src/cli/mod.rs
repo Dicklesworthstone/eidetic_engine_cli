@@ -7838,6 +7838,14 @@ pub struct ProofAdmitArgs {
     /// JSON array of retained `ee.proof_broker.v1` ledger records.
     #[arg(long = "ledger-json", value_name = "PATH")]
     pub ledger_json: Option<PathBuf>,
+    /// Optional JSON array (or J1 JSONL) of `ee.verification.run.v1` records
+    /// for independent validation of referenced proof runs.
+    #[arg(long = "runs-json", value_name = "PATH")]
+    pub runs_json: Option<PathBuf>,
+    /// Optional JSON array of `ee.verification.evidence.v1` records for
+    /// independent validation of referenced proof runs.
+    #[arg(long = "evidence-json", value_name = "PATH")]
+    pub evidence_json: Option<PathBuf>,
     /// Deterministic clock for owner-expiry checks.
     #[arg(long = "now", value_name = "RFC3339", value_parser = parse_rfc3339_arg)]
     pub now: Option<chrono::DateTime<chrono::Utc>>,
@@ -7901,6 +7909,14 @@ pub struct ProofStatusArgs {
     /// JSON array of retained `ee.proof_broker.v1` ledger records.
     #[arg(long = "ledger-json", value_name = "PATH")]
     pub ledger_json: Option<PathBuf>,
+    /// Optional JSON array (or J1 JSONL) of `ee.verification.run.v1` records
+    /// for independent validation of referenced proof runs.
+    #[arg(long = "runs-json", value_name = "PATH")]
+    pub runs_json: Option<PathBuf>,
+    /// Optional JSON array of `ee.verification.evidence.v1` records for
+    /// independent validation of referenced proof runs.
+    #[arg(long = "evidence-json", value_name = "PATH")]
+    pub evidence_json: Option<PathBuf>,
     /// Deterministic clock for owner-expiry checks.
     #[arg(long = "now", value_name = "RFC3339", value_parser = parse_rfc3339_arg)]
     pub now: Option<chrono::DateTime<chrono::Utc>>,
@@ -57558,44 +57574,73 @@ where
             local_cargo_tripwire_class: args.local_cargo_tripwire_class.as_deref(),
             build_admission_posture: args.build_admission_posture.as_deref(),
         });
-    let records = match read_proof_broker_ledger_records(args.ledger_json.as_deref()) {
+    let broker_records = match read_proof_broker_ledger_records(args.ledger_json.as_deref()) {
         Ok(records) => records,
         Err(error) => {
             let domain_error = proof_ledger_usage_error(error);
             return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
         }
     };
+    let verification_runs = match read_verification_run_records_optional(args.runs_json.as_deref())
+    {
+        Ok(runs) => runs,
+        Err(error) => {
+            let domain_error = proof_usage_error(
+                "proof_verification_runs_invalid",
+                error,
+                "provide a JSON array of ee.verification.run.v1 records or J1 JSONL",
+            );
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
+    let verification_evidence =
+        match read_verification_evidence_records_optional(args.evidence_json.as_deref()) {
+            Ok(evidence) => evidence,
+            Err(error) => {
+                let domain_error = proof_usage_error(
+                    "proof_verification_evidence_invalid",
+                    error,
+                    "provide a JSON array of ee.verification.evidence.v1 records",
+                );
+                return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+            }
+        };
+    let records_slice = broker_records.as_deref().unwrap_or(&[]);
     let now = args.now.unwrap_or_else(chrono::Utc::now);
-    let matched_record = records
+    let view = crate::models::evaluate_proof_admission(&crate::models::ProofAdmissionEvalRequest {
+        fingerprint: fingerprint.clone(),
+        command_text: command_text.as_deref(),
+        broker_records: records_slice,
+        broker_ledger_supplied: broker_records.is_some(),
+        verification_runs: verification_runs.as_deref(),
+        verification_evidence: verification_evidence.as_deref(),
+        now,
+        agent_mail_status: args.agent_mail_status.as_str(),
+    });
+    let matched_record = records_slice
         .iter()
         .find(|record| record.fingerprint.fingerprint_id == fingerprint.fingerprint_id);
-    let admission = proof_admission_for_fingerprint(
-        &fingerprint,
-        &records,
-        matched_record,
-        args.ledger_json.is_some(),
-        now,
-    );
-    let verdict = admission.verdict;
     let data = serde_json::json!({
         "command": "proof admit",
         "schema": crate::models::PROOF_BROKER_SCHEMA_V1,
-        "fingerprint": fingerprint,
-        "admission": admission,
+        "fingerprint": view.fingerprint,
+        "admission": view.admission,
         "ledger": {
             "source": proof_ledger_source_label(args.ledger_json.as_deref()),
-            "recordCount": records.len(),
-            "matchedRowId": matched_record.map(|record| record.row_id.as_str()),
-            "matchedState": matched_record.map(|record| record.state.as_str()),
+            "recordCount": records_slice.len(),
+            "matchedRowId": view.matched_row_id,
+            "matchedState": view.broker_ledger_state.map(crate::models::ProofBrokerLedgerState::as_str),
         },
         "matchedRecord": matched_record,
-        "freshness": matched_record.map(|record| proof_record_freshness_json(record, now)),
-        "ownerStatus": matched_record.map(|record| {
-            proof_owner_status_json(record, now, args.agent_mail_status.as_str())
-        }),
-        "coordination": proof_coordination_json(args.agent_mail_status.as_str()),
-        "nextCommand": proof_next_command(verdict, command_text.as_deref(), matched_record),
-        "readOnly": true,
+        "ledgerVerification": view.ledger_verification,
+        "outcome": view.outcome,
+        "proofSucceeded": view.proof_succeeded,
+        "proofExecutionTriggered": view.proof_execution_triggered,
+        "freshness": view.freshness,
+        "ownerStatus": view.owner_status,
+        "coordination": view.coordination,
+        "nextCommand": view.next_command,
+        "readOnly": view.read_only,
     });
 
     write_proof_broker_response(cli, "proof admission", &data, stdout)
@@ -57611,57 +57656,72 @@ where
     W: Write,
     E: Write,
 {
-    let records = match read_proof_broker_ledger_records(args.ledger_json.as_deref()) {
+    let broker_records = match read_proof_broker_ledger_records(args.ledger_json.as_deref()) {
         Ok(records) => records,
         Err(error) => {
             let domain_error = proof_ledger_usage_error(error);
             return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
         }
     };
-    let matches: Vec<&crate::models::ProofBrokerLedgerRecord> = records
+    let verification_runs = match read_verification_run_records_optional(args.runs_json.as_deref())
+    {
+        Ok(runs) => runs,
+        Err(error) => {
+            let domain_error = proof_usage_error(
+                "proof_verification_runs_invalid",
+                error,
+                "provide a JSON array of ee.verification.run.v1 records or J1 JSONL",
+            );
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
+    let verification_evidence =
+        match read_verification_evidence_records_optional(args.evidence_json.as_deref()) {
+            Ok(evidence) => evidence,
+            Err(error) => {
+                let domain_error = proof_usage_error(
+                    "proof_verification_evidence_invalid",
+                    error,
+                    "provide a JSON array of ee.verification.evidence.v1 records",
+                );
+                return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+            }
+        };
+    let records_slice = broker_records.as_deref().unwrap_or(&[]);
+    let matches: Vec<&crate::models::ProofBrokerLedgerRecord> = records_slice
         .iter()
         .filter(|record| record.fingerprint.fingerprint_id == args.fingerprint)
         .collect();
     let now = args.now.unwrap_or_else(chrono::Utc::now);
-    let admission = if let Some(record) = matches.first().copied() {
-        proof_adjusted_admission_for_record(record, now)
-    } else if args.ledger_json.is_none() {
-        proof_admission_decision(
-            crate::models::ProofBrokerAdmissionVerdict::UnknownInsufficientEvidence,
-            vec!["ledger_missing"],
-            "provide_proof_broker_ledger",
-            None,
-            None,
-        )
-    } else {
-        proof_admission_decision(
-            crate::models::ProofBrokerAdmissionVerdict::UnknownInsufficientEvidence,
-            vec!["fingerprint_not_found"],
-            "collect_or_dispatch_fresh_proof",
-            None,
-            None,
-        )
-    };
-    let verdict = admission.verdict;
-    let first_record = matches.first().copied();
+    let view = crate::models::evaluate_proof_status(&crate::models::ProofStatusEvalRequest {
+        fingerprint_id: args.fingerprint.as_str(),
+        broker_records: records_slice,
+        broker_ledger_supplied: broker_records.is_some(),
+        verification_runs: verification_runs.as_deref(),
+        verification_evidence: verification_evidence.as_deref(),
+        now,
+        agent_mail_status: args.agent_mail_status.as_str(),
+    });
     let data = serde_json::json!({
         "command": "proof status",
         "schema": crate::models::PROOF_BROKER_SCHEMA_V1,
-        "fingerprintId": args.fingerprint,
-        "admission": admission,
+        "fingerprintId": view.fingerprint_id,
+        "admission": view.admission,
         "ledger": {
             "source": proof_ledger_source_label(args.ledger_json.as_deref()),
-            "recordCount": records.len(),
-            "matchCount": matches.len(),
+            "recordCount": records_slice.len(),
+            "matchCount": view.match_count,
         },
         "matches": matches,
-        "freshness": first_record.map(|record| proof_record_freshness_json(record, now)),
-        "ownerStatus": first_record.map(|record| {
-            proof_owner_status_json(record, now, args.agent_mail_status.as_str())
-        }),
-        "coordination": proof_coordination_json(args.agent_mail_status.as_str()),
-        "nextCommand": proof_next_command(verdict, None, first_record),
-        "readOnly": true,
+        "ledgerVerification": view.ledger_verification,
+        "outcome": view.outcome,
+        "proofSucceeded": view.proof_succeeded,
+        "proofExecutionTriggered": view.proof_execution_triggered,
+        "freshness": view.freshness,
+        "ownerStatus": view.owner_status,
+        "coordination": view.coordination,
+        "nextCommand": view.next_command,
+        "readOnly": view.read_only,
     });
 
     write_proof_broker_response(cli, "proof status", &data, stdout)
@@ -57711,9 +57771,9 @@ fn proof_command_is_supported(command: &[String]) -> bool {
 
 fn read_proof_broker_ledger_records(
     path: Option<&Path>,
-) -> Result<Vec<crate::models::ProofBrokerLedgerRecord>, String> {
+) -> Result<Option<Vec<crate::models::ProofBrokerLedgerRecord>>, String> {
     let Some(path) = path else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let input = fs::read_to_string(path).map_err(|error| {
         format!(
@@ -57722,388 +57782,45 @@ fn read_proof_broker_ledger_records(
         )
     })?;
     serde_json::from_str::<Vec<crate::models::ProofBrokerLedgerRecord>>(&input)
+        .map(Some)
         .map_err(|error| format!("Invalid proof broker ledger JSON: {error}"))
 }
 
-fn proof_admission_for_fingerprint(
-    fingerprint: &crate::models::ProofBrokerFingerprint,
-    records: &[crate::models::ProofBrokerLedgerRecord],
-    matched_record: Option<&crate::models::ProofBrokerLedgerRecord>,
-    ledger_was_supplied: bool,
-    now: chrono::DateTime<chrono::Utc>,
-) -> crate::models::ProofBrokerAdmissionDecision {
-    if let Some(record) = matched_record {
-        return proof_adjusted_admission_for_record(record, now);
-    }
-    if !ledger_was_supplied {
-        return proof_admission_decision(
-            crate::models::ProofBrokerAdmissionVerdict::UnknownInsufficientEvidence,
-            vec!["ledger_missing"],
-            "provide_proof_broker_ledger",
-            None,
-            None,
-        );
-    }
-    if records.iter().any(|record| {
-        record.fingerprint.command_hash == fingerprint.command_hash
-            && record.fingerprint.command_class == fingerprint.command_class
-            && record.fingerprint.execution_substrate == fingerprint.execution_substrate
-    }) {
-        // bd-088ci: a same-command ledger row at an OLDER fingerprint means
-        // the recorded proof cannot be reused for the current source — the
-        // normal state on a moving main, and precisely why a fresh dispatch
-        // is needed. Refusing here (the old SourceStateMismatch verdict)
-        // made every retry after a source change self-block; callers
-        // treated any non-allowed verdict as a hard stop while the decision
-        // itself said "rerun_current_source".
-        return proof_admission_decision(
-            crate::models::ProofBrokerAdmissionVerdict::DispatchAllowed,
-            vec!["command_match", "fingerprint_mismatch", "prior_proof_stale"],
-            "dispatch_fresh_proof_for_current_source",
-            records
-                .iter()
-                .find_map(|record| record.admission.reuse_run_id.as_deref()),
-            None,
-        );
-    }
-    if proof_fingerprint_is_unknown(fingerprint) {
-        return proof_admission_decision(
-            crate::models::ProofBrokerAdmissionVerdict::UnknownInsufficientEvidence,
-            proof_unknown_reason_codes(fingerprint),
-            "collect_source_and_environment_evidence",
-            None,
-            None,
-        );
-    }
-    if fingerprint.rch_runtime_class.contains("mismatch")
-        || fingerprint.worker_requirement.contains("no_worker")
-        || fingerprint.build_admission_posture.contains("blocked")
-    {
-        return proof_admission_decision(
-            crate::models::ProofBrokerAdmissionVerdict::EnvironmentBlocked,
-            vec!["environment_or_worker_blocked"],
-            "repair_remote_runtime_before_dispatch",
-            None,
-            None,
-        );
-    }
-    if fingerprint.local_cargo_tripwire_class.contains("bypass")
-        || fingerprint.local_cargo_tripwire_class.contains("blocked")
-    {
-        return proof_admission_decision(
-            crate::models::ProofBrokerAdmissionVerdict::ProofUnusable,
-            vec!["local_cargo_tripwire_blocked", "remote_required"],
-            "discard_local_cargo_evidence_and_rerun_remote",
-            None,
-            None,
-        );
-    }
-    proof_admission_decision(
-        crate::models::ProofBrokerAdmissionVerdict::DispatchAllowed,
-        vec!["no_equivalent_record", "read_only_admission"],
-        "launch_single_rch_proof",
-        None,
-        None,
-    )
-}
-
-fn proof_fingerprint_is_unknown(fingerprint: &crate::models::ProofBrokerFingerprint) -> bool {
-    fingerprint.source_tree_fingerprint == "class:unknown_source"
-        || fingerprint.env_fingerprint_class == "class:unknown_env"
-        || fingerprint.rch_runtime_class == "class:unknown_rch_runtime"
-        || fingerprint.local_cargo_tripwire_class == "class:tripwire_unknown"
-        || fingerprint.build_admission_posture == "class:admission_unknown"
-}
-
-fn proof_unknown_reason_codes(
-    fingerprint: &crate::models::ProofBrokerFingerprint,
-) -> Vec<&'static str> {
-    let mut reasons = Vec::new();
-    if fingerprint.source_tree_fingerprint == "class:unknown_source" {
-        reasons.push("source_fingerprint_missing");
-    }
-    if fingerprint.env_fingerprint_class == "class:unknown_env" {
-        reasons.push("env_class_missing");
-    }
-    if fingerprint.rch_runtime_class == "class:unknown_rch_runtime" {
-        reasons.push("rch_runtime_unknown");
-    }
-    if fingerprint.local_cargo_tripwire_class == "class:tripwire_unknown" {
-        reasons.push("tripwire_unknown");
-    }
-    if fingerprint.build_admission_posture == "class:admission_unknown" {
-        reasons.push("build_admission_unknown");
-    }
-    reasons
-}
-
-fn proof_admission_decision(
-    verdict: crate::models::ProofBrokerAdmissionVerdict,
-    reason_codes: Vec<&str>,
-    next_action: &str,
-    reuse_run_id: Option<&str>,
-    wait_owner: Option<crate::models::ProofBrokerOwnerRef>,
-) -> crate::models::ProofBrokerAdmissionDecision {
-    crate::models::ProofBrokerAdmissionDecision {
-        verdict,
-        reason_codes: reason_codes.into_iter().map(str::to_owned).collect(),
-        next_action: next_action.to_owned(),
-        reuse_run_id: reuse_run_id.map(str::to_owned),
-        wait_owner,
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ProofOwnerStatusKind {
-    Historical,
-    NoActiveOwner,
-    Active,
-    Expired,
-    MissingOwner,
-    MissingExpiry,
-    InvalidExpiry,
-}
-
-impl ProofOwnerStatusKind {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Historical => "historical",
-            Self::NoActiveOwner => "no_active_owner",
-            Self::Active => "active",
-            Self::Expired => "expired",
-            Self::MissingOwner => "missing_owner",
-            Self::MissingExpiry => "missing_expiry",
-            Self::InvalidExpiry => "invalid_expiry",
-        }
-    }
-}
-
-fn proof_adjusted_admission_for_record(
-    record: &crate::models::ProofBrokerLedgerRecord,
-    now: chrono::DateTime<chrono::Utc>,
-) -> crate::models::ProofBrokerAdmissionDecision {
-    match proof_owner_status_kind(record, now) {
-        ProofOwnerStatusKind::Expired => proof_admission_decision(
-            crate::models::ProofBrokerAdmissionVerdict::DispatchAllowed,
-            vec!["equivalent_inflight_expired", "owner_expired"],
-            "dispatch_fresh_proof_or_refresh_owner",
-            None,
-            None,
-        ),
-        ProofOwnerStatusKind::MissingOwner => proof_admission_decision(
-            crate::models::ProofBrokerAdmissionVerdict::UnknownInsufficientEvidence,
-            vec!["equivalent_inflight_owner_missing"],
-            "inspect_ledger_or_refresh_owner_before_dispatch",
-            None,
-            None,
-        ),
-        ProofOwnerStatusKind::MissingExpiry => proof_admission_decision(
-            crate::models::ProofBrokerAdmissionVerdict::UnknownInsufficientEvidence,
-            vec!["equivalent_inflight_expiry_missing"],
-            "refresh_owner_expiry_or_coordinate",
-            None,
-            proof_owner_ref(record).cloned(),
-        ),
-        ProofOwnerStatusKind::InvalidExpiry => proof_admission_decision(
-            crate::models::ProofBrokerAdmissionVerdict::UnknownInsufficientEvidence,
-            vec!["equivalent_inflight_expiry_invalid"],
-            "repair_owner_expiry_timestamp",
-            None,
-            proof_owner_ref(record).cloned(),
-        ),
-        ProofOwnerStatusKind::Historical
-        | ProofOwnerStatusKind::NoActiveOwner
-        | ProofOwnerStatusKind::Active => record.admission.clone(),
-    }
-}
-
-fn proof_owner_status_kind(
-    record: &crate::models::ProofBrokerLedgerRecord,
-    now: chrono::DateTime<chrono::Utc>,
-) -> ProofOwnerStatusKind {
-    if record.state != crate::models::ProofBrokerLedgerState::InFlight {
-        return if proof_owner_ref(record).is_some() {
-            ProofOwnerStatusKind::Historical
-        } else {
-            ProofOwnerStatusKind::NoActiveOwner
-        };
-    }
-    if proof_owner_ref(record).is_none() {
-        return ProofOwnerStatusKind::MissingOwner;
-    }
-    let Some(expires_at) = record.expires_at.as_deref() else {
-        return ProofOwnerStatusKind::MissingExpiry;
+fn read_verification_run_records_optional(
+    path: Option<&Path>,
+) -> Result<Option<Vec<crate::models::VerificationRunRecord>>, String> {
+    let Some(path) = path else {
+        return Ok(None);
     };
-    match chrono::DateTime::parse_from_rfc3339(expires_at) {
-        Ok(expires_at) if expires_at.with_timezone(&chrono::Utc) <= now => {
-            ProofOwnerStatusKind::Expired
-        }
-        Ok(_) => ProofOwnerStatusKind::Active,
-        Err(_) => ProofOwnerStatusKind::InvalidExpiry,
+    let input = fs::read_to_string(path).map_err(|error| {
+        format!(
+            "Failed to read verification runs ledger '{}': {error}",
+            path.display()
+        )
+    })?;
+    if let Ok(records) = serde_json::from_str::<Vec<crate::models::VerificationRunRecord>>(&input) {
+        return Ok(Some(records));
     }
+    crate::models::verification_run_records_from_j1_jsonl(&input)
+        .map(Some)
+        .map_err(|error| format!("Invalid verification runs ledger JSON/JSONL: {error}"))
 }
 
-fn proof_owner_ref(
-    record: &crate::models::ProofBrokerLedgerRecord,
-) -> Option<&crate::models::ProofBrokerOwnerRef> {
-    record
-        .owner
-        .as_ref()
-        .or(record.admission.wait_owner.as_ref())
-}
-
-fn proof_owner_status_json(
-    record: &crate::models::ProofBrokerLedgerRecord,
-    now: chrono::DateTime<chrono::Utc>,
-    agent_mail_status: &str,
-) -> serde_json::Value {
-    let kind = proof_owner_status_kind(record, now);
-    let (reason_codes, recovery_actions): (Vec<&str>, Vec<&str>) = match kind {
-        ProofOwnerStatusKind::Historical => (
-            vec!["owner_metadata_historical"],
-            vec!["cite_or_ignore_historical_owner"],
-        ),
-        ProofOwnerStatusKind::NoActiveOwner => {
-            (vec!["no_active_owner"], vec!["use_admission_verdict"])
-        }
-        ProofOwnerStatusKind::Active => (
-            vec!["equivalent_inflight", "owner_active"],
-            vec!["wait_for_owner_or_watch_job"],
-        ),
-        ProofOwnerStatusKind::Expired => (
-            vec!["equivalent_inflight_expired", "owner_expired"],
-            vec!["dispatch_fresh_proof_or_refresh_owner"],
-        ),
-        ProofOwnerStatusKind::MissingOwner => (
-            vec!["equivalent_inflight_owner_missing"],
-            vec!["inspect_ledger_or_refresh_owner_before_dispatch"],
-        ),
-        ProofOwnerStatusKind::MissingExpiry => (
-            vec!["equivalent_inflight_expiry_missing"],
-            vec!["refresh_owner_expiry_or_coordinate"],
-        ),
-        ProofOwnerStatusKind::InvalidExpiry => (
-            vec!["equivalent_inflight_expiry_invalid"],
-            vec!["repair_owner_expiry_timestamp"],
-        ),
+fn read_verification_evidence_records_optional(
+    path: Option<&Path>,
+) -> Result<Option<Vec<crate::models::VerificationEvidenceRecord>>, String> {
+    let Some(path) = path else {
+        return Ok(None);
     };
-    serde_json::json!({
-        "status": kind.as_str(),
-        "active": kind == ProofOwnerStatusKind::Active,
-        "shouldWait": kind == ProofOwnerStatusKind::Active,
-        "source": "proof_broker_ledger",
-        "agentMailStatus": proof_normalized_coordination_status(agent_mail_status),
-        "agentMailRequired": false,
-        "owner": proof_owner_ref(record),
-        "expiresAt": record.expires_at,
-        "reasonCodes": reason_codes,
-        "recoveryActions": recovery_actions,
-    })
-}
-
-fn proof_coordination_json(agent_mail_status: &str) -> serde_json::Value {
-    let status = proof_normalized_coordination_status(agent_mail_status);
-    let degraded = match status.as_str() {
-        "unavailable" | "disabled" | "not_checked" => vec![serde_json::json!({
-            "code": "proof_broker_agent_mail_unavailable",
-            "severity": "warning",
-            "message": "Agent Mail was not available as live authority; proof admission used ledger evidence only.",
-            "repair": "refresh Agent Mail or provide a redacted coordination snapshot before relying on owner contact metadata."
-        })],
-        "reservation_conflict" | "conflict" => vec![serde_json::json!({
-            "code": "proof_broker_reservation_conflict",
-            "severity": "warning",
-            "message": "A file reservation or build-slot conflict was reported by the caller.",
-            "repair": "coordinate with the reservation holder before launching a duplicate proof."
-        })],
-        "owner_gone" | "stale_owner" => vec![serde_json::json!({
-            "code": "proof_broker_owner_unreachable",
-            "severity": "warning",
-            "message": "The caller reported that the proof owner is no longer reachable.",
-            "repair": "refresh owner metadata, wait only on a live RCH job, or dispatch one fresh remote proof after coordination."
-        })],
-        _ => Vec::new(),
-    };
-    serde_json::json!({
-        "agentMailStatus": status,
-        "agentMailRequired": false,
-        "admissionDependsOnAgentMail": false,
-        "degraded": degraded,
-    })
-}
-
-fn proof_normalized_coordination_status(status: &str) -> String {
-    let normalized = status
-        .trim()
-        .to_ascii_lowercase()
-        .replace('-', "_")
-        .replace(' ', "_");
-    if normalized.is_empty() {
-        "not_checked".to_owned()
-    } else {
-        normalized
-    }
-}
-
-fn proof_next_command(
-    verdict: crate::models::ProofBrokerAdmissionVerdict,
-    command_text: Option<&str>,
-    record: Option<&crate::models::ProofBrokerLedgerRecord>,
-) -> String {
-    match verdict {
-        crate::models::ProofBrokerAdmissionVerdict::ReuseExisting => record
-            .and_then(|record| record.admission.reuse_run_id.as_deref())
-            .map(|run_id| format!("cite proof broker run {run_id}"))
-            .unwrap_or_else(|| "cite matched proof broker row".to_owned()),
-        crate::models::ProofBrokerAdmissionVerdict::WaitForInflight => record
-            .and_then(|record| record.owner.as_ref())
-            .and_then(|owner| owner.rch_job_id.as_deref())
-            .map(|job_id| format!("wait for in-flight RCH job {job_id}"))
-            .unwrap_or_else(|| "wait for in-flight proof owner".to_owned()),
-        crate::models::ProofBrokerAdmissionVerdict::DispatchAllowed => command_text
-            .map(proof_dispatch_command)
-            .unwrap_or_else(|| "run one remote proof through scripts/rch_verify.sh".to_owned()),
-        crate::models::ProofBrokerAdmissionVerdict::SourceStateMismatch => {
-            "refresh source fingerprint and rerun remote proof for current source".to_owned()
-        }
-        crate::models::ProofBrokerAdmissionVerdict::EnvironmentBlocked => {
-            "repair RCH runtime or worker admission before dispatch".to_owned()
-        }
-        crate::models::ProofBrokerAdmissionVerdict::ProofUnusable => {
-            "discard unusable evidence and collect a remote-required proof".to_owned()
-        }
-        crate::models::ProofBrokerAdmissionVerdict::UnknownInsufficientEvidence => {
-            "collect source, environment, tripwire, and ledger evidence before dispatch".to_owned()
-        }
-    }
-}
-
-fn proof_dispatch_command(command_text: &str) -> String {
-    if command_text.contains("scripts/rch_verify.sh") || command_text.starts_with("rch ") {
-        command_text.to_owned()
-    } else {
-        format!("RCH_REQUIRE_REMOTE=1 scripts/rch_verify.sh -- {command_text}")
-    }
-}
-
-fn proof_record_freshness_json(
-    record: &crate::models::ProofBrokerLedgerRecord,
-    now: chrono::DateTime<chrono::Utc>,
-) -> serde_json::Value {
-    let expires_at = record.expires_at.as_deref().and_then(|expires_at| {
-        chrono::DateTime::parse_from_rfc3339(expires_at)
-            .ok()
-            .map(|timestamp| timestamp.with_timezone(&chrono::Utc))
-    });
-    serde_json::json!({
-        "createdAt": record.created_at,
-        "startedAt": record.started_at,
-        "completedAt": record.completed_at,
-        "expiresAt": record.expires_at,
-        "expired": expires_at.is_some_and(|expires_at| expires_at <= now),
-        "sourceStateValidUntil": record.source_state_valid_until,
-        "invalidationReasons": record.invalidation_reasons,
-    })
+    let input = fs::read_to_string(path).map_err(|error| {
+        format!(
+            "Failed to read verification evidence ledger '{}': {error}",
+            path.display()
+        )
+    })?;
+    serde_json::from_str::<Vec<crate::models::VerificationEvidenceRecord>>(&input)
+        .map(Some)
+        .map_err(|error| format!("Invalid verification evidence ledger JSON: {error}"))
 }
 
 fn proof_ledger_source_label(path: Option<&Path>) -> &'static str {

@@ -41,8 +41,10 @@ use crate::db::{
 };
 use crate::models::{
     AGENT_CONTEXT_PROFILE_SCHEMA_V1, AGENT_PROFILE_BIAS_CAP, AGENT_PROFILE_COLD_START_OUTCOMES,
-    AgentContextProfileCounts, MemoryId, RationaleTrace, RationaleTraceVisibility, RuleId,
-    RuleMaturity, TrustClass, VerificationEvidenceRecord,
+    AgentContextProfileCounts, DomainError, EvidenceCoverageState, MemoryId, OutcomeRunIdentity,
+    RationaleTrace, RationaleTraceVisibility, RuleId, RuleMaturity, SourceValidityState,
+    TrustClass, TypedEvidenceOutcome, TypedOutcomeStatus, VerificationEvidenceRecord,
+    VerificationStatus,
 };
 use crate::pack::redact_pack_provenance_text;
 use crate::runtime::determinism::{Deterministic, Seed};
@@ -979,6 +981,131 @@ impl WhyReport {
         self
     }
 
+    /// Derive the exit-code-independent typed outcome for this explanation report.
+    ///
+    /// Preserves missing/stale provenance anchors (`SourceValidityState::MissingAnchor` /
+    /// `Stale`), incomplete explanation coverage (`TypedOutcomeStatus::Unknown`), and
+    /// distinguishes observed memory assertions from independently verified proofs.
+    #[must_use]
+    pub fn typed_outcome(&self, workspace_id: Option<&str>) -> TypedEvidenceOutcome {
+        let mut reason_codes = Vec::new();
+        let mut incomplete = Vec::new();
+
+        for notice in &self.degraded {
+            reason_codes.push(notice.code.to_owned());
+            if notice.code.starts_with("explanation_")
+                || notice.code.contains("unavailable")
+                || notice.code.contains("truncated")
+                || notice.code.contains("partial")
+                || notice.code.contains("unsupported_source")
+            {
+                incomplete.push(notice.code.to_owned());
+            }
+        }
+        if let Some(graph) = &self.graph_retrieval {
+            for notice in &graph.degraded {
+                reason_codes.push(notice.code.to_owned());
+                if notice.code.contains("unavailable") || notice.code.contains("truncated") {
+                    incomplete.push(notice.code.to_owned());
+                }
+            }
+        }
+        if self.error.is_some() {
+            reason_codes.push("why_explanation_error".to_owned());
+            incomplete.push("why_explanation_error".to_owned());
+        }
+
+        let source_validity = match self.provenance_health.as_ref().map(|h| h.health) {
+            Some(ProvenancePointerStatus::Missing) => {
+                reason_codes.push("memory_drift_source_missing".to_owned());
+                SourceValidityState::MissingAnchor
+            }
+            Some(ProvenancePointerStatus::Moved) => {
+                reason_codes.push("memory_drift_source_changed".to_owned());
+                SourceValidityState::Stale
+            }
+            Some(ProvenancePointerStatus::Unverifiable) => {
+                reason_codes.push("memory_drift_source_unverifiable".to_owned());
+                incomplete.push("provenance_unverifiable".to_owned());
+                SourceValidityState::Unknown
+            }
+            Some(ProvenancePointerStatus::Present) => SourceValidityState::Valid,
+            None => SourceValidityState::NotApplicable,
+        };
+
+        let mut has_failed_verification = false;
+        let mut has_unknown_verification = false;
+        for record in &self.verification_evidence {
+            reason_codes.push(format!("verification:{}", record.status.as_str()));
+            if record.offload.fallback_detected
+                || matches!(
+                    record.status,
+                    VerificationStatus::Failed
+                        | VerificationStatus::Blocked
+                        | VerificationStatus::Interrupted
+                        | VerificationStatus::FallbackDetected
+                )
+            {
+                has_failed_verification = true;
+            } else if record.status == VerificationStatus::Unknown {
+                has_unknown_verification = true;
+                incomplete.push("verification_status_unknown".to_owned());
+            }
+        }
+        let all_verifications_passed = !self.verification_evidence.is_empty()
+            && !has_failed_verification
+            && !has_unknown_verification
+            && self.verification_evidence.iter().all(|record| {
+                record.status == VerificationStatus::Passed && !record.offload.fallback_detected
+            });
+
+        let coverage = if incomplete.is_empty() {
+            EvidenceCoverageState::Complete
+        } else {
+            EvidenceCoverageState::Incomplete
+        };
+        let status = if self.error.is_some() {
+            TypedOutcomeStatus::Unknown
+        } else if !self.found {
+            TypedOutcomeStatus::NotFound
+        } else if matches!(
+            source_validity,
+            SourceValidityState::MissingAnchor | SourceValidityState::Stale
+        ) {
+            TypedOutcomeStatus::StaleSource
+        } else if has_failed_verification {
+            TypedOutcomeStatus::Failed
+        } else if coverage != EvidenceCoverageState::Complete {
+            TypedOutcomeStatus::Unknown
+        } else if all_verifications_passed && source_validity == SourceValidityState::Valid {
+            TypedOutcomeStatus::Verified
+        } else {
+            TypedOutcomeStatus::Observed
+        };
+
+        let run_id = self
+            .selection
+            .as_ref()
+            .and_then(|sel| sel.latest_pack_selection.as_ref())
+            .map(|pack| pack.pack_id.clone())
+            .or_else(|| {
+                self.verification_evidence
+                    .first()
+                    .map(|record| record.verification_id.clone())
+            });
+        let run_identity = OutcomeRunIdentity {
+            run_id,
+            workspace_id: workspace_id.map(str::to_owned),
+            entity_id: Some(self.memory_id.clone()),
+            ..OutcomeRunIdentity::default()
+        };
+
+        TypedEvidenceOutcome::new("why", status, coverage, source_validity, true)
+            .with_run_identity(run_identity)
+            .with_reason_codes(reason_codes)
+            .with_incomplete_coverage_reasons(incomplete)
+    }
+
     /// Add memory link summaries to the report (EE-LINK-USAGE-001).
     #[must_use]
     pub fn with_links(mut self, links: Vec<MemoryLinkSummary>) -> Self {
@@ -1828,6 +1955,78 @@ pub fn explain_memory_for_workspace_with_connection_and_budget(
     budget: &mut ExplanationWorkBudget,
 ) -> WhyReport {
     explain_memory_in_scope_with_budget(options, conn, Some(workspace_path), budget)
+}
+
+/// Combined passive library result for `why` carrying both report and typed outcome.
+#[derive(Clone, Debug)]
+pub struct WhyWorkspaceOutcome {
+    pub report: WhyReport,
+    pub outcome: TypedEvidenceOutcome,
+}
+
+/// Explain a memory passively with strict missing-store (`WorkspaceStoreMissing`)
+/// and migration checks matching CLI `ee why`, returning a typed outcome
+/// independent of process exit code.
+pub fn explain_memory_outcome(
+    options: &WhyOptions<'_>,
+    workspace_path: &Path,
+) -> Result<WhyWorkspaceOutcome, DomainError> {
+    if !options.database_path.exists() {
+        return Err(crate::core::storeless_workspace_error(
+            options.database_path,
+        ));
+    }
+    let conn = DbConnection::open_file_read_only(options.database_path).map_err(|error| {
+        DomainError::Storage {
+            message: format!("Failed to open database for why: {error}"),
+            repair: Some("ee status --workspace . --json".to_owned()),
+        }
+    })?;
+    if conn
+        .needs_migration()
+        .map_err(|error| DomainError::Storage {
+            message: format!("Failed to inspect migration state before why: {error}"),
+            repair: Some("ee migrate status --workspace . --json".to_owned()),
+        })?
+    {
+        return Err(DomainError::MigrationRequired {
+            message: "Database migration is required before read-only why.".to_owned(),
+            repair: Some("ee migrate run --workspace . --json".to_owned()),
+        });
+    }
+    let mut budget = ExplanationWorkBudget::for_workspace(Some(workspace_path));
+    let mut report = explain_memory_for_workspace_with_connection_and_budget(
+        options,
+        &conn,
+        workspace_path,
+        &mut budget,
+    );
+    append_explanation_budget_notices(&mut report, &mut budget, options, Some(workspace_path));
+    if let Some(error) = &report.error {
+        return Err(DomainError::Storage {
+            message: error.clone(),
+            repair: Some("ee init --workspace . --repair-plan".to_owned()),
+        });
+    }
+    if !report.found {
+        return Err(DomainError::NotFound {
+            resource: if options
+                .memory_id
+                .strip_prefix("result:")
+                .unwrap_or(options.memory_id)
+                .starts_with("rule_")
+            {
+                "rule"
+            } else {
+                "memory"
+            }
+            .to_owned(),
+            id: options.memory_id.to_owned(),
+            repair: Some("ee memory list".to_owned()),
+        });
+    }
+    let outcome = report.typed_outcome(None);
+    Ok(WhyWorkspaceOutcome { report, outcome })
 }
 
 pub fn explanation_replay_command(

@@ -1624,6 +1624,57 @@ impl std::fmt::Display for ContextPackError {
 
 impl std::error::Error for ContextPackError {}
 
+impl ContextPackError {
+    /// Classify a pack error into an exit-code-independent typed outcome.
+    #[must_use]
+    pub fn typed_outcome(&self) -> crate::models::TypedEvidenceOutcome {
+        use crate::models::{
+            EvidenceCoverageState, SourceValidityState, TypedEvidenceOutcome, TypedOutcomeStatus,
+        };
+
+        match self {
+            Self::WorkspaceStoreMissing(_) => TypedEvidenceOutcome::new(
+                "pack",
+                TypedOutcomeStatus::MissingStore,
+                EvidenceCoverageState::Incomplete,
+                SourceValidityState::Unknown,
+                true,
+            )
+            .with_reason_codes(["workspace_store_missing"])
+            .with_incomplete_coverage_reasons(["workspace_store_missing"]),
+            Self::PolicyDenied(_) => TypedEvidenceOutcome::new(
+                "pack",
+                TypedOutcomeStatus::Failed,
+                EvidenceCoverageState::Incomplete,
+                SourceValidityState::Invalid,
+                true,
+            )
+            .with_reason_codes(["policy_denied"])
+            .with_incomplete_coverage_reasons(["policy_denied"]),
+            Self::DeadlineExceeded(_) | Self::Cancelled(_) => TypedEvidenceOutcome::new(
+                "pack",
+                TypedOutcomeStatus::Unknown,
+                EvidenceCoverageState::Incomplete,
+                SourceValidityState::Unknown,
+                true,
+            )
+            .with_reason_codes(["pack_cancelled_or_deadline"])
+            .with_incomplete_coverage_reasons(["pack_cancelled_or_deadline"]),
+            Self::Storage(_) | Self::Search(_) | Self::Pack(_) | Self::NamedProfile(_) => {
+                TypedEvidenceOutcome::new(
+                    "pack",
+                    TypedOutcomeStatus::Failed,
+                    EvidenceCoverageState::Incomplete,
+                    SourceValidityState::Unknown,
+                    true,
+                )
+                .with_reason_codes(["pack_failed"])
+                .with_incomplete_coverage_reasons(["pack_failed"])
+            }
+        }
+    }
+}
+
 fn context_pack_cancellation_error(reason: asupersync::CancelReason) -> ContextPackError {
     match reason.kind {
         asupersync::CancelKind::Deadline | asupersync::CancelKind::Timeout => {

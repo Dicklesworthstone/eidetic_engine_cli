@@ -228,6 +228,8 @@ mod eval_fixtures;
 mod eval_report_e2e;
 #[path = "../eval_run_happy_path.rs"]
 mod eval_run_happy_path;
+#[path = "../evidence_outcomes_and_proof_acceptance.rs"]
+mod evidence_outcomes_and_proof_acceptance;
 #[path = "../exit_code_conformance.rs"]
 mod exit_code_conformance;
 #[path = "../export_playbook_e2e.rs"]
