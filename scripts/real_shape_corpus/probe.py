@@ -1615,11 +1615,52 @@ def recovery_spans(backup, workspace):
                     or row.get("contentHash") != excerpt_hash(row["excerpt"])):
                 raise Harness("recovery evidence workspace or content hash mismatch")
             rows[key] = row
-    if (not rows or not isinstance(inventory, dict) or inventory.get("snapshotCoverageComplete") is not True
-            or inventory.get("schemaCoverageComplete") is not True):
-        raise Harness("missing or incomplete recovery inventory")
-    check_recovery_admission(rows, inventory.get("evidenceAdmission"), "exported")
+    check_recovery_inventory(rows, inventory, backup["redactionLevel"])
     return rows
+
+
+def check_recovery_inventory(rows, inventory, redaction):
+    """Reconcile the signed inventory claims even for the post-restore re-export."""
+    gaps = ("uncoveredRequiredTableCount", "uncoveredRequiredRowCount", "unclassifiedTableCount")
+    if (not rows or not isinstance(inventory, dict)
+            or inventory.get("schema") != "ee.backup.recovery_inventory.v2"
+            or inventory.get("rowCountBasis") != "source_snapshot"
+            or inventory.get("requiredRowScope") != "selected_workspace_and_shared_history"
+            or inventory.get("snapshotCoverageComplete") is not True
+            or inventory.get("schemaCoverageComplete") is not True
+            or any(type(inventory.get(k)) is not int or inventory[k] != 0 for k in gaps)
+            or not isinstance(inventory.get("tables"), list)):
+        raise Harness("missing or incomplete recovery inventory")
+    seen = set()
+    for entry in inventory["tables"]:
+        name = entry.get("table") if isinstance(entry, dict) else None
+        if (not isinstance(name, str) or not name or name in seen
+                or type(entry.get("rowCount")) is not int or entry["rowCount"] < 0
+                or entry.get("schemaCovered") is not True or entry.get("snapshotCovered") is not True):
+            raise Harness("invalid, duplicate or uncovered recovery table")
+        seen.add(name)
+        if name == "evidence_spans" and (entry["rowCount"] != len(rows)
+                                         or entry.get("disposition") != "export_restore_required"
+                                         or entry.get("coverage") != "derived_artifact_restore"):
+            raise Harness("evidence table disagrees with recovery chunks")
+    if "evidence_spans" not in seen:
+        raise Harness("missing recovery evidence table")
+
+    summary = inventory.get("evidenceAdmission")
+    if not isinstance(summary, dict) or set(summary) != {"sourcePack", "sourceSearch", "exportedPack", "exportedSearch"}:
+        raise Harness("invalid recovery admission inventory")
+    check_recovery_admission(rows, summary, "exported")
+    for surface in ("Pack", "Search"):
+        source, exported = summary["source" + surface], summary["exported" + surface]
+        if (not valid_admission_counts(source, len(rows))
+                or (redaction == "none" and source != exported)
+                or any(exported[k] > source[k] for k in ("admitted", "quarantined"))):
+            raise Harness("impossible recovery evidence admission change")
+
+
+def valid_admission_counts(counts, total):
+    return (isinstance(counts, dict) and set(counts) == {"admitted", "quarantined", "denied"}
+            and all(type(n) is int and n >= 0 for n in counts.values()) and sum(counts.values()) == total)
 
 
 def check_recovery_admission(rows, inventory, prefix):
@@ -1633,9 +1674,7 @@ def check_recovery_admission(rows, inventory, prefix):
                 raise Harness("invalid recovery eligibility")
             actual[decision] += 1
         expected = inventory.get(prefix + surface.title())
-        if (not isinstance(expected, dict) or set(expected) != {"admitted", "quarantined", "denied"}
-                or any(type(n) is not int or n < 0 for n in expected.values())
-                or actual != collections.Counter(expected)):
+        if not valid_admission_counts(expected, len(rows)) or actual != collections.Counter(expected):
             raise Harness(f"recovery spans disagree with {prefix} admission counts")
 
 
@@ -4019,13 +4058,19 @@ def self_test(ee=None, keep=False):
         backup_id = "bk_" + "0" * 26
         for name in ("direct", "two-chunks", "duplicate", "linked", "foreign", "wrong-owner", "wrong-index",
                      "wrong-role", "wrong-size", "extra-chunk", "duplicate-asset", "changed-chunk",
-                     "changed-manifest", "wrong-inventory", "wrong-workspace", "wrong-redaction"):
+                     "changed-manifest", "wrong-inventory", "wrong-workspace", "wrong-redaction",
+                     "unknown-inventory", "wrong-basis", "wrong-scope", "missing-table", "repeated-table",
+                     "false-count", "boolean-count", "uncovered-table", "positive-gap", "boolean-gap",
+                     "invalid-source-total", "increased-admission", "private-reduction", "minimal-reduction"):
             root = pathlib.Path(scratch) / name
             backup_dir = root / ".ee/backups" / backup_id
             directory = backup_dir / "derived/cass"
             directory.mkdir(parents=True)
             file = directory / "evidence-spans-0000.json"
             row = dict(exported, workspaceId="other") if name == "wrong-owner" else exported
+            reduced = name in ("private-reduction", "minimal-reduction")
+            if reduced:
+                row = dict(row, searchEligibility="denied")
             chunk = json.dumps(dict(schema="ee.backup.derived.cass_evidence_spans.v1",
                                     chunkIndex=False if name == "wrong-index" else 0, evidenceSpans=[row]))
             if name == "duplicate":
@@ -4039,7 +4084,7 @@ def self_test(ee=None, keep=False):
                          byte_size=1 if name == "wrong-size" else len(chunk.encode()),
                          kind="cass_sessions" if name == "wrong-role" else "cass_evidence_spans")
             assets = [asset, asset] if name == "duplicate-asset" else [asset]
-            expected = {"ev_a": exported}
+            expected = {"ev_a": row}
             if name in ("two-chunks", "extra-chunk"):
                 expected["ev_b"] = dict(exported, id="ev_b")
                 second = json.dumps(dict(schema="ee.backup.derived.cass_evidence_spans.v1", chunkIndex=1,
@@ -4048,23 +4093,47 @@ def self_test(ee=None, keep=False):
                 if name == "two-chunks":
                     assets.append(dict(asset, path="derived/cass/evidence-spans-0001.json",
                                        byte_size=len(second.encode()), hash=excerpt_hash(second)))
-            counts = dict(admitted=len(expected), denied=0, quarantined=0)
-            coverage = dict(snapshotCoverageComplete=True, schemaCoverageComplete=True,
-                            evidenceAdmission=dict(exportedSearch=counts, exportedPack=counts))
+            n = len(expected)
+            counts = dict(admitted=n, denied=0, quarantined=0)
+            withheld = dict(admitted=0, denied=n, quarantined=0)
+            table = dict(table="evidence_spans", disposition="export_restore_required",
+                         coverage="derived_artifact_restore", schemaCovered=True,
+                         snapshotCovered=name != "uncovered-table", rowCount=n)
+            if name == "false-count":
+                table["rowCount"] = n + 1
+            if name == "boolean-count":
+                table["rowCount"] = True
+            coverage = dict(schema="ee.backup.recovery_inventory.v2", rowCountBasis="source_snapshot",
+                            requiredRowScope="selected_workspace_and_shared_history",
+                            snapshotCoverageComplete=True, schemaCoverageComplete=True,
+                            uncoveredRequiredTableCount=0, uncoveredRequiredRowCount=0, unclassifiedTableCount=0,
+                            tables=[table], evidenceAdmission=dict(
+                                sourceSearch=withheld if name == "increased-admission" else counts,
+                                sourcePack=dict(counts, denied=1) if name == "invalid-source-total" else counts,
+                                exportedSearch=withheld if reduced else counts, exportedPack=counts))
+            for case, field, value in (
+                ("unknown-inventory", "schema", "unknown"), ("wrong-basis", "rowCountBasis", "estimate"),
+                ("wrong-scope", "requiredRowScope", "other"), ("missing-table", "tables", []),
+                ("repeated-table", "tables", [table, table]), ("positive-gap", "uncoveredRequiredRowCount", 1),
+                ("boolean-gap", "unclassifiedTableCount", False),
+            ):
+                if name == case:
+                    coverage[field] = value
+            level = "minimal" if name in ("minimal-reduction", "increased-admission") else "none"
             manifest = json.dumps(dict(
                 schema="ee.backup.manifest.v2", backupId=backup_id, databasePath=str(root / ".ee/ee.db"),
-                workspace=dict(id="test", path=str(root)), redactionLevel="none", recoveryInventory=coverage,
+                workspace=dict(id="test", path=str(root)), redactionLevel=level, recoveryInventory=coverage,
                 derived=assets))
             manifest_path = backup_dir / "manifest.json"
             manifest_path.write_bytes(manifest.encode())
             backup = dict(schema="ee.backup.create.v1", command="backup create", backupId=backup_id,
                           dryRun=False, workspacePath=str(root), databasePath=str(root / ".ee/ee.db"),
                           workspaceId="other" if name == "wrong-workspace" else "test",
-                          redactionLevel="minimal" if name == "wrong-redaction" else "none",
+                          redactionLevel="minimal" if name == "wrong-redaction" else level,
                           manifestHash=digest if name == "changed-manifest" else excerpt_hash(manifest),
                           manifestPath=str(manifest_path), backupPath=str(backup_dir),
                           recoveryInventory=dict(coverage, extra=1) if name == "wrong-inventory" else coverage)
-            valid = name in ("direct", "two-chunks")
+            valid = name in ("direct", "two-chunks", "minimal-reduction")
             try:
                 rows = recovery_spans(backup, root if name != "foreign" else pathlib.Path(scratch) / "direct")
             except Harness:
