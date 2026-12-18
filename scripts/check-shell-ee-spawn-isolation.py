@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Shrink-only ratchet for shell E2E `ee` data-dir isolation (bd-xuznt).
 
-Every shell E2E script under `scripts/e2e*.sh` and `scripts/e2e_overhaul/*.sh`
-that invokes `ee` must isolate `HOME` and the `XDG_*` data/config/cache/state
+Shell E2E, doctor verification, benchmark and release probe scripts
+that invoke `ee` must isolate `HOME` and the `XDG_*` data/config/cache/state
 directories (plus `EE_EMBED_DOWNLOAD=off` by default) so running a shell E2E
 never reads or mutates the operator's live `~/.local/share/ee` store, global
 event log, or embedding cache.
@@ -28,6 +28,8 @@ from collections.abc import Iterator
 from pathlib import Path
 
 BASELINE = "tests/fixtures/ee_shell_spawn_isolation_baseline.tsv"
+E2E_LIB = "scripts/e2e_lib"
+SCRIPT_DIR_ASSIGNMENT = 'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"'
 
 SPAWN_PATTERNS = (
     re.compile(r"\$\{?EE_BIN(?:ARY|_RESOLVED|_ABS)?\b"),
@@ -69,7 +71,8 @@ FUNCTION = re.compile(r"^(?:function\s+)?(\w+)\s*\(\s*\)\s*\{")
 # One word can mix literals, bracket globs, quotes and escaped separators.
 # A standalone "(ee)" is a subshell, not the start of an arm.
 CASE_PATTERN = r"""(?!#)(?:[^\s'"\\;&|()<>$]|\$(?!\{)|\$\{[^}]*\}|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)+"""
-CASE_LABEL = rf"""(?!\([^()]*\)\s*(?:[;&|]|$))\(?\s*{CASE_PATTERN}(?:\s*\|\s*{CASE_PATTERN})*\s*\)\s*"""
+CASE_ARM = rf"""\s*{CASE_PATTERN}(?:\s*\|\s*{CASE_PATTERN})*\s*\)\s*"""
+CASE_LABEL = rf"""(?!\({CASE_ARM}(?:[;&|#]|[0-9]*[<>]|$))\(?{CASE_ARM}"""
 CASE_HEADER = rf"""case\s+{CASE_PATTERN}\s+in"""
 # Skip quoted words, tests and descriptor redirections
 # before recognizing a command boundary. "prep 2>&1 &" still runs in a child.
@@ -161,11 +164,18 @@ def without_redirections(line: str) -> str:
 # A NUL cannot occur in a shell argument. The dollar preserves the field
 # splitting check, and the marker prevents trusting a computed HOME as a path.
 SUBSTITUTION = "$\0"
+SUBSHELL_PREFIX = re.compile(r"(?:^|[;&|])\s*(?:(?:if|elif|then|else|while|until|do|!|time)\s+)*$")
+PAREN_CASE_LABEL = re.compile(CASE_LABEL)
+# A case arm without an opening parenthesis still ends in ')'. Inside
+# a child shell this closes the pattern, not the child.
+CHILD_CASE_ARM = re.compile(
+    rf"""(?:(?<=[(`;&|\n])\s*{CASE_HEADER}\s+|;;|;&)(?!\s*esac\b){CASE_ARM}\Z"""
+)
 
 
 def split_substitutions(line: str) -> tuple[str, list[str]]:
     """Mask child shells without moving the parent's command boundaries."""
-    if not any(op in line for op in ("$(", "<(", ">(", "`")):
+    if "(" not in line and "`" not in line:
         return line, []
     children = []
     outer = []
@@ -173,6 +183,7 @@ def split_substitutions(line: str) -> tuple[str, list[str]]:
     quote = ""
     parents: list[tuple[str, str]] = []
     escaped = -1
+    comment_end = 0
 
     def capture(end: int, stop: int) -> None:
         # In $((ee)) the name is arithmetic, not an executable. Keep the
@@ -181,11 +192,12 @@ def split_substitutions(line: str) -> tuple[str, list[str]]:
             children.append(line[begin + 1:stop])
         else:
             children.append(line[body:end])
-        outer.append(SUBSTITUTION.ljust(stop - begin, "x"))
+        width = stop - begin
+        outer.append(SUBSTITUTION.ljust(width, "x")[:width])
 
     for token in re.finditer(r"""[\\'"`]|[$<>]\(|[()#]""", line):
         char = token[0]
-        if token.start() == escaped:
+        if token.start() == escaped or token.start() < comment_end:
             continue
         if quote == "'":
             if char == "'":
@@ -193,6 +205,8 @@ def split_substitutions(line: str) -> tuple[str, list[str]]:
         elif char == "\\":
             escaped = token.end()
         elif parents and parents[-1][0] == char and (char == "`" or not quote):
+            if char == ")" and CHILD_CASE_ARM.search(line, body, token.end()):
+                continue
             _, quote = parents.pop()
             if not parents:
                 capture(token.start(), token.end())
@@ -209,10 +223,23 @@ def split_substitutions(line: str) -> tuple[str, list[str]]:
         elif char in ("'", '"'):
             quote = char
         elif char == "#" and (not token.start() or line[token.start() - 1] in " \t(;&|"):
-            break
+            comment_end = line.find("\n", token.end())
+            if comment_end == -1:
+                break
         elif char == "(" and parents:
             parents.append((")", quote))
-    if parents:
+        elif char == "(" and not line.startswith("((", token.start()):
+            # Only command position opens a subshell. Leave array assignments,
+            # arithmetic, function declarations and case labels to their parsers.
+            start = line.rfind("\n", 0, token.start()) + 1
+            end = line.find("\n", token.end())
+            if SUBSHELL_PREFIX.search(line[start:token.start()]) and not PAREN_CASE_LABEL.match(
+                line, token.start(), len(line) if end == -1 else end
+            ):
+                begin, body = token.span()
+                outer.append(line[offset:begin])
+                parents.append((")", ""))
+    if parents and "\n" not in line[begin:]:
         # Keep the visible command prefix of a multiline capture. Later
         # lines will still be inspected independently by shell_lines.
         capture(len(line), len(line))
@@ -231,7 +258,8 @@ def launches(line: str) -> Iterator[tuple[set[str], set[str], set[str], bool, bo
             continue
         outer, children = split_substitutions(part)
         for child in reversed(children):
-            pending.extend(reversed(command_parts(child)))
+            for nested in reversed(list(group_captures(child.splitlines()))):
+                pending.extend(reversed(command_parts(nested)))
         command = without_redirections(outer)
         spawn = COMMAND_PREFIX.match(command)
         if not spawn:
@@ -299,9 +327,13 @@ def launches(line: str) -> Iterator[tuple[set[str], set[str], set[str], bool, bo
                     restored.discard(value)
             elif assignment and not arg.startswith("-"):
                 options = False
-                name = arg.partition("=")[0]
+                name, _, value = arg.partition("=")
                 dynamic |= "$" in name or env_assignment_may_split(word[0])
-                restored.add(name)
+                if name in ROOTS and not value:
+                    removed.add(name)
+                    restored.discard(name)
+                else:
+                    restored.add(name)
             elif "$" in arg:
                 dynamic = True
             else:
@@ -312,7 +344,8 @@ def launches(line: str) -> Iterator[tuple[set[str], set[str], set[str], bool, bo
 def spawns_ee(text: str) -> bool:
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
     return any(pattern.search(code) for pattern in SPAWN_PATTERNS) or any(
-        any(launches(FUNCTION.sub("", line).lstrip())) for line in shell_lines(text)
+        any(launches(line))
+        for line in group_captures([FUNCTION.sub("", s).lstrip() for s in shell_lines(text)])
     )
 
 
@@ -355,7 +388,7 @@ def command_parts(line: str) -> list[tuple[str, str]]:
     return parts
 
 
-def isolation_status(text: str) -> str:
+def isolation_status(text: str, *, script_dir: Path | None = None) -> str:
     """Follow straight-line setup, including the common main -> setup idiom."""
     functions: dict[str, list[str]] = {}
     commands: list[str] = []
@@ -380,27 +413,21 @@ def isolation_status(text: str) -> str:
     # observed assignment, but an export can supersede even a valid setup.
     # Before the first workspace there is no saved redirect to restore.
     trusted = REDIRECTS.union(SAVED_ROOTS.values())
-    status = check_commands(commands, functions, set(), trusted, (), overrides)
+    loaded = {E2E_LIB} if script_dir == Path(E2E_LIB) else set()
+    status = check_commands(commands, functions, loaded, trusted, (), overrides)
     return "unresolved" if overrides and status == "isolated" else status
 
 
 def group_captures(lines: list[str]) -> Iterator[str]:
-    """Keep a multiline assignment's commands in the shell that executes them."""
-    start = depth = 0
-    for index, line in enumerate(lines):
-        if re.fullmatch(r'(?:(?:local|export|readonly|declare)\s+)?\w+="?\$\(', line):
-            if not depth:
-                start = index
-            depth += 1
-        elif depth and re.fullmatch(r'\)"?(?:\s.*)?', line):
-            depth -= 1
-            if not depth:
-                yield "\n".join(lines[start:index + 1])
-        elif not depth:
-            yield line
-    if depth:
-        # Unknown terminator. Still inspect all visible commands.
-        yield from lines[start:]
+    """Split only at newlines outside child shells, preserving the original text."""
+    text = "\n".join(lines)
+    outer, _ = split_substitutions(text)
+    start = 0
+    for boundary in re.finditer("\n", outer):
+        yield text[start:boundary.start()]
+        start = boundary.end()
+    if start < len(text):
+        yield text[start:]
 
 
 def check_commands(
@@ -426,6 +453,7 @@ def check_commands(
         # Expansion runs before the outer command (including a setup helper).
         # Changes within one substitution reach later commands there, never
         # a sibling substitution or the parent.
+        binds_script_dir = line == SCRIPT_DIR_ASSIGNMENT
         line, children = ("", [line]) if scope == "background" else split_substitutions(line)
         for body in children:
             child = check_commands(
@@ -506,7 +534,9 @@ def check_commands(
             dispatched = True
             if dynamic:
                 overrides.add("env")
-            if not ROOTS <= trusted or (clear and not ROOTS <= restored):
+            # env -i discards all prior exports. A complete replacement
+            # still goes to manual review as a per-command override below.
+            if not ROOTS <= (restored if clear else trusted):
                 return "unisolated"
             if (removed & ROOTS) - restored:
                 return "unisolated"
@@ -523,7 +553,12 @@ def check_commands(
             for library, helpers in SETUP.items():
                 if path.endswith("/" + library):
                     loaded.update(helpers)
-            if path.endswith("/e2e_lib/agent_ergonomics_lib.sh"):
+            # Only the nested E2Es load the setup by its sibling name.
+            # A conditional, reassigned or unset SCRIPT_DIR cannot vouch for it.
+            if path.endswith("/e2e_lib/agent_ergonomics_lib.sh") or (
+                E2E_LIB in loaded and "SCRIPT_DIR" in trusted
+                and line == 'source "$SCRIPT_DIR/agent_ergonomics_lib.sh"'
+            ):
                 trusted.update(ROOTS, REDIRECTS)
             continue
         if (
@@ -542,6 +577,8 @@ def check_commands(
         if match := STANDALONE.fullmatch(line):
             for name, append, value in ASSIGNMENT.findall(match["assignments"]):
                 trusted.discard(name)
+                if name == "SCRIPT_DIR" and binds_script_dir:
+                    trusted.add(name)
                 if name not in ROOTS:
                     continue
                 if (
@@ -591,9 +628,14 @@ def candidate_scripts(root: Path) -> list[Path]:
     found: list[Path] = []
     if scripts_dir.is_dir():
         found.extend(sorted(scripts_dir.glob("e2e*.sh")))
-        overhaul_dir = scripts_dir / "e2e_overhaul"
-        if overhaul_dir.is_dir():
-            found.extend(sorted(overhaul_dir.glob("*.sh")))
+        found.extend(sorted(scripts_dir.glob("e2e_overhaul/*.sh")))
+        found.extend(sorted(scripts_dir.glob("e2e_lib/e2e_*.sh")))
+        found.extend(sorted(scripts_dir.glob("verify-*.sh")))
+        for name in ("bench.sh", "release_binary_probe.sh"):
+            if (scripts_dir / name).is_file():
+                found.append(scripts_dir / name)
+    found.extend(sorted(root.glob("tests/e2e*.sh")))
+    found.extend(sorted(root.glob("tests/fixtures/corpus/*_seed.sh")))
     return found
 
 
@@ -606,8 +648,9 @@ def census(root: Path) -> tuple[dict[str, int], int, list[str]]:
         if not spawns_ee(text):
             continue
         spawn_files += 1
-        status = isolation_status(text)
-        rel = path.relative_to(root).as_posix()
+        relative = path.relative_to(root)
+        status = isolation_status(text, script_dir=relative.parent)
+        rel = relative.as_posix()
         if status == "unisolated":
             counts[rel] = 1
         elif status == "unresolved":
@@ -765,6 +808,33 @@ def self_test() -> int:
     source = 'source "$DIR/lib/e2e_tmproot.sh"\n'
     setup = 'ee_isolate_data_dirs "$scratch"\n'
     spawn = '"$EE_BIN" remember sample --json\n'
+    sibling = (
+        'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
+        'source "$SCRIPT_DIR/agent_ergonomics_lib.sh"\n'
+    )
+    nested = Path("scripts/e2e_lib")
+    arm("sibling setup in the E2E directory",
+        isolation_status(sibling + spawn, script_dir=nested) == "isolated")
+    arm("unrelated sibling cannot grant setup",
+        isolation_status(sibling + spawn, script_dir=Path("scripts")) == "unisolated")
+    arm("unknown sibling location cannot grant setup",
+        isolation_status(sibling.split("\n", 1)[1] + spawn, script_dir=nested) == "unisolated")
+    for label, prefix in (
+        ("skipped", f"if false; then\n{SCRIPT_DIR_ASSIGNMENT}\nfi"),
+        ("child", f"(\n{SCRIPT_DIR_ASSIGNMENT}\n)"),
+        ("reassigned", f"{SCRIPT_DIR_ASSIGNMENT}\nSCRIPT_DIR=/other"),
+        ("unset", f"{SCRIPT_DIR_ASSIGNMENT}\nunset SCRIPT_DIR"),
+    ):
+        script = prefix + '\nsource "$SCRIPT_DIR/agent_ergonomics_lib.sh"\n' + spawn
+        arm(f"{label} directory cannot grant sibling setup",
+            isolation_status(script, script_dir=nested) == "unisolated")
+    fresh = 'env -i HOME="$root" XDG_CONFIG_HOME=/b XDG_CACHE_HOME=/c XDG_STATE_HOME=/d XDG_DATA_HOME=/e '
+    arm("clean environment supplies its own roots for review",
+        isolation_status(fresh + spawn) == "unresolved")
+    arm("clean environment does not protect the parent",
+        isolation_status(fresh + spawn + spawn) == "unisolated")
+    arm("empty replacement loses a root",
+        isolation_status(fresh + 'HOME="" ' + spawn) == "unisolated")
     harness = 'source "$DIR/lib/e2e_harness.sh"\n'
     temporary = "with_temp_workspace WS\n"
     finish = "end_temp_workspace\n"
@@ -952,6 +1022,11 @@ def self_test() -> int:
         'case ${1:-two words} in $pattern) ee status ;; esac',
         "(ee)",
         "(ee status)",
+        "(ee) # comment",
+        "(ee) 2>log",
+        '(ee)>out',
+        'if ( "$(pwd)"/"ee" ); then true; fi',
+        'case x in\n(x|y) ee status ;;\nesac',
         "read_pack() { ee status; }\nread_pack",
         "read_pack() { if ee status; then true; fi; }\nread_pack",
     ):
@@ -1012,6 +1087,9 @@ def self_test() -> int:
         "echo '>(env -u HOME ./ee)'",
         "echo '`env -u HOME ./ee`'",
         'echo $((ee))',
+        '((ee))',
+        'words=(ee status)',
+        "echo '(unset HOME; ./ee)'",
         'echo "$(echo "example; unset HOME; ./ee")"',
         r'echo \`env -u HOME ./ee\`',
     ):
@@ -1039,6 +1117,17 @@ def self_test() -> int:
         '2>$(printf /dev/null) unset HOME\n./ee',
         '2> >(cat) unset HOME\n./ee',
         'out=$(unset HOME; ./ee)',
+        '(unset HOME; ./ee)',
+        '( unset HOME && (./ee) )',
+        'true && (unset HOME; ./ee) | cat',
+        'if (unset HOME; ./ee); then :; fi',
+        '(case x in x) unset HOME; ./ee;; esac)',
+        '(\ncase x in\ny) : ;;\nx|z) unset HOME; ./ee;;\nesac\n)',
+        'echo "$(case x in x) unset HOME; ./ee;; esac)"',
+        'cat <(case x in (x) unset HOME; ./ee;; esac)',
+        '(\nunset HOME # ignore )\n./ee\n)',
+        'echo "$(unset HOME\n./ee)"',
+        'cat <(unset HOME\n./ee)',
         'out=`unset HOME; ./ee`',
         'echo "$(unset HOME && ./ee)"',
         'echo "$(echo "a;b"; unset HOME; echo "$(./ee)")"',
@@ -1056,6 +1145,7 @@ def self_test() -> int:
         r"echo '\' && env -u HOME ./ee status",
         "env -S 'env -u HOME ./ee status'",
         "env -i ./target/release/ee status",
+        'env HOME="" ./ee',
         "env env -u HOME ee status",
         "env -- /usr/bin/env -uHOME ee status",
         "env HOME=/other 'env' -u HOME ee status",
@@ -1161,6 +1251,10 @@ def self_test() -> int:
         'out=$(ee_isolate_data_dirs "$scratch"; ./ee)',
         'out="$(\nee_isolate_data_dirs "$scratch"\n./ee\n)"',
         'cat <(ee_isolate_data_dirs "$scratch"; ./ee)',
+        '(ee_isolate_data_dirs "$scratch"; ./ee)',
+        '(\nee_isolate_data_dirs "$scratch"\n./ee\n)',
+        'echo "$(\nee_isolate_data_dirs "$scratch"\n./ee\n)"',
+        'cat <(\nee_isolate_data_dirs "$scratch"\n./ee\n)',
     ):
         arm(f"child establishes its own roots {command!r}",
             isolation_status(source + command) == "isolated")
@@ -1170,6 +1264,12 @@ def self_test() -> int:
         'echo "$(unset HOME)$(./ee)"',
         'echo "$(echo "a; unset HOME"; ./ee)"',
         'out="$(\nunset HOME\n)"\n./ee',
+        '(\nunset HOME\n)\n./ee',
+        'echo "$(\nunset HOME\n)"\n./ee',
+        'cat <(\nunset HOME\n)\n./ee',
+        '(unset HOME; true); (./ee)',
+        '(case x in x) unset HOME;; esac); ./ee',
+        'echo "$(echo case x in x)"; ./ee',
         'out=$(unset HOME; ee_isolate_data_dirs "$scratch"; ./ee)',
         'echo "$(unset HOME | cat; ./ee)"',
     ):
