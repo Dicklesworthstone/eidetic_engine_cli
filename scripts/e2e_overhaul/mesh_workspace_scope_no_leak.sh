@@ -13,10 +13,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib/shared.sh"
 
 require_jq
+epic_setup "mesh_workspace_scope_no_leak"
 export EE_MESH_ENABLED=1
 export EE_MESH_MODE=cache
-
-epic_setup "mesh_workspace_scope_no_leak"
 mesh_scenario_setup "mesh_workspace_scope_no_leak" 2
 
 WORKSPACE_A="$(mesh_node_workspace node01)"
@@ -99,25 +98,36 @@ run_workspace_json() {
 assert_json_success() {
     local json="${1:-}"
     local label="${2:?label required}"
-    assert_jq "$json" '.success // false' "true" "$label"
+    local valid=false
+    if jq -es 'length == 1 and (.[0] | .schema == "ee.response.v2" and
+        .success == true and (has("error") | not) and (.data | type == "object"))' \
+        <<< "$json" >/dev/null; then
+        valid=true
+    fi
+    e2e_log_assert_eq "$valid" "true" "$label"
 }
 
-assert_contains_text() {
-    local haystack="${1:-}"
-    local needle="${2:?needle required}"
-    local label="${3:?label required}"
-    if printf '%s' "$haystack" | grep -Fq "$needle"; then
-        e2e_log_assert_eq "true" "true" "$label"
-    else
-        e2e_log_assert_eq "<absent>" "$needle" "$label"
+assert_returned_memory() {
+    local json="${1:-}" surface="${2:?surface required}"
+    local id="${3:?memory id required}" marker="${4:?marker required}"
+    local label="${5:?label required}" found=false
+    # Only a returned row can establish visibility. Ignore query echoes and diagnostics.
+    if jq -e --arg surface "$surface" --arg id "$id" --arg marker "$marker" '
+        (if $surface == "search" then .data.results
+         elif $surface == "pack" then .data.pack.items else null end)
+        | type == "array" and any(.[]; .memoryId == $id and
+            (.content | type == "string" and contains($marker)))' <<< "$json" >/dev/null; then
+        found=true
     fi
+    e2e_log_assert_eq "$found" "true" "$label"
 }
 
 assert_absent_text() {
     local haystack="${1:-}"
     local needle="${2:?needle required}"
     local label="${3:?label required}"
-    if printf '%s' "$haystack" | grep -Fq "$needle"; then
+    # Under pipefail, grep -q can close the pipe early and turn a hit into a miss.
+    if [[ "$haystack" == *"$needle"* ]]; then
         e2e_log_assert_eq "$needle" "absent" "$label"
     else
         e2e_log_assert_eq "absent" "absent" "$label"
@@ -125,10 +135,13 @@ assert_absent_text() {
 }
 
 assert_no_a_leak() {
-    local output="${1:-}"
+    local output
     local label="${2:?label required}"
-    assert_absent_text "$output" "$A_BODY_MARKER" "${label}_body_absent"
-    assert_absent_text "$output" "$A_TAG_MARKER" "${label}_tag_absent"
+    # Normalize JSON escapes before checking every field, including diagnostics.
+    output="$(jq -ec . <<< "${1:-}")" || return 1
+    assert_absent_text "$output" "$A_MEMORY_ID" "${label}_memory_id_absent" || return 1
+    assert_absent_text "$output" "$A_BODY_MARKER" "${label}_body_absent" || return 1
+    assert_absent_text "$output" "$A_TAG_MARKER" "${label}_tag_absent" || return 1
     assert_absent_text "$output" "$ORIGIN_WORKSPACE_LABEL" "${label}_origin_path_absent"
 }
 
@@ -178,19 +191,21 @@ assert_jq_nonempty "$B_REMEMBER_JSON" '.data.memory_id // empty' "mesh_scope_wor
 mesh_phase_log "assert" "node01" "A can query authorized material"
 A_SEARCH_JSON="$(run_workspace_json "$WORKSPACE_A" search "$QUERY_TEXT" --mesh cache)"
 assert_json_success "$A_SEARCH_JSON" "mesh_scope_workspace_a_search_success"
-assert_contains_text "$A_SEARCH_JSON" "$A_BODY_MARKER" "mesh_scope_workspace_a_search_sees_authorized_body"
+assert_returned_memory "$A_SEARCH_JSON" search "$A_MEMORY_ID" "$A_BODY_MARKER" "mesh_scope_workspace_a_search_sees_authorized_body"
 
 A_CONTEXT_JSON="$(run_workspace_json "$WORKSPACE_A" pack "$QUERY_TEXT" --max-tokens 700 --mesh cache)"
 assert_json_success "$A_CONTEXT_JSON" "mesh_scope_workspace_a_context_success"
-assert_contains_text "$A_CONTEXT_JSON" "$A_BODY_MARKER" "mesh_scope_workspace_a_context_sees_authorized_body"
+assert_returned_memory "$A_CONTEXT_JSON" pack "$A_MEMORY_ID" "$A_BODY_MARKER" "mesh_scope_workspace_a_context_sees_authorized_body"
 
 mesh_phase_log "assert" "node02" "B surfaces must not expose A-only material"
 B_SEARCH_JSON="$(run_workspace_json "$WORKSPACE_B" search "$QUERY_TEXT" --mesh cache)"
 assert_json_success "$B_SEARCH_JSON" "mesh_scope_workspace_b_search_success"
+assert_returned_memory "$B_SEARCH_JSON" search "$B_MEMORY_ID" "$B_SAFE_MARKER" "mesh_scope_workspace_b_search_sees_local_body"
 assert_no_a_leak "$B_SEARCH_JSON" "mesh_scope_workspace_b_search"
 
 B_CONTEXT_JSON="$(run_workspace_json "$WORKSPACE_B" pack "$QUERY_TEXT" --max-tokens 700 --mesh cache)"
 assert_json_success "$B_CONTEXT_JSON" "mesh_scope_workspace_b_context_success"
+assert_returned_memory "$B_CONTEXT_JSON" pack "$B_MEMORY_ID" "$B_SAFE_MARKER" "mesh_scope_workspace_b_context_sees_local_body"
 assert_no_a_leak "$B_CONTEXT_JSON" "mesh_scope_workspace_b_context"
 
 if [ -n "$B_MEMORY_ID" ]; then

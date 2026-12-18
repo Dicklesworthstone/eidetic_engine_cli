@@ -7,8 +7,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib/shared.sh"
 
 require_jq
-export EE_MESH_ENABLED=0
 epic_setup "mesh_off_no_network"
+export EE_MESH_ENABLED=0
 mesh_scenario_setup "mesh_off_no_network" 1
 
 json_codes() {

@@ -57,6 +57,8 @@ ee_clear_storage_overrides() {
     # local paths and config inputs here without requiring Git for setup.
     # ee forwards CASS_DATA_DIR as --data-dir. Reset inherited archives,
     # binary trust and connector roots before a test selects its own fixture.
+    # Demo evidence bypasses XDG when its root is set. Select any intentional
+    # shard routing, science backend or fake Tailscale paths after isolation.
     for key in HOME USERPROFILE XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME \
         CASS_DATA_DIR CASS_DB_PATH EE_CASS_BINARY CODEX_HOME CLAUDE_CONFIG_DIR \
         GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_IMPLICIT_WORK_TREE GIT_PREFIX GIT_INDEX_FILE \
@@ -66,6 +68,8 @@ ee_clear_storage_overrides() {
         EE_EMBED_REMOTE_API_KEY EE_EMBED_REMOTE_URL \
         EE_EMBED_REMOTE_MODEL EE_EMBED_REMOTE_DIMENSION \
         EE_WORKSPACE EE_DATABASE_PATH EE_INDEX_DIR EE_WORKSPACE_REGISTRY EE_SHARDS_DIR EE_PROFILE \
+        EE_DEMO_EVIDENCE_ROOT EE_SHARD_FANOUT_ENABLED EE_SCIENCE_BACKEND_PATH \
+        EE_MESH_ENABLED EE_MESH_MODE EE_TAILSCALE_BINARY_OVERRIDE EE_TAILSCALE_PROBE_SOCKET_OVERRIDE \
         EE_ALLOW_TRACKED_STORE EE_REFLECTION_HMAC_KEY_PATH EE_REFLECTION_HMAC_KEY_ID \
         EE_FLIGHT_RECORDER_DIR EE_AMBIENT_CONTEXT_STATE_DIR EE_L2_PACK_CACHE_DIR; do
         # On Bash 3.2, unsetting a command-prefix assignment to a function

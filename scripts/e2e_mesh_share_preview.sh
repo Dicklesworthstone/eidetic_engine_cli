@@ -8,10 +8,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/e2e_overhaul/lib/shared.sh"
 
 require_jq
+epic_setup "mesh_share_preview"
 export EE_MESH_ENABLED=1
 export EE_MESH_MODE=cache
-
-epic_setup "mesh_share_preview"
 mesh_scenario_setup "mesh_share_preview" 1
 
 emit_preview_events() {
