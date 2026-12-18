@@ -8,7 +8,7 @@
 # Env:
 #   EE_BINARY              path to ee binary (defaults to the Cargo release directory)
 #   EE_TEST_LOG_PATH       if set, emits J1 events for each ee remember
-#   CORPUS_TOLERATE_REJECT if 1, allows partial rejection of the corpus
+#   CORPUS_TOLERATE_REJECT if 1, allows partial tag or secret-policy rejection
 #
 # Exit codes:
 #   0 — all 15 memories seeded successfully or partial rejection was allowed
@@ -106,7 +106,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     fields=()
     while IFS= read -r -d '' field; do
         fields+=("$field")
-    done < <(python3 - "$line" <<'PYEOF'
+    done < <(python3 -BI - "$line" <<'PYEOF'
 import json, sys
 record = json.loads(sys.argv[1])
 fields = [record["content"], record["level"], record["kind"],
@@ -156,12 +156,34 @@ print(memory)
         [ "$LOGGING" = "1" ] && e2e_log_assert_eq "True" "True" "seed_line_${LINE_NO}_ok"
     else
         REJECTED=$((REJECTED + 1))
-        err_code=$(printf '%s' "$body" | python3 -c "import json,sys; d=json.loads(sys.stdin.read()); print(d.get('error',{}).get('code','unknown'))" 2>/dev/null || echo "parse_error")
-        err_msg=$(printf '%s' "$body" | python3 -c "import json,sys; d=json.loads(sys.stdin.read()); print(d.get('error',{}).get('message',''))" 2>/dev/null || echo "")
+        # Only the documented detector rejections may coexist with a
+        # successful seed. A crashed process or a broken store must stop
+        # the epic even if every other write succeeded.
+        admissible=1
+        diagnostic=$(printf '%s' "$body" | python3 -BI -c '
+import json, sys
+d = json.load(sys.stdin)
+error = d["error"]
+code = error["code"]
+print("code={} msg={}".format(code, error.get("message", "")))
+details = error.get("details") or {}
+expected = {
+    ("1", "usage", "policy_tag_rejected_with_details", "tag"),
+    ("7", "policy_denied", "policy_secret_detected_with_offsets", "content"),
+}
+if (d.get("schema") != "ee.error.v2" or d.get("success", False) is not False or "data" in d
+        or (sys.argv[1], code, details.get("detailCode"), details.get("rejectedKind")) not in expected):
+    sys.exit(1)
+' "$rc" 2>&3) || admissible=0
+        diagnostic=${diagnostic:-code=parse_error}
         if [ "$LOGGING" = "1" ]; then
-            e2e_log_note "seed_line_${LINE_NO}_rejected: code=$err_code msg=$err_msg"
+            e2e_log_note "seed_line_${LINE_NO}_rejected: $diagnostic"
         else
-            echo "[line $LINE_NO rejected] code=$err_code msg=$err_msg" >&2
+            printf '[line %d rejected] %s\n' "$LINE_NO" "$diagnostic" >&2
+        fi
+        if [ "${CORPUS_TOLERATE_REJECT:-0}" = 1 ] && [ "$admissible" != 1 ]; then
+            printf 'unexpected remember failure at line %d (exit %d, %s)\n' "$LINE_NO" "$rc" "$diagnostic" >&2
+            exit 3
         fi
     fi
 done < "$CORPUS_FILE"
@@ -177,8 +199,12 @@ if [ "$SEEDED" -eq 0 ]; then
     echo "[corpus_seed] no memories seeded" >&2
     exit 3
 fi
+if [ "$((SEEDED + REJECTED))" -ne 15 ]; then
+    echo "[corpus_seed] incomplete or unexpected fixture, expected 15 records" >&2
+    exit 3
+fi
 if [ "$REJECTED" -gt 0 ] && [ "${CORPUS_TOLERATE_REJECT:-0}" != "1" ]; then
-    echo "[corpus_seed] some memories rejected; pass CORPUS_TOLERATE_REJECT=1 to ignore" >&2
+    echo "[corpus_seed] some memories rejected; CORPUS_TOLERATE_REJECT=1 permits tag or secret-policy rejections" >&2
     exit 3
 fi
 exit 0

@@ -279,6 +279,24 @@ args = sys.argv[1:]
 workspace = args[args.index("--workspace") + 1]
 mode = os.environ.get("FAKE_EE_MODE")
 content = "same" if mode == "duplicate" else args[-1]
+if content.startswith("Run cargo clippy"):
+    if mode == "crash":
+        sys.exit(139)
+    if mode == "malformed":
+        print("not a receipt")
+        sys.exit(7)
+    errors = {
+        "storage": (3, "storage", "", ""),
+        "mismatch": (3, "policy_denied", "policy_secret_detected_with_offsets", "content"),
+        "usage": (1, "usage", "argument_invalid", "argument"),
+        "tag": (1, "usage", "policy_tag_rejected_with_details", "tag"),
+        "secret": (7, "policy_denied", "policy_secret_detected_with_offsets", "content"),
+    }
+    if mode in errors:
+        rc, code, detail, kind = errors[mode]
+        error = dict(code=code, message="rejected", details=dict(detailCode=detail, rejectedKind=kind))
+        print(json.dumps(dict(schema="ee.error.v2", error=error)))
+        sys.exit(rc)
 memory = "mem_" + hashlib.sha256(content.encode()).hexdigest()[:26]
 data = dict(command=args[0], persisted=True, dry_run=mode == "dry-run",
             memory_id=memory, memoryId=memory,
@@ -371,7 +389,18 @@ PY
 
     // Partial policy rejection is tolerated by the epic drivers. A successful
     // process without a matching write receipt must still stop the driver.
-    for mode in ["dry-run", "foreign", "duplicate"] {
+    for mode in [
+        "dry-run",
+        "foreign",
+        "duplicate",
+        "storage",
+        "mismatch",
+        "usage",
+        "crash",
+        "malformed",
+        "tag",
+        "secret",
+    ] {
         let workspace = tempdir.path().join(mode);
         std::fs::create_dir(&workspace).map_err(|error| error.to_string())?;
         let log = workspace.join("corpus_seed.stderr.log");
@@ -384,10 +413,23 @@ PY
             .env_remove("EE_TEST_LOG_PATH")
             .output()
             .map_err(|error| error.to_string())?;
-        if output.status.code() != Some(3)
-            || !String::from_utf8_lossy(&output.stderr).contains("invalid remember receipt")
-        {
-            return Err(format!("expected rejection of {mode} receipt: {output:?}"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let valid = match mode {
+            "tag" | "secret" => {
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains("seeded=14  rejected=1  total=15")
+            }
+            "dry-run" | "foreign" | "duplicate" => {
+                output.status.code() == Some(3) && stderr.contains("invalid remember receipt")
+            }
+            _ => {
+                output.status.code() == Some(3)
+                    && stderr.contains("unexpected remember failure at line 2")
+            }
+        };
+        if !valid {
+            return Err(format!("unexpected handling of {mode} receipt: {output:?}"));
         }
         if std::fs::read_to_string(&failure_events).map_err(|error| error.to_string())?
             != failure_event_log
