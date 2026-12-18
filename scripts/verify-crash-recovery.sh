@@ -44,6 +44,9 @@ fi
 
 # The workspace under test, and a separate directory for the run outputs so
 # they are never part of the store digest.
+# A caller umask of 022 would create .ee with mode 0755. Doctor would
+# legitimately tighten it, adding a second repair to a guidance-only case.
+umask 077
 target="$(mktemp -d "${TMPDIR:-/tmp}/ee-doctor-crash.XXXXXX")"
 work="$(mktemp -d "${TMPDIR:-/tmp}/ee-doctor-crash-work.XXXXXX")"
 ee_isolate_data_dirs "$work" || exit 3
