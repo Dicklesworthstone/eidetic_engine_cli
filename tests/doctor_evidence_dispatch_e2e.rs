@@ -2,12 +2,12 @@
 //!
 //! Drives each of the four evidence-gated doctor findings (`beads_jsonl_drift`,
 //! `workspace_config_atomic_rewrite_needed`, `agent_coordination_stale_lease`,
-//! `snapshot_backup_owed`) through the installed `ee` binary on disposable
+//! `snapshot_backup_owed`) through Cargo's `ee` binary on disposable
 //! workspaces, plus authority/refusal controls and reversible interruption undo.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use ee::core::doctor_runtime::{Op, RunContext, default_blast_radius_roots, mutate};
 use ee::db::DbConnection;
@@ -17,21 +17,14 @@ use tempfile::TempDir;
 type TestResult<T = ()> = Result<T, String>;
 
 fn run_ee(workspace: &Path, home: &Path, args: &[&str]) -> Result<Output, String> {
-    let mut full_args = vec!["--workspace", workspace.to_str().unwrap_or(".")];
-    full_args.extend_from_slice(args);
-    Command::new(env!("CARGO_BIN_EXE_ee"))
-        .args(&full_args)
-        .env("HOME", home)
-        .env("XDG_DATA_HOME", home.join(".local/share"))
-        .env("XDG_CONFIG_HOME", home.join(".config"))
+    crate::isolated_ee::isolated_ee_command(home)?
+        .arg("--workspace")
+        .arg(workspace)
+        .args(args)
         .env("EE_NO_COLOR", "1")
-        .env("EE_EMBED_DOWNLOAD", "off")
-        .env_remove("EE_WORKSPACE")
-        .env_remove("EE_DATABASE_PATH")
-        .env_remove("EE_INDEX_DIR")
         .env_remove("EE_DOCTOR_BLAST_RADIUS")
         .output()
-        .map_err(|error| format!("run ee {}: {error}", full_args.join(" ")))
+        .map_err(|error| format!("run ee {}: {error}", args.join(" ")))
 }
 
 fn parse_stdout_json(output: &Output, label: &str) -> Result<Value, String> {
@@ -125,7 +118,9 @@ fn doctor_cli_dispatches_db_authoritative_beads_drift_as_non_mutating_guidance()
     create_beads_db(
         &db_path,
         &[
-            ("task-1", "open", "2026-01-01T00:00:00Z"),
+            // The export uses Z for this same instant. It must not count
+            // as an edit opposing the newer tombstone in the database.
+            ("task-1", "open", "2026-01-01T00:00:00+00:00"),
             ("task-2", "tombstone", "2026-01-02T00:00:00Z"),
             ("task-3", "open", "2026-01-03T00:00:00Z"),
         ],
@@ -215,6 +210,53 @@ fn doctor_cli_dispatches_db_authoritative_beads_drift_as_non_mutating_guidance()
         actions.contains("rewrite_jsonl rows=3") && actions.contains("br sync --flush-only"),
         "actions.jsonl must record actual row count and concrete next step: {actions}"
     );
+    Ok(())
+}
+
+#[test]
+fn doctor_cli_withholds_beads_export_for_conflicting_or_invalid_rows() -> TestResult {
+    let (_temp, ws, home) = init_disposable_workspace("beads-divergence")?;
+    let beads = ws.join(".beads");
+    fs::create_dir_all(&beads).map_err(|error| error.to_string())?;
+    create_beads_db(
+        &beads.join("beads.db"),
+        &[
+            ("a", "open", "2026-01-01T00:00:00+00:00"),
+            ("b", "tombstone", "2026-01-02T00:00:00+00:00"),
+        ],
+        false,
+        &[],
+        false,
+    )?;
+    let path = beads.join("issues.jsonl");
+    let deleted = r#"{"id":"b","status":"open","updated_at":"2026-01-01T00:00:00Z"}"#;
+    for row in [
+        // Earlier calendar date, but a later instant than the DB row.
+        r#"{"id":"a","status":"open","updated_at":"2025-12-31T20:00:00-05:00"}"#,
+        r#"{"id":"a","status":"open","updated_at":"!"}"#,
+        r#"{"id":"a","status":"closed","updated_at":"2026-01-01T00:00:00Z"}"#,
+        deleted,
+    ] {
+        let export = format!("{row}\n{deleted}\n");
+        fs::write(&path, &export).map_err(|error| error.to_string())?;
+        let out = run_ee(&ws, &home, &["doctor", "--fix-plan", "--json"])?;
+        assert!(out.status.success());
+        let plan = parse_stdout_json(&out, "ambiguous Beads update")?;
+        let step = plan["data"]["steps"]
+            .as_array()
+            .and_then(|steps| {
+                steps
+                    .iter()
+                    .find(|step| step["subsystem"] == "beads_tracker")
+            })
+            .ok_or_else(|| format!("missing Beads warning for {row}: {plan}"))?;
+        assert_eq!(step["fixMode"], "manual", "{plan}");
+        assert!(step["fixFinding"].is_null(), "{plan}");
+        assert_eq!(
+            fs::read_to_string(&path).map_err(|e| e.to_string())?,
+            export
+        );
+    }
     Ok(())
 }
 

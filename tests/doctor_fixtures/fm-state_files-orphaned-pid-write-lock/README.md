@@ -32,11 +32,8 @@ Per `bd-2oh15`, the fixture lifecycle is:
    entering even one 38 s stagnant-writer wait fails this regression. The fixture
    needs `python3` on `PATH`.
 
-The shell scripts intentionally NEVER invoke Cargo and NEVER
-delete files. Recovery, including the post-undo step, runs
-through the read-only `corrupt` -> `marker write` -> `doctor`
--> `undo` sequence so an operator can audit every intermediate
-state on disk.
+The fixture retains its evidence under the isolated workspace. The writer
+releases the lock when it exits. No repair or undo is needed.
 
 ## Wiring status
 
@@ -49,10 +46,8 @@ repaired, which is correct for an undamaged store.
 There is no per-FM fix: `ee doctor --fix --only <id>` is a usage error,
 because `--fix` declares a conflict with `--only`.
 `scripts/verify-undo.sh` runs this fixture with `EE_DOCTOR_FIXTURE_RUN_EE=1`
-when an `ee` binary is on `PATH`; its caller, the `ee doctor Safety Harness`
-stage of `scripts/verify.sh`, is not run by any CI workflow (bd-feftl).
+using the binary selected by the safety harness.
 `scripts/verify-idempotence.sh`, `scripts/verify-metamorphic.sh` and
 `scripts/verify-concurrency.sh` run every doctor call through `condition.sh`,
 which starts the holder, confirms the lock is held, and stops it afterwards. If the holder cannot take the lock, the run
-counts as `condition_not_applied`: never a pass, and the harness fails. Each of
-those harnesses adds about two held doctor runs (about 150 s each).
+counts as `condition_not_applied` and the harness fails.

@@ -56,7 +56,7 @@
       "id": "fm-state_files-jsonl-tombstone-drift",
       "severity": "P1",
       "subsystem": "state_files",
-      "label": "NOT-DETECTED",
+      "label": "GUIDANCE-ONLY",
       "spec": "docs/doctor/repair-specs/state_files.md"
     },
     {

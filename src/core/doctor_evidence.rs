@@ -5,6 +5,7 @@
 //! following symbolic links. Every evidence-gated dispatch revalidates its
 //! live workspace precondition before `doctor_runtime::mutate` runs.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read};
@@ -303,6 +304,14 @@ struct BeadsRowSummary {
     updated_at: String,
 }
 
+// br stores UTC as +00:00 in SQLite and emits Z in JSONL. Compare instants
+// while retaining the original text for the database fingerprint.
+fn beads_update_order(db: &str, jsonl: &str) -> Option<Ordering> {
+    let db = DateTime::parse_from_rfc3339(db).ok()?;
+    let jsonl = DateTime::parse_from_rfc3339(jsonl).ok()?;
+    Some(db.cmp(&jsonl))
+}
+
 #[derive(Clone, Debug)]
 enum BeadsInspection {
     Synchronized,
@@ -458,7 +467,16 @@ fn read_beads_jsonl_rows(
             .and_then(JsonValue::as_str)
             .unwrap_or("")
             .to_owned();
-        rows.insert(id.to_owned(), BeadsRowSummary { status, updated_at });
+        if rows
+            .insert(id.to_owned(), BeadsRowSummary { status, updated_at })
+            .is_some()
+        {
+            return Err(format!(
+                "{} line {} repeats an issue id",
+                jsonl_path.display(),
+                idx + 1
+            ));
+        }
     }
     Ok(rows)
 }
@@ -789,27 +807,17 @@ fn inspect_beads_tracker(workspace_root: &Path) -> Option<BeadsInspection> {
     for (id, jrow) in &jsonl_rows {
         match db_rows.get(id) {
             None => jsonl_only += 1,
-            Some(drow) if drow.status != jrow.status || drow.updated_at != jrow.updated_at => {
-                if !jrow.updated_at.is_empty()
-                    && !drow.updated_at.is_empty()
-                    && jrow.updated_at > drow.updated_at
-                {
-                    jsonl_newer_updates += 1;
-                } else if (!drow.updated_at.is_empty()
-                    && !jrow.updated_at.is_empty()
-                    && drow.updated_at > jrow.updated_at)
-                    || (drow.status == "tombstone"
-                        && jrow.status != "tombstone"
-                        && drow.updated_at >= jrow.updated_at)
-                    || ((dirty_ids.contains(id) || needs_flush)
-                        && drow.updated_at >= jrow.updated_at)
+            Some(drow) => match beads_update_order(&drow.updated_at, &jrow.updated_at) {
+                Some(Ordering::Less) => jsonl_newer_updates += 1,
+                Some(Ordering::Greater) => db_newer_updates += 1,
+                Some(Ordering::Equal) if drow.status == jrow.status => {}
+                Some(Ordering::Equal)
+                    if drow.status == "tombstone" || dirty_ids.contains(id) || needs_flush =>
                 {
                     db_newer_updates += 1;
-                } else {
-                    ambiguous_row_diffs += 1;
                 }
-            }
-            Some(_) => {}
+                Some(Ordering::Equal) | None => ambiguous_row_diffs += 1,
+            },
         }
     }
     for id in db_rows.keys() {
@@ -845,6 +853,21 @@ fn inspect_beads_tracker(workspace_root: &Path) -> Option<BeadsInspection> {
                 db_rows.len()
             ),
             repair: "br sync --import-only",
+        });
+    }
+
+    if ambiguous_row_diffs > 0 {
+        return Some(BeadsInspection::Drift {
+            authority: BeadsTrackerAuthority::Ambiguous,
+            expected_row_count: db_rows.len(),
+            jsonl_row_count: jsonl_rows.len(),
+            jsonl_blake3,
+            db_fingerprint,
+            drift_reason: format!("ambiguous_row_diffs:{ambiguous_row_diffs}"),
+            message: format!(
+                "Cannot establish update order for {ambiguous_row_diffs} Beads issue(s). Check timestamps and conflicting statuses before synchronizing."
+            ),
+            repair: "br doctor --json",
         });
     }
 
@@ -888,24 +911,6 @@ fn inspect_beads_tracker(workspace_root: &Path) -> Option<BeadsInspection> {
             } else {
                 "br sync --import-only"
             },
-        });
-    }
-
-    if ambiguous_row_diffs > 0 {
-        return Some(BeadsInspection::Drift {
-            authority: BeadsTrackerAuthority::Ambiguous,
-            expected_row_count: db_rows.len(),
-            jsonl_row_count: jsonl_rows.len(),
-            jsonl_blake3,
-            db_fingerprint,
-            drift_reason: format!("ambiguous_row_diffs:{ambiguous_row_diffs}"),
-            message: format!(
-                "Beads DB ({} rows) and JSONL ({} rows) disagree on {} issue(s) without an authoritative timestamp or flush marker; refusing to infer DB export safety.",
-                db_rows.len(),
-                jsonl_rows.len(),
-                ambiguous_row_diffs
-            ),
-            repair: "br doctor --json",
         });
     }
 
@@ -1869,6 +1874,34 @@ pub(crate) fn revalidate_fix_evidence(
                 });
             }
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Ordering, beads_update_order};
+
+    #[test]
+    fn beads_update_order_compares_instants_across_offsets_and_precision() {
+        let db = "2026-12-18T10:39:58.951755678+00:00";
+        for (export, expected) in [
+            ("2026-12-18T10:39:58.951755678Z", Ordering::Equal),
+            ("2026-12-18T05:39:58.951755678-05:00", Ordering::Equal),
+            ("2026-12-18T10:39:58Z", Ordering::Greater),
+            ("2026-12-18T05:39:58.951755679-05:00", Ordering::Less),
+        ] {
+            assert_eq!(beads_update_order(db, export), Some(expected));
+            assert_eq!(beads_update_order(export, db), Some(expected.reverse()));
+        }
+    }
+
+    #[test]
+    fn beads_update_order_requires_two_valid_timestamps() {
+        let valid = "2026-12-18T10:39:58Z";
+        for invalid in ["", "invalid", "2026-12-18T10:39:58"] {
+            assert_eq!(beads_update_order(valid, invalid), None);
+            assert_eq!(beads_update_order(invalid, valid), None);
         }
     }
 }

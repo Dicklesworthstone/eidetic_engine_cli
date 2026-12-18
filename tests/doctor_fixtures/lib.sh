@@ -517,6 +517,17 @@ doctor_fixture_healthy_store() {
     doctor_fixture_assert_health_report "$fm_id" "$base/doctor-healthy.json"
 }
 
+# A single advisory can record guidance while core health stays green.
+doctor_fixture_assert_advisory_receipt() {
+    local receipt="${1:?receipt required}" finding="${2:?finding required}" op="${3:?operation required}"
+    doctor_fixture_fix_receipt "$receipt" 0 || return 1
+    jq -e --arg finding "$finding" --arg op "$op" '
+        .data | .fixerResultCount == 1 and .actionCount == 1 and
+            (.fixerResults[0] | .findingCode == $finding and
+                .operation == $op and .outcome == "guidance_recorded")
+    ' "$receipt" >/dev/null
+}
+
 # A missing snapshot is healthy until there are visible links. For the stale
 # case publish the one-link snapshot before adding a second link.
 doctor_fixture_graph_source() {
@@ -585,11 +596,7 @@ doctor_fixture_assert_graph_guidance() {
         doctor_fixture_content_digest "$target" | cmp "$base/before.sha256" -
         if [ "$phase" = before ]; then
             "$ee_bin" doctor --workspace "$target" --fix --json > "$base/graph-fix.json"
-            doctor_fixture_fix_receipt "$base/graph-fix.json" 0
-            jq -e '.data | .fixerResultCount == 1 and .actionCount == 1 and
-                (.fixerResults[0] | .findingCode == "graph_snapshot_stale" and
-                    .operation == "run_graph_refresh" and .outcome == "guidance_recorded")
-            ' "$base/graph-fix.json" >/dev/null
+            doctor_fixture_assert_advisory_receipt "$base/graph-fix.json" graph_snapshot_stale run_graph_refresh
             doctor_fixture_content_digest "$target" | cmp "$base/before.sha256" -
         fi
     done

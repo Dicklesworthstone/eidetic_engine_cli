@@ -26,7 +26,7 @@ Labels, fields and the coverage rule are defined in
 - **Undo:** Not applicable: nothing is written. The tampered checksum is still present after `--fix`.
 - **Oracle:** `doctor_fixture_assert_guidance_only` for `database_migration_drift` / `database` EE-E702, plus: posture `blocked` before and after, every fixer result manual guidance and none `database_corrupted`, the `migration_drift` message still reported, an identical content digest around `--fix`, and the tampered checksum still stored.
 - **Negative control:** `doctor_fixture_healthy_store` asserts the undamaged store is healthy before the update.
-- **Pinned sha:** __PIN_DRIFT__
+- **Pinned sha:** `edeef7838` added the typed drift route and its guidance assertions.
 
 ## fm-schema_migrations-shard-fanout-catalog-hash-mismatch
 

@@ -4,8 +4,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tests/doctor_fixtures/lib.sh
 . "$SCRIPT_DIR/../lib.sh"
 
-# NOT-DETECTED, PINNED GAP (bd-2oh15 ruling c9986; FM-SF-02 declares
-# fix_beads_jsonl_drift, but no doctor check reaches it): a real br tracker in
+# GUIDANCE-ONLY (FM-SF-02). A real br tracker in
 # the workspace deletes an issue, so the database holds its tombstone, and the
 # export .beads/issues.jsonl is then replaced by the export taken BEFORE the
 # delete. The export has lost the tombstone and carries the deleted issue as

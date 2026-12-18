@@ -9,37 +9,15 @@
 
 ## Round-trip contract
 
-Per `bd-2oh15`, the fixture lifecycle is:
+1. `corrupt.sh` creates a private two-issue tracker with `br`, tombstones one
+   issue and verifies the synchronized export. It then restores the earlier
+   export and requires a hash or sync warning from `br doctor`.
+2. `assert.sh` uses `sqlite3 -readonly` and jq to confirm that the same issue
+   is deleted in SQLite and live in JSONL. Both files still contain two rows.
+   The untouched issue may use different spellings of UTC in the two stores.
+3. `ee doctor --full` must report advisory `EE-E210` with healthy core checks
+   before and after `--fix`. The only action records guidance to export
+   the authoritative database. Both files must remain byte-identical.
 
-1. `corrupt.sh` builds an isolated corrupt workspace at
-   `$EE_DOCTOR_FIXTURE_TARGET` and writes the marker
-   `.ee/doctor-fixtures/fm-state_files-jsonl-tombstone-drift.json`, plus a baseline
-   `.fixture_baseline/before.sha256`.
-2. `assert.sh` requires `EE_DOCTOR_FIXTURE_RUN_EE=1` and a binary in
-   `EE_DOCTOR_FIXTURE_BINARY` (it exits 2 without them). Its independent
-   witness is read-only: `sqlite3 -readonly` reads the deleted issue as a
-   `tombstone` in `.beads/beads.db` while `.beads/issues.jsonl` still carries
-   it as live. It then runs `doctor_fixture_assert_pinned_gap` in `lib.sh`:
-   `ee doctor` must report the workspace healthy, an unscoped
-   `ee doctor --fix` must take 0 actions, and the export must be
-   byte-identical afterwards. No undo step runs because nothing is written.
-   `corrupt.sh` needs `br` and `sqlite3` on `PATH`.
-
-The shell scripts intentionally NEVER invoke Cargo and NEVER
-delete files. Recovery, including the post-undo step, runs
-through the read-only `corrupt` -> `marker write` -> `doctor`
--> `undo` sequence so an operator can audit every intermediate
-state on disk.
-
-## Wiring status
-
-Label: **NOT-DETECTED** (pinned gap; NOT coverage; repair spec and
-`manifest.json`). Doctor reports this damage as healthy, so `ee doctor --fix`
-dispatches nothing for it, although `fix_beads_jsonl_drift` (FM-SF-02) exists.
-A passing run means the gap is still there; when a detector lands the fixture
-goes red on purpose and is relabelled.
-There is no per-FM fix: `ee doctor --fix --only <id>` is a usage error,
-because `--fix` declares a conflict with `--only`.
-`scripts/verify-undo.sh` runs this fixture with `EE_DOCTOR_FIXTURE_RUN_EE=1`
-when an `ee` binary is on `PATH`; its caller, the `ee doctor Safety Harness`
-stage of `scripts/verify.sh`, is not run by any CI workflow (bd-feftl).
+This GUIDANCE-ONLY fixture runs under the [safety harness](../README.md)
+with `EE_DOCTOR_FIXTURE_RUN_EE=1`. It requires `br`, `sqlite3` and jq.

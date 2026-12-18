@@ -526,6 +526,7 @@ fn doctor_fixtures_labels_match_what_the_scripts_do() {
             "GUIDANCE-ONLY" => assert!(
                 assert.contains("doctor_fixture_assert_report_only ")
                     || assert.contains("doctor_fixture_assert_graph_guidance ")
+                    || assert.contains("doctor_fixture_assert_advisory_receipt ")
                     || assert.contains("doctor_fixture_assert_guidance_only "),
                 "{id}: GUIDANCE-ONLY needs a report-only or guidance assertion"
             ),

@@ -19,8 +19,8 @@ Labels, fields and the coverage rule are defined in
 ## fm-agent_coordination-mcp-agent-mail-file-reservation-conflict
 
 - **Label:** NOT-DETECTED (pinned gap; NOT coverage; bd-2oh15 ruling c9986)
-- **Severity:** P1. Scored P1 as `pop-agent_mail_snapshot-stale_exclusive_lease`, a row added after the blind inventory (bd-2oh15 c9985/c9986), because no doctor check reads Agent Mail reservations.
-- **Detector:** None. `src/core/doctor_fixers.rs` declares the family as FM-AC-01 (`fix_agent_coordination_stale_lease`, finding `agent_coordination_stale_lease`: quarantine the reservation marker), but no doctor check reads the Agent Mail snapshot, so it is never dispatched.
+- **Severity:** P1. Scored P1 as `pop-agent_mail_snapshot-stale_exclusive_lease`, added after the blind inventory (bd-2oh15 c9985/c9986).
+- **Detector:** None for the snapshot. `maybe_check_agent_coordination` in `src/core/doctor_evidence.rs` checks individual reservation markers. An eligible expired marker in `.ee/file_reservations/` can trigger `EE-E509`. The snapshot used here is a separate input to workspace hygiene.
 - **Real trigger:** A git checkout with one committed file, `src/leased.rs`, that is then modified, and a workspace snapshot `.ee/agent-mail-snapshot.json`: a declared `ee.agent_mail.snapshot.v1` (six ordered source commands, index-matched statuses, `project_key` bound to the canonical workspace path, no degradation, and the `health_level` `green` / `durability_state` `ok` that the strict validator requires after successful health probes). It lists an EXCLUSIVE reservation on `src/leased.rs` held by another agent, with `expires_ts` `2026-01-01T00:00:00Z`, long past. `ee workspace hygiene` accepts the snapshot and classifies the lease `expired_reservation_ignored`. The fixture needs `git` on `PATH`.
 - **Repair:** None. Doctor finds nothing, so `--fix` dispatches nothing.
 - **Undo:** Not applicable. The snapshot is unchanged by `--fix`.

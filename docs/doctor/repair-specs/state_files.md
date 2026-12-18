@@ -90,27 +90,27 @@ Labels, fields and the coverage rule are defined in
 
 ## fm-state_files-jsonl-tombstone-drift
 
-- **Label:** NOT-DETECTED (pinned gap; NOT coverage; bd-2oh15 ruling c9986)
-- **Severity:** P1. Scored P1 as `pop-beads_jsonl-tombstone_drift`, a row added after the blind inventory (bd-2oh15 c9985/c9986), because doctor has no JSONL export check.
-- **Detector:** None. `src/core/doctor_fixers.rs` declares the family as FM-SF-02 (`fix_beads_jsonl_drift`, finding `beads_jsonl_drift`: rewrite the export from the database), but no doctor check produces that finding, so it is never dispatched.
+- **Label:** GUIDANCE-ONLY
+- **Severity:** P1. Scored P1 as `pop-beads_jsonl-tombstone_drift`, added after the blind inventory (bd-2oh15 c9985/c9986).
+- **Detector:** `beads_tracker` reports advisory `EE-E210` in the full report when the export lags behind an authoritative database. `inspect_beads_tracker` compares RFC 3339 instants, so UTC offsets and fractional precision can differ on the unchanged row.
 - **Real trigger:** A real `br` tracker in the workspace (`br init`, two issues, `br sync --flush-only`). One issue is deleted with `br delete` and flushed, so the database and the export both hold its tombstone. The export is then MOVED into `.fixture_baseline/` and replaced by the export taken before the delete: it has lost the tombstone and carries the deleted issue as live, which an import would resurrect. `br doctor --json` reports the tracker degraded (`ok: false`). The fixture needs `br` and `sqlite3` on `PATH`.
-- **Repair:** None. Doctor finds nothing, so `--fix` dispatches nothing.
-- **Undo:** Not applicable. The export is unchanged by `--fix`.
-- **Oracle:** `doctor_fixture_assert_pinned_gap` on `.beads/issues.jsonl`: doctor healthy with an empty `actionable`, `--fix` reports 0 actions, and the export bytes are unchanged. The witness is read-only: `sqlite3 -readonly` reads the deleted issue's status as `tombstone` in `.beads/beads.db` while the export carries the same id with another status.
+- **Repair:** `--fix` records `beads_jsonl_drift` guidance for `rewrite_jsonl` and exits 0. Only the operator can run the suggested `br sync --flush-only`. Uncertain authority withholds this suggestion.
+- **Undo:** No change to undo. Both tracker files retain their original bytes.
+- **Oracle:** `sqlite3 -readonly` finds the tombstone in the database and jq finds the live issue in the export. Require `EE-E210` before and after guidance, matching row counts of two, database authority and one `guidance_recorded` receipt.
 - **Negative control:** Run one selected `br` in a private home. Before replacing the export, require the tombstone in both stores and a healthy `br doctor` result. Afterwards require a hash or sync warning. An unrelated PATH warning cannot establish drift.
-- **Pinned sha:** 25a9d7f8d, measured on its stamped release build on an RCH worker with `br` 0.6.0 (corrupt 0, assert 0: "pinned gap confirmed"; the restored-tombstone control failed with "witness lost"). `br doctor` reported `ok: false` with `base_jsonl`, `db.export_hash_cache` and `sync.metadata` on the drifted tracker.
+- **Pinned sha:** `3a266f579` falsely reported two-way divergence on a real tracker with equivalent `Z` and `+00:00` timestamps. The regression checks run against the revision under test.
 
 ## fm-state_files-orphaned-pid-write-lock
 
 - **Label:** GUIDANCE-ONLY (was PINNED-DEFECT bd-ixxzq until the bd-ixxzq classifier fix; re-scoped to the live holder by the bd-2oh15 rulings c9984/c9986)
 - **Severity:** P1. Scored P1 as `pop-ee_db-locked`.
-- **Detector:** An orphan as named self-heals: the kernel releases a flock when its process dies, so there is no orphaned state to detect. What remains is a LIVE writer that holds `.ee/ee.write.lock` and makes no progress. The `database` check waits out the flock gate (38 s without progress, `src/db/mod.rs`) and reports `EE-E201` (locked), and `search_index` reports `EE-E300`, posture `blocked`. The route comes from `DbError::is_write_lock_contention`, which reads the error's own structure. History: before bd-ixxzq this was `EE-E202` with the corrupted-store plan. The first fix (29168c8d8) keyed on message prefixes, missed the wrapped message, and reported `EE-E207` (unavailable).
-- **Real trigger:** A healthy store, and a holder (`.fixture_baseline/hold-write-lock.py`) that takes an exclusive `flock(2)` on the existing write lock (opened for reading, so no byte changes) and then does nothing. `assert.sh` and `condition.sh` run the holder only while they measure and stop it before they return, so no process outlives the fixture. The fixture needs `python3` on `PATH`. One held `ee doctor` run takes about 150 s.
+- **Detector:** On Unix `check_database_write_lock` probes the existing lock without waiting. A live writer produces `database` error `EE-E201` and posture `blocked`. If the probe itself fails, Doctor reports `EE-E207`. Leaving the file behind after the last holder exits does not keep it locked.
+- **Real trigger:** On a healthy store, `.fixture_baseline/hold-write-lock.py` takes an exclusive `flock(2)` on the existing write lock. Both `assert.sh` and `condition.sh` stop the holder before returning. The fixture requires `python3`. The initial probe and the combined fix and follow-up must each finish in under 30 seconds.
 - **Repair:** Guidance only. `--fix` exits 6 `completed_partial` with `database_locked` / `manual` / `guidance_recorded`: wait for the active writer, leave the lock file, database and sidecars in place, and rerun doctor. Nothing is repaired, which is correct: the store is not damaged.
 - **Undo:** Not applicable. Guidance writes nothing outside doctor's run records.
 - **Oracle:** `assert.sh`: the witness (a second non-blocking exclusive flock is refused while the holder lives); doctor `blocked` with `database` `EE-E201` and the lock message; `doctor_fixture_assert_guidance_only` for `database_locked` / `database` `EE-E201`, with no `database_corrupted` or `database_unavailable` result; then, with the holder stopped, doctor healthy and the content digest unchanged. That last step shows the store was never damaged.
 - **Negative control:** With no holder the lock probe reads `free` and doctor is healthy (`corrupt.sh`).
-- **Pinned sha:** __PIN_LOCK__
+- **Pinned sha:** `a314af3b0` added the nonblocking diagnosis and the elapsed-time checks.
 
 ## fm-state_files-permissions-too-permissive
 

@@ -79,8 +79,9 @@ carries `added_after_inventory`, which says why it was added.
   lane policy) are OUT-OF-SCOPE. `fm-state_files-jsonl-tombstone-drift` (the
   FM-SF-02 family), `fm-agent_coordination-mcp-agent-mail-file-reservation-conflict`
   (FM-AC-01), `fm-state_files-workspace-ambiguous-multiple-candidates` and
-  `fm-workspace_config-nested-ee-markers` are doctor-owned, and their
-  NOT-DETECTED fixtures are built. Their four scored rows were added AFTER the
+  `fm-workspace_config-nested-ee-markers` are doctor-owned. The tombstone
+  case now verifies guidance. The other three still pin detection gaps.
+  Their four scored rows were added AFTER the
   blind inventory, scored by the same rubric, and each carries an
   `added_after_inventory` field saying so. The independence argument above does
   not cover those four rows.

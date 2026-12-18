@@ -23,4 +23,31 @@ if [ "$db_status" != tombstone ] || ! jq -es --arg id "$gone" \
         "$FM" "$db_status" "$gone" >&2
     exit 1
 fi
-doctor_fixture_assert_pinned_gap "$FM" ".beads/issues.jsonl"
+
+# Both sides have two rows. Only the tombstone is newer. A different UTC
+# spelling on the untouched issue must not suggest two-way divergence.
+ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
+db_before="$(doctor_fixture_sha256 "$target/.beads/beads.db")"
+for phase in before after; do
+    report="$base/tracker-$phase.json"
+    "$ee_bin" doctor --workspace "$target" --full --json > "$report"
+    jq -es '
+        length == 1 and (.[0] | .schema == "ee.response.v2" and .success == true and
+            (has("error") | not) and .data.command == "doctor" and .data.healthy == true and
+            any(.data.checks[]; .name == "beads_tracker" and .tier == "advisory" and
+                .severity == "warning" and .errorCode == "EE-E210" and
+                .repair == "br sync --flush-only"))
+    ' "$report" >/dev/null
+    cmp "$target/.beads/issues.jsonl" "$base/issues.before-delete.jsonl"
+    test "$db_before" = "$(doctor_fixture_sha256 "$target/.beads/beads.db")"
+    if [ "$phase" = before ]; then
+        "$ee_bin" doctor --workspace "$target" --fix --json > "$base/tracker-fix.json"
+        doctor_fixture_assert_advisory_receipt "$base/tracker-fix.json" beads_jsonl_drift rewrite_jsonl
+        jq -e '.data.fixerResults[0].evidence |
+            .kind == "beads_jsonl_drift" and .authority == "database_authoritative" and
+            .expectedRowCount == 2 and .jsonlRowCount == 2
+        ' "$base/tracker-fix.json" >/dev/null
+        cmp "$target/.beads/issues.jsonl" "$base/issues.before-delete.jsonl"
+        test "$db_before" = "$(doctor_fixture_sha256 "$target/.beads/beads.db")"
+    fi
+done
