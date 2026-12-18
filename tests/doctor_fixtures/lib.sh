@@ -340,19 +340,19 @@ doctor_fixture_assert() {
 
     if [ "${EE_DOCTOR_FIXTURE_RUN_EE:-0}" = "1" ]; then
         local ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
-        # ee's CLI surface (bd-3boan): --fix and --undo <RUN_ID> are flags, not
-        # subcommands. The --fix flag declares `conflicts_with --only`, so we
-        # invoke --fix on its own and pass --only on the read-only diagnose
-        # call. That selector is currently advisory in the CLI; it does not
-        # establish per-FM detector coverage. Assert the reported core health.
+        # The fixture ID is not a doctor check selector. Verify the full
+        # core health report so a repair cannot hide a second broken check.
         "$ee_bin" doctor --workspace "$target" --fix --json > "$target/.fixture_baseline/doctor-fix.json"
-        "$ee_bin" doctor --workspace "$target" --only "$fm_id" --json > "$target/.fixture_baseline/doctor-after.json"
+        "$ee_bin" doctor --workspace "$target" --json > "$target/.fixture_baseline/doctor-after.json"
         doctor_fixture_assert_health_report "$fm_id" "$target/.fixture_baseline/doctor-after.json"
         local run_id
-        run_id="$(jq -r '.runId // .data.runId // empty' "$target/.fixture_baseline/doctor-fix.json")"
-        if [ -z "$run_id" ]; then
-            printf 'fixture assert: could not extract runId from fix output\n' >&2
-            cat "$target/.fixture_baseline/doctor-fix.json" >&2
+        if ! run_id="$(jq -esr '
+            select(length == 1) | .[0] |
+            select(.schema == "ee.response.v2" and .success == true and (has("error") | not) and
+                   .data.schema == "ee.doctor.fix_summary.v1" and .data.status == "completed_ok") |
+            .data.runId | select(type == "string" and length > 0)
+        ' "$target/.fixture_baseline/doctor-fix.json")"; then
+            printf 'fixture assert: missing completed fix receipt for %s\n' "$fm_id" >&2
             return 1
         fi
         "$ee_bin" doctor --workspace "$target" --undo "$run_id" --json > "$target/.fixture_baseline/doctor-undo.json"

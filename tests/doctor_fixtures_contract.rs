@@ -592,6 +592,59 @@ fn doctor_fixtures_detect_malformed_index_page_without_repairing_the_store() {
 }
 
 #[cfg(unix)]
+#[test]
+fn doctor_fixtures_repair_stale_index_and_undo_twice() {
+    run_cli_fixture("fm-search_indexes-index_stale");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_crash_retry_rejects_an_unrelated_configuration_failure()
+-> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::var_os("PATH").ok_or("missing test tool path")?;
+    for (invalid_radius, expected_exit) in [(false, 0), (true, 1)] {
+        let scratch = tempfile::tempdir()?;
+        let root = scratch.path().canonicalize()?;
+        let parent = root.join("parent");
+        fs::create_dir(&parent)?;
+        let mut command = std::process::Command::new("bash");
+        command
+            .arg(repo_root().join("scripts/verify-crash-recovery.sh"))
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", &path)
+            .env("TMPDIR", &root)
+            .env("EE_E2E_TMPDIR", &root)
+            .env("HOME", &parent)
+            .env("EE_DATABASE_PATH", parent.join("live.db"))
+            .env("EE_DOCTOR_FIXTURE_BINARY", env!("CARGO_BIN_EXE_ee"));
+        if invalid_radius {
+            // This produces exit 2, also used for doctor_concurrency_lost.
+            command.env("EE_DOCTOR_BLAST_RADIUS", "relative-path");
+        }
+        let output = command.output()?;
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(expected_exit), "{log}");
+        assert!(fs::read_dir(&parent)?.next().is_none());
+        if invalid_radius {
+            let mut retries = Vec::new();
+            for entry in fs::read_dir(&root)? {
+                let retry = entry?.path().join("run2.json");
+                if retry.is_file() {
+                    retries.push(retry);
+                }
+            }
+            let [retry] = retries.as_slice() else {
+                return Err("expected exactly one retry response".into());
+            };
+            let response: Value = serde_json::from_slice(&fs::read(retry)?)?;
+            assert_eq!(response["error"]["code"], "doctor_blast_radius_env_invalid");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn run_cli_fixture(id: &str) {
     let fixture = fixture_root().join(id);
     let scratch = tempfile::tempdir().expect("fixture scratch");
@@ -606,6 +659,9 @@ fn run_cli_fixture(id: &str) {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").expect("test tool path"))
             .env("TMPDIR", &root)
+            .env("HOME", &root)
+            // The damage and repair must select the same offline embedder.
+            .env("EE_EMBED_DOWNLOAD", "off")
             .env("EE_DOCTOR_FIXTURE_TARGET", root.join("workspace"))
             .env("EE_DOCTOR_FIXTURE_BINARY", env!("CARGO_BIN_EXE_ee"))
             .env("EE_DOCTOR_FIXTURE_RUN_EE", "1")
