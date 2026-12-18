@@ -18,6 +18,9 @@ use ee::db::{
 };
 use serde_json::Value as JsonValue;
 
+#[cfg(unix)]
+#[path = "support/isolated_ee.rs"]
+mod isolated_ee;
 #[path = "support/test_tracing.rs"]
 mod test_tracing;
 
@@ -51,6 +54,67 @@ fn trace_backup_restore_roundtrip(phase: &'static str, elapsed_ms: u64, degraded
 
 fn ee_bin() -> &'static str {
     env!(concat!("CARGO_BIN_", "EXE_ee"))
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_derived_replays_only_private_workspace_files() -> TestResult {
+    let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let root = scratch.path().canonicalize().map_err(|e| e.to_string())?;
+    let log = root.join("backup.jsonl");
+    let output = Command::new("bash")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .arg("scripts/e2e_overhaul/backup_derived.sh")
+        .env_clear()
+        .envs(isolated_ee::driver_environment())
+        .env("HOME", &root)
+        .env("TMPDIR", &root)
+        .env("EE_E2E_TMPDIR", &root)
+        .env("EE_TEST_LOG_PATH", &log)
+        .env("EE_BINARY", ee_bin())
+        .env("EE_EMBED_DOWNLOAD", "off")
+        .env("EE_E2E_INIT_TIMEOUT_SECONDS", "180")
+        .env("EE_E2E_KEEP_WORKSPACE", "1")
+        .env("EE_E2E_KEEP_ARTIFACTS", "1")
+        .output()
+        .map_err(|e| format!("start derived backup test: {e}"))?;
+    let events = fs::read_to_string(&log).map_err(|e| {
+        format!(
+            "read backup events: {e}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })?;
+    let events = events
+        .lines()
+        .map(serde_json::from_str::<JsonValue>)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("parse backup event: {e}"))?;
+    let mut passed = std::collections::BTreeSet::new();
+    let mut failed = Vec::new();
+    for event in &events {
+        let label = event.pointer("/fields/label").and_then(JsonValue::as_str);
+        match event.get("kind").and_then(JsonValue::as_str) {
+            Some("assert_ok") => {
+                passed.insert(label.ok_or("missing backup assertion label")?);
+            }
+            Some("assert_fail") => failed.push(label.unwrap_or("unnamed assertion")),
+            _ => {}
+        }
+    }
+    if !output.status.success()
+        || !failed.is_empty()
+        || !passed.contains("backup_derived_replay_verified")
+        || !passed.contains("backup_derived_redaction_omits_raw_files")
+        || !passed.contains("backup_derived_manifest_deterministic_normalized")
+    {
+        return Err(format!(
+            "derived backup {} failed assertions {failed:?}, log under {}\n{}",
+            output.status,
+            scratch.keep().display(),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(())
 }
 
 fn run_ee_raw(args: &[&str]) -> Result<(JsonValue, Vec<u8>), String> {

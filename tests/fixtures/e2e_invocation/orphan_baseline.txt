@@ -125,7 +125,6 @@ e2e_mesh_emergency_disable.sh
 # THIS LIST MAY ONLY SHRINK — the stale arm above fails if any of these becomes
 # wired and the line is left behind.
 e2e_overhaul/artifact_relocation.sh
-e2e_overhaul/backup_derived.sh
 e2e_overhaul/bayes_posteriors.sh
 e2e_overhaul/cass_subprocess_supervision.sh
 e2e_overhaul/completion_audit_multi_agent.sh
