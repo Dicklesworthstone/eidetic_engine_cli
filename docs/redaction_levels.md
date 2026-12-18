@@ -124,10 +124,22 @@ both `src/config/env_registry.rs` and `docs/env_vars.md` in the same change.
 
 ### CLI examples
 
-Keep any backup containing `derived/shards/*.db` private. In version 0.20.1,
-`--include-derived` could copy raw shard databases at every redaction level.
-[Recreate the backup](architecture/shard-fanout.md#backup-and-restore) from
-the source workspace without that option before sharing.
+Keep existing backups with `derived/shards/*.db`, `derived/index/`, or
+`derived/lab/episode_files/` private. In version 0.20.1, `--include-derived`
+could copy raw files at every redaction level, including unrelated files
+from the shared home lab directory. Create a fresh redacted backup from the
+source workspace without that option and review it before sharing.
+
+For private replay, use `ee backup create --include-derived --redaction none`.
+Current builds include frozen captures with valid names and episode hashes
+and raw index metadata only from the selected store. Redacted backups omit
+these files. Durable task episodes follow the database export policy.
+Use `--include-graph-cache=false` to exclude graph caches independently.
+
+When verifying an older backup, `backup_private_companion_skipped` identifies
+raw files that restore will leave out. The files remain in the source archive
+and must still pass integrity checks. See [shard backup and restore](architecture/shard-fanout.md#backup-and-restore)
+for the separate rules on raw database copies.
 
 Use explicit levels when the artifact will cross an agent or workspace
 boundary, or when a verifier needs to prove that a surface honors the canonical
