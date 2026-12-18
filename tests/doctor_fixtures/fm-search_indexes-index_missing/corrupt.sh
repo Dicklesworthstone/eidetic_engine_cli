@@ -8,18 +8,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # index existed. Refuse reuse rather than overwriting somebody else's state.
 target="$(doctor_fixture_target)"
 ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
-if [ -L "$target" ]; then
-    printf 'index_missing fixture refuses a symlink target: %s\n' "$target" >&2
-    exit 2
-fi
-mkdir -p "$target"
-existing="$(find "$target" -mindepth 1 -maxdepth 1 -print -quit)"
-if [ -n "$existing" ]; then
-    printf 'index_missing fixture requires an empty target: %s\n' "$target" >&2
-    exit 2
-fi
 command -v "$ee_bin" >/dev/null
-mkdir -p "$target/.fixture_baseline"
+doctor_fixture_prepare_target "$target"
 "$ee_bin" --workspace "$target" init --skip-boilerplate --json \
     > "$target/.fixture_baseline/init.json"
 # The explicit anchors make memory_anchors / memory_anchor_index non-empty, so a
@@ -39,8 +29,7 @@ doctor_fixture_assert_health_report "fm-search_indexes-index_missing" \
 
 # Provision the real persistent coordination lock through a healthy no-op run,
 # before taking the corruption baseline. The repair must not unlink that inode
-# on undo; include it in the existing full-workspace byte/path digest instead
-# of weakening that digest to ignore coordination files.
+# on undo. The shared assertion checks its marker separately from store bytes.
 "$ee_bin" doctor --workspace "$target" --fix --json \
     > "$target/.fixture_baseline/doctor-initialize-lock.json"
 jq -e '.schema == "ee.response.v2" and .success == true and .data.actionCount == 0' \

@@ -4,7 +4,6 @@ umask 077
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tests/doctor_fixtures/lib.sh
 . "$SCRIPT_DIR/../lib.sh"
-. "$SCRIPT_DIR/../../../scripts/lib/e2e_tmproot.sh"
 
 # Compare Doctor and the migration preview on the same copy before and
 # after one edit. The routing warning alone cannot establish content drift.
@@ -15,7 +14,6 @@ ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
 command -v "$ee_bin" >/dev/null
 doctor_fixture_prepare_target "$target"
 base="$target/.fixture_baseline"
-ee_isolate_data_dirs "$base"
 export EE_SHARD_FANOUT_ENABLED=0
 doctor_fixture_healthy_store "$FM" "$target" "$ee_bin"
 "$ee_bin" maintenance wal-checkpoint --workspace "$target" --mode truncate --json > "$base/checkpoint.json"

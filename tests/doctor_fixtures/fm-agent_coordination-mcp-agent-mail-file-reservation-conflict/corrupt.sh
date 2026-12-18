@@ -12,8 +12,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # coordination overlay classifies that lease as expired; doctor reads nothing.
 FM="fm-agent_coordination-mcp-agent-mail-file-reservation-conflict"
 target="$(doctor_fixture_target)"
-ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
-command -v "$ee_bin" >/dev/null
+doctor_fixture_pin_binary
+ee_bin="$EE_DOCTOR_FIXTURE_BINARY"
 command -v git >/dev/null
 export EE_EMBED_DOWNLOAD="${EE_EMBED_DOWNLOAD:-off}"
 doctor_fixture_prepare_target "$target"

@@ -4,7 +4,6 @@ umask 077
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tests/doctor_fixtures/lib.sh
 . "$SCRIPT_DIR/../lib.sh"
-. "$SCRIPT_DIR/../../../scripts/lib/e2e_tmproot.sh"
 
 # Preserve the entire healthy image. No live WAL frames may mask the damage.
 FM="fm-state_files-sqlite-integrity-page-malformed"
@@ -14,7 +13,6 @@ command -v "$ee_bin" >/dev/null
 command -v python3 >/dev/null
 doctor_fixture_prepare_target "$target"
 base="$target/.fixture_baseline"
-ee_isolate_data_dirs "$base"
 export EE_DATABASE_PATH="$base/ee.db.original"
 doctor_fixture_healthy_store "$FM" "$target" "$ee_bin"
 "$ee_bin" maintenance wal-checkpoint --workspace "$target" --database "$EE_DATABASE_PATH" \

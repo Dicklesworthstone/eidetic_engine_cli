@@ -4,7 +4,6 @@ umask 077
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tests/doctor_fixtures/lib.sh
 . "$SCRIPT_DIR/../lib.sh"
-. "$SCRIPT_DIR/../../../scripts/lib/e2e_tmproot.sh"
 FM="fm-schema_migrations-shard-fanout-catalog-hash-mismatch"
 trap 'printf "%s assertion failed at line %s\n" "$FM" "$LINENO" >&2' ERR
 if [ "${EE_DOCTOR_FIXTURE_RUN_EE:-0}" != "1" ]; then
@@ -15,7 +14,7 @@ target="$(doctor_fixture_target)"
 ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
 base="$target/.fixture_baseline"
 test -f "$(doctor_fixture_marker_dir "$target")/$FM.json"
-ee_isolate_data_dirs "$base"
+doctor_fixture_isolate "$target"
 # shellcheck disable=SC1091
 . "$base/env.sh"
 shard="$target/$(cat "$base/shard-path")"

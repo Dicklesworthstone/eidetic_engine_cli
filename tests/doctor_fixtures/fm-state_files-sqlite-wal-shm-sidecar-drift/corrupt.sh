@@ -6,7 +6,6 @@ umask 077
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tests/doctor_fixtures/lib.sh
 . "$SCRIPT_DIR/../lib.sh"
-. "$SCRIPT_DIR/../../../scripts/lib/e2e_tmproot.sh"
 
 FM="fm-state_files-sqlite-wal-shm-sidecar-drift"
 trap 'printf "%s setup failed at line %s\n" "$FM" "$LINENO" >&2' ERR
@@ -14,7 +13,6 @@ target="$(doctor_fixture_target)"
 ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
 doctor_fixture_prepare_target "$target"
 base="$target/.fixture_baseline"
-ee_isolate_data_dirs "$base"
 export EE_EMBED_DOWNLOAD=off
 
 # Build both generations under the same workspace identity. Keep the healthy

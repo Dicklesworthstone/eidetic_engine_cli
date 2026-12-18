@@ -13,8 +13,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # workspace content, so the damage is in the target's own bytes.
 FM="fm-workspace_config-nested-ee-markers"
 target="$(doctor_fixture_target)"
-ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
-command -v "$ee_bin" >/dev/null
+doctor_fixture_pin_binary
+ee_bin="$EE_DOCTOR_FIXTURE_BINARY"
 export EE_EMBED_DOWNLOAD="${EE_EMBED_DOWNLOAD:-off}"
 unset EE_WORKSPACE
 doctor_fixture_prepare_target "$target"

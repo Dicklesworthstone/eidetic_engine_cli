@@ -9,7 +9,9 @@ if [ "${EE_DOCTOR_FIXTURE_RUN_EE:-0}" != "1" ]; then
     exit 2
 fi
 target="$(doctor_fixture_target)"
-ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
+doctor_fixture_isolate "$target"
+doctor_fixture_pin_binary
+ee_bin="$EE_DOCTOR_FIXTURE_BINARY"
 base="$target/.fixture_baseline"
 test -f "$(doctor_fixture_marker_dir "$target")/$FM.json"
 unset EE_WORKSPACE
@@ -26,6 +28,6 @@ if ! jq -e '[.data.diagnostics[]?.code] == ["workspace_nested_markers"]' \
 fi
 # doctor runs on the OUTER workspace, from inside the nested one: the most
 # favourable position for it to notice the nesting.
-cd "$child"
+cd "$child" || exit 2
 doctor_fixture_assert_pinned_gap "$FM" "-"
 test -d "$child/.ee"

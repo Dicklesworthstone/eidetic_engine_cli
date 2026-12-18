@@ -4,14 +4,12 @@ umask 077
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tests/doctor_fixtures/lib.sh
 . "$SCRIPT_DIR/../lib.sh"
-# shellcheck source=scripts/lib/e2e_tmproot.sh
-. "$SCRIPT_DIR/../../../scripts/lib/e2e_tmproot.sh"
 
 FM=fm-state_files-missing-database-with-wal
 [ "${EE_DOCTOR_FIXTURE_RUN_EE:-0}" = 1 ] || exit 2
 target="$(doctor_fixture_target)"
+doctor_fixture_isolate "$target"
 base="$target/.fixture_baseline"
-ee_isolate_data_dirs "$base"
 db="$target/.ee/ee.db"
 check_orphan() {
     test ! -e "$db" && test ! -L "$db" || return 1

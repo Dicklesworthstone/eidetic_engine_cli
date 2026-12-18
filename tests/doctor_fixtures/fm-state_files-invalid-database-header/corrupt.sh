@@ -4,14 +4,11 @@ umask 077
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tests/doctor_fixtures/lib.sh
 . "$SCRIPT_DIR/../lib.sh"
-# shellcheck source=scripts/lib/e2e_tmproot.sh
-. "$SCRIPT_DIR/../../../scripts/lib/e2e_tmproot.sh"
 
 FM=fm-state_files-invalid-database-header
-target="$(ee_storage_root "$(doctor_fixture_target)")"
+target="$(doctor_fixture_target)"
 doctor_fixture_prepare_target "$target"
 base="$target/.fixture_baseline"
-ee_isolate_data_dirs "$base"
 doctor_fixture_seed_image "$FM" "$target"
 python3 -BI - "$base/seed.db" "$target/.ee/ee.db" <<'PY'
 import shutil

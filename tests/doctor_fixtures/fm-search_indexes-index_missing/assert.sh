@@ -11,8 +11,9 @@ fi
 # Repair is now derived-only: no SQLite job, model-registry or anchor writes.
 # Require real post-fix health and the existing byte/path exact undo baseline;
 # a guidance-only receipt, a no-op repair, or source drift must fail this test.
-doctor_fixture_assert "fm-search_indexes-index_missing" "P1" "search_indexes"
 target="$(doctor_fixture_target)"
+doctor_fixture_isolate "$target"
+doctor_fixture_assert "fm-search_indexes-index_missing" "P1" "search_indexes"
 ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
 fix="$target/.fixture_baseline/doctor-fix.json"
 undo="$target/.fixture_baseline/doctor-undo.json"

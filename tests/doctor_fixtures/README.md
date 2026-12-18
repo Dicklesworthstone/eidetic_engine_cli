@@ -33,6 +33,12 @@ Run an individual fixture with a native binary in a fresh, isolated workspace.
 )
 ```
 
+Standalone setup requires an empty target. Setup, assertions and conditions
+use the target's `.fixture_baseline` for private home and XDG directories.
+They clear inherited database, workspace, index, Git and CASS paths before
+applying any deliberate fixture overrides. Use a fresh target for each case
+and keep it in place between setup and assertions.
+
 The WAL example requires the real binary and checks that Doctor preserves
 disputed state. A guidance-only result has no repair to undo. The safety
 harness sets the same flag and binary for `scripts/verify-undo.sh`.

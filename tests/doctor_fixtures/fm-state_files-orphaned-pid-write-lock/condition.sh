@@ -11,6 +11,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # before returning, so no process outlives the run.
 FM="fm-state_files-orphaned-pid-write-lock"
 target="$(doctor_fixture_target)"
+doctor_fixture_isolate "$target"
 base="$target/.fixture_baseline"
 lock="$target/.ee/ee.write.lock"
 not_applied() {

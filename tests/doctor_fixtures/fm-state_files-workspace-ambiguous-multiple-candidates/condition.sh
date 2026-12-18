@@ -10,7 +10,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # assert.sh uses, then run the command from inside the target.
 FM="fm-state_files-workspace-ambiguous-multiple-candidates"
 target="$(doctor_fixture_target)"
-ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
+doctor_fixture_isolate "$target"
 base="$target/.fixture_baseline"
 not_applied() {
     printf 'condition: %s not applied: %s\n' "$FM" "$1" >&2
@@ -19,8 +19,9 @@ not_applied() {
 [ -f "$base/env.sh" ] || not_applied "no $base/env.sh"
 . "$base/env.sh"
 [ -d "${EE_WORKSPACE:-}/.ee" ] || not_applied "EE_WORKSPACE is not an initialized workspace"
-cd "$target"
-"$ee_bin" --workspace "$target" --json workspace resolve > "$base/condition-resolve.json" 2>/dev/null ||
+doctor_fixture_pin_binary || not_applied "missing fixture binary"
+cd "$target" || not_applied "cannot enter workspace"
+"$EE_DOCTOR_FIXTURE_BINARY" --workspace "$target" --json workspace resolve > "$base/condition-resolve.json" 2>/dev/null ||
     not_applied "workspace resolve failed"
 jq -e '[.data.diagnostics[]?.code] == ["workspace_explicit_environment_conflict"]' \
     "$base/condition-resolve.json" >/dev/null ||

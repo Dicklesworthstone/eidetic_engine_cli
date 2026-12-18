@@ -4,7 +4,6 @@ umask 077
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tests/doctor_fixtures/lib.sh
 . "$SCRIPT_DIR/../lib.sh"
-. "$SCRIPT_DIR/../../../scripts/lib/e2e_tmproot.sh"
 
 FM="fm-state_files-sqlite-wal-shm-sidecar-drift"
 trap 'printf "%s assertion failed at line %s\n" "$FM" "$LINENO" >&2' ERR
@@ -16,7 +15,7 @@ if [ "${EE_DOCTOR_FIXTURE_RUN_EE:-0}" != 1 ]; then
     exit 2
 fi
 test -f "$(doctor_fixture_marker_dir "$target")/$FM.json"
-ee_isolate_data_dirs "$base"
+doctor_fixture_isolate "$target"
 export EE_EMBED_DOWNLOAD=off
 
 assert_conflict() {

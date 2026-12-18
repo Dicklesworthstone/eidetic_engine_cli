@@ -4,11 +4,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tests/doctor_fixtures/lib.sh
 . "$SCRIPT_DIR/../lib.sh"
 
-# NOT-DETECTED, PINNED GAP (bd-2oh15 survey c9983; measured on a stamped
-# 02524267e build): a valid workspace config.toml that search accepts is MOVED
-# into the baseline and replaced by syntactically invalid TOML (an unclosed
-# table header and a key without a value). search then fails with a
-# configuration error, while doctor swallows the parse error and reports ok.
+# Preserve a known-good config, then make search fail on malformed TOML.
+# assert.sh checks that Doctor detects, quarantines and restores this file.
 FM="fm-workspace_config-config-toml-malformed"
 target="$(doctor_fixture_target)"
 ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"

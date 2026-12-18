@@ -5,6 +5,7 @@ set -euo pipefail
 
 # Use the same pressure response as the fixture's --full witness.
 target="$(doctor_fixture_target)"
+doctor_fixture_isolate "$target"
 fakebin="$target/.fixture_baseline/fakebin"
 export PATH="$fakebin:$PATH"
 if [ ! -x "$fakebin/rch" ] || [ "$(command -v rch)" != "$fakebin/rch" ]; then

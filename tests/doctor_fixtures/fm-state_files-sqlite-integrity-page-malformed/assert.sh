@@ -4,8 +4,6 @@ umask 077
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tests/doctor_fixtures/lib.sh
 . "$SCRIPT_DIR/../lib.sh"
-# shellcheck source=scripts/lib/e2e_tmproot.sh
-. "$SCRIPT_DIR/../../../scripts/lib/e2e_tmproot.sh"
 FM="fm-state_files-sqlite-integrity-page-malformed"
 if [ "${EE_DOCTOR_FIXTURE_RUN_EE:-0}" != "1" ]; then
     printf '%s assertion requires EE_DOCTOR_FIXTURE_RUN_EE=1; marker-only checks are insufficient\n' "$FM" >&2
@@ -16,7 +14,7 @@ ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
 base="$target/.fixture_baseline"
 test -f "$(doctor_fixture_marker_dir "$target")/$FM.json"
 
-ee_isolate_data_dirs "$base"
+doctor_fixture_isolate "$target"
 page="$(cat "$base/page.txt")"
 doctor_fixture_verify_damaged_page "$target/.ee/ee.db" "$page" > "$base/integrity-assert.txt"
 doctor_fixture_content_digest "$target" > "$base/guidance-before-fix.sha256"

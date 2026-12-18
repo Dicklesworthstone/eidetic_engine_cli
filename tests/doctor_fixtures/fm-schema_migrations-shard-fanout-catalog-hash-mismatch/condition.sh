@@ -10,6 +10,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # damage. Apply it and check that the shard it names is still there.
 FM="fm-schema_migrations-shard-fanout-catalog-hash-mismatch"
 target="$(doctor_fixture_target)"
+doctor_fixture_isolate "$target"
 base="$target/.fixture_baseline"
 not_applied() {
     printf 'condition: %s not applied: %s\n' "$FM" "$1" >&2

@@ -3,14 +3,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tests/doctor_fixtures/lib.sh
 . "$SCRIPT_DIR/../lib.sh"
-# shellcheck source=scripts/lib/e2e_tmproot.sh
-. "$SCRIPT_DIR/../../../scripts/lib/e2e_tmproot.sh"
 umask 077
 FM=fm-cass_integration-cass_unavailable-contract-mismatch
-target="$(ee_storage_root "$(doctor_fixture_target)")"
+target="$(doctor_fixture_target)"
 doctor_fixture_prepare_target "$target"
 base="$target/.fixture_baseline"
-ee_isolate_data_dirs "$base"
 ee_bin="$(command -v "${EE_DOCTOR_FIXTURE_BINARY:-ee}")"
 doctor_fixture_healthy_store "$FM" "$target" "$ee_bin"
 

@@ -43,6 +43,10 @@ def doctor_double():
         return exit_code
     if phase == "--fix":
         (workspace / ".ee/config.toml").write_bytes(REPAIRED)
+        marker = scenario.get("doctor_lock", "ee.doctor.persistent_lock.v1\n")
+        if marker is not None:
+            with (workspace / ".ee/.doctor.lock").open("xb") as lock:
+                lock.write(marker.encode())
         if scenario.get("extra_file"):
             (workspace / "unexpected-file").write_bytes(b"not restored\n")
         if scenario.get("excluded_noise"):
@@ -219,6 +223,33 @@ class AssertionContract(unittest.TestCase):
     def test_write_lock_epoch_advance_is_accepted(self):
         self.scenario["write_lock"] = "00000000000000000007\n"
         self.assert_outcome(False)
+
+    def test_maximum_write_lock_epoch_is_accepted(self):
+        self.scenario["write_lock"] = "18446744073709551615\n"
+        self.assert_outcome(False)
+
+    def test_overflowing_write_lock_epoch_is_rejected(self):
+        self.scenario["write_lock"] = "18446744073709551616\n"
+        self.assert_outcome(True, "missing or unreadable")
+
+    def test_nul_terminated_write_lock_is_rejected(self):
+        self.scenario["write_lock"] = "00000000000000000007\0"
+        self.assert_outcome(True, "missing or unreadable")
+
+    def test_completed_repair_must_leave_the_doctor_lock(self):
+        self.scenario["doctor_lock"] = None
+        self.assert_outcome(True, "missing or unsafe .doctor.lock")
+
+    def test_doctor_lock_marker_must_match_exactly(self):
+        self.scenario["doctor_lock"] = "ee.doctor.persistent_lock.v1\nextra\n"
+        self.assert_outcome(True, ".doctor.lock does not match")
+
+    def test_linked_doctor_lock_cannot_supply_the_marker(self):
+        external = self.root / "external-marker"
+        external.write_bytes(b"ee.doctor.persistent_lock.v1\n")
+        (self.workspace / ".ee/.doctor.lock").symlink_to(external)
+        self.scenario["doctor_lock"] = None
+        self.assert_outcome(True, "missing or unsafe .doctor.lock")
 
     def test_write_lock_epoch_regression_is_rejected(self):
         self.scenario["write_lock"] = "00000000000000000003\n"
@@ -922,6 +953,113 @@ class CrashRecoveryContract(unittest.TestCase):
     def test_runtime_io_crash_still_fails(self):
         body = {"schema": "ee.error.v2", "error": {"code": "doctor_runtime_io"}}
         self.assert_rejected_retry(body, 3)
+
+
+class StandaloneIsolationContract(unittest.TestCase):
+    """Observe the first child of each standalone entry point, before any recovery."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(
+            prefix="standalone-", dir=os.environ.get("EE_DOCTOR_ASSERTION_TEST_ROOT"))).resolve()
+        self.target = self.root / "worker's workspace"
+        self.base = self.target / ".fixture_baseline"
+        self.outside = self.root / "unrelated"
+        self.outside.mkdir()
+        self.probe = self.root / "first-child"
+        self.probe.write_text(
+            '#!/usr/bin/env bash\n'
+            'printf "%s\\n" "$HOME" "$USERPROFILE" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" '
+            '"$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$EE_EMBED_DOWNLOAD" '
+            '"${EE_CASS_BINARY:-}" > "$CONTROL/observed"\n'
+            'for name in EE_DATABASE_PATH EE_WORKSPACE EE_INDEX_DIR EE_SHARDS_DIR '
+            'GIT_INDEX_FILE CASS_DATA_DIR; do\n'
+            '    if [ -n "${!name}" ]; then exit 45; fi\n'
+            'done\nexit 46\n')
+        self.probe.chmod(0o700)
+        self.env = dict(PATH=os.environ["PATH"], CONTROL=str(self.root),
+                        HOME=str(self.outside), XDG_CONFIG_HOME=str(self.outside),
+                        EE_DOCTOR_FIXTURE_TARGET=self.target.name,
+                        EE_DOCTOR_FIXTURE_BINARY=str(self.probe), EE_DOCTOR_FIXTURE_RUN_EE="1",
+                        EE_EMBED_DOWNLOAD="on")
+        for name in ("EE_DATABASE_PATH", "EE_WORKSPACE", "EE_INDEX_DIR", "EE_SHARDS_DIR",
+                     "GIT_INDEX_FILE", "CASS_DATA_DIR", "EE_CASS_BINARY"):
+            self.env[name] = str(self.outside / name)
+
+    def run_entry(self, fixture, entry, *args):
+        return subprocess.run(["bash", str(HERE / fixture / entry), *args], cwd=self.root,
+                              env=self.env, capture_output=True, text=True, timeout=60, check=False)
+
+    def check_child(self, result, cass=""):
+        self.assertEqual(result.returncode, 46, result.stderr)
+        self.assertEqual((self.root / "observed").read_text().splitlines(), [
+            str(self.base / "home"), str(self.base / "home"),
+            *(str(self.base / "xdg" / name) for name in ("data", "config", "cache", "state", "run")),
+            "off", cass])
+        self.assertEqual(list(self.outside.iterdir()), [])
+
+    def test_setup_isolates_before_init(self):
+        self.check_child(self.run_entry(FM, "corrupt.sh"))
+
+    def test_missing_index_uses_the_same_setup(self):
+        self.check_child(self.run_entry("fm-search_indexes-index_missing", "corrupt.sh"))
+
+    def test_assertion_isolates_before_diagnosis(self):
+        fixture = "fm-state_files-empty-or-truncated-database"
+        self.base.mkdir(parents=True)
+        markers = self.target / ".ee/doctor-fixtures"
+        markers.mkdir(parents=True)
+        (markers / f"{fixture}.json").write_text("{}")
+        self.check_child(self.run_entry(fixture, "assert.sh"))
+
+    def test_condition_restores_only_its_deliberate_override(self):
+        self.base.mkdir(parents=True)
+        selected = self.base / "not-cass"
+        selected.write_text("#!/bin/sh\nexit 1\n")
+        selected.chmod(0o700)
+        result = self.run_entry("fm-cass_integration-cass_unavailable-contract-mismatch",
+                                "condition.sh", str(self.probe))
+        self.check_child(result, str(selected))
+
+    def test_linked_parent_and_multiline_target_refused_before_creation(self):
+        alias = self.root / "alias"
+        alias.symlink_to(self.outside)
+        for target in ("alias/nested", "unrelated/nested\n", "unrelated/../another"):
+            with self.subTest(target=target):
+                self.env["EE_DOCTOR_FIXTURE_TARGET"] = target
+                result = self.run_entry(FM, "corrupt.sh")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertFalse((self.root / "observed").exists())
+                self.assertEqual(list(self.outside.iterdir()), [])
+                self.assertFalse((self.root / "another").exists())
+
+    def test_nonempty_target_is_refused_before_isolation(self):
+        self.target.mkdir()
+        keep = self.target / ".occupied"
+        keep.write_text("retain")
+        result = self.run_entry(FM, "corrupt.sh")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(list(self.target.iterdir()), [keep])
+        self.assertEqual(keep.read_text(), "retain")
+        self.assertFalse((self.root / "observed").exists())
+
+    def test_assertion_refuses_linked_baseline_before_writing_reports(self):
+        self.target.mkdir()
+        self.base.symlink_to(self.outside)
+        result = self.run_entry(FM, "assert.sh")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(list(self.outside.iterdir()), [])
+        self.assertFalse((self.root / "observed").exists())
+
+    def test_nested_witness_keeps_selected_binary_after_cd(self):
+        fixture = "fm-workspace_config-nested-ee-markers"
+        self.base.mkdir(parents=True)
+        (self.base / "child-path").write_text("nested/child\n")
+        (self.target / "nested/child").mkdir(parents=True)
+        markers = self.target / ".ee/doctor-fixtures"
+        markers.mkdir(parents=True)
+        (markers / f"{fixture}.json").write_text("{}")
+        self.env["EE_DOCTOR_FIXTURE_BINARY"] = "./first-child"
+        self.check_child(self.run_entry(fixture, "assert.sh"))
 
 
 class ConditionContract(unittest.TestCase):

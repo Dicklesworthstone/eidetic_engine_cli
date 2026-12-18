@@ -1,16 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# The individual setup, assertion and condition scripts also run directly.
+# Use the same path checks and private storage as their suite drivers.
+# shellcheck source=scripts/lib/e2e_tmproot.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../../scripts/lib/e2e_tmproot.sh"
+
+# A witness may change directory or narrow PATH before running the selected
+# binary. Pin it while relative names still refer to the caller's directory.
+doctor_fixture_pin_binary() {
+    local selected
+    selected="$(type -P -- "${1:-${EE_DOCTOR_FIXTURE_BINARY:-ee}}")" || return 3
+    if [[ "$selected" != /* ]]; then selected="$PWD/$selected"; fi
+    [ -f "$selected" ] && [ -x "$selected" ] || return 3
+    export EE_DOCTOR_FIXTURE_BINARY="$selected"
+}
+
 # The counting scripts source ee_binary_resolution.sh first. Use its checked
 # temp root for both child processes and retained evidence. Never reuse a
 # per-fixture workspace, even when a caller supplies the parent directory.
 doctor_fixture_start_suite() {
     local src="${1:?fixture source required}" path
-    # Conditions can change PATH or cwd. Resolve the selected executable
-    # before that happens, including for any witness run by condition.sh.
-    EE_BIN="$(command -v "$EE_BIN")" || return 3
-    if [[ "$EE_BIN" != /* ]]; then EE_BIN="$PWD/$EE_BIN"; fi
-    export EE_DOCTOR_FIXTURE_BINARY="$EE_BIN"
+    doctor_fixture_pin_binary "$EE_BIN" || return 3
+    EE_BIN="$EE_DOCTOR_FIXTURE_BINARY"
     local -a ids=()
     for path in "$src"/fm-*; do
         [ -d "$path" ] || { printf 'Expected a fixture directory at %s\n' "$path" >&2; return 1; }
@@ -39,12 +51,32 @@ doctor_fixture_start_suite() {
 }
 
 doctor_fixture_target() {
-    if [ -n "${EE_DOCTOR_FIXTURE_TARGET:-}" ]; then
-        printf '%s\n' "$EE_DOCTOR_FIXTURE_TARGET"
-        return 0
+    local target
+    if [ -z "${EE_DOCTOR_FIXTURE_TARGET:-}" ]; then
+        printf 'EE_DOCTOR_FIXTURE_TARGET is required\n' >&2
+        return 2
     fi
-    printf 'EE_DOCTOR_FIXTURE_TARGET is required\n' >&2
-    return 2
+    target="$(ee_storage_root "$EE_DOCTOR_FIXTURE_TARGET")" || return 2
+    if [ -L "$target/.fixture_baseline" ] || [ -L "$target/.ee" ] ||
+       [ -L "$target/.ee/doctor-fixtures" ]; then
+        printf 'fixture refuses linked metadata under %s\n' "$target" >&2
+        return 2
+    fi
+    printf '%s\n' "$target"
+}
+
+# Run in the entry script's shell. Exports made inside $(doctor_fixture_target)
+# would disappear before the first CLI call. Apply deliberate faults afterwards.
+doctor_fixture_isolate() {
+    local target="${1:?target required}"
+    if [ ! -d "$target/.fixture_baseline" ]; then
+        printf 'missing fixture baseline under %s\n' "$target" >&2
+        return "$DOCTOR_FIXTURE_CONDITION_NOT_APPLIED"
+    fi
+    umask 077
+    export EE_DOCTOR_FIXTURE_TARGET="$target"
+    unset EE_SHARD_FANOUT_ENABLED
+    ee_isolate_data_dirs "$target/.fixture_baseline"
 }
 
 doctor_fixture_marker_dir() {
@@ -143,11 +175,14 @@ doctor_fixture_write_lock_epoch() {
     local lock="${1:?lock path required}"
     [ -f "$lock" ] && [ ! -L "$lock" ] || return 1
     [ "$(wc -c < "$lock" | tr -d ' ')" = "21" ] || return 1
-    local digits
-    digits="$(head -c 20 "$lock")"
+    local digits LC_ALL=C
+    # read requires a newline. Command substitution would silently drop a
+    # trailing NUL and accept an epoch the storage layer cannot decode.
+    IFS= read -r digits < "$lock" || return 1
     [[ "$digits" =~ ^[0-9]{20}$ ]] || return 1
-    # The 21st byte must be the newline (command substitution strips it).
-    [ -z "$(tail -c 1 "$lock")" ] || return 1
+    # Fixed-width byte ordering avoids the shell's signed arithmetic limit.
+    # shellcheck disable=SC2071
+    [[ "$digits" > "18446744073709551615" ]] && return 1
     printf '%s\n' "$digits"
 }
 
@@ -172,7 +207,7 @@ doctor_fixture_assert_write_lock_monotonic() {
     local fm_id="${1:?fm id required}"
     local target="${2:?target required}"
     local lock="$target/.ee/ee.write.lock"
-    local before after
+    local before after LC_ALL=C
     before="$(cat "$target/.fixture_baseline/write-lock.before")"
     if [ "$before" = "absent" ]; then
         if [ -e "$lock" ] || [ -L "$lock" ]; then
@@ -214,17 +249,8 @@ doctor_fixture_assert_write_lock_monotonic() {
 # contract change and the fixture is the right place to notice it.
 DOCTOR_LOCK_EXPECTED_MARKER='ee.doctor.persistent_lock.v1'
 
-# Record whether the lock existed BEFORE the fix, mirroring
-# doctor_fixture_record_write_lock. The baseline is what makes the assertion
-# below able to distinguish "doctor never created a lock" from "undo removed
-# one", and those must not be conflated:
-#
-#   absent -> absent   doctor created none. PASS. This is the shape the
-#                      assertion_contract.py scenarios produce, because their
-#                      fake `ee` never takes a real lock.
-#   absent -> present  the normal real-fixture path. PASS, marker required.
-#   present -> absent  undo unlinked a persistent lock. FAIL.
-#   present -> present PASS, marker required.
+# Retain the original presence for diagnostics. Every successful repair and
+# undo must leave the persistent marker, even when the first fix created it.
 doctor_fixture_record_doctor_lock() {
     local target="${1:?target required}"
     local lock="$target/.ee/.doctor.lock"
@@ -239,23 +265,13 @@ doctor_fixture_assert_doctor_lock_persistent() {
     local fm_id="${1:?fm id required}"
     local target="${2:?target required}"
     local lock="$target/.ee/.doctor.lock"
-    local before="absent"
-    # A missing baseline means doctor_fixture_corrupt predates this check;
-    # treat it as `absent` rather than failing, so an old fixture tree does not
-    # red on the bookkeeping instead of on doctor's behaviour.
-    if [ -f "$target/.fixture_baseline/doctor-lock.before" ]; then
-        before="$(cat "$target/.fixture_baseline/doctor-lock.before")"
+    if [ -L "$lock" ] || [ ! -f "$lock" ]; then
+        printf 'fixture assert: missing or unsafe .doctor.lock after undo for %s (see %s)\n' \
+            "$fm_id" "$target/.fixture_baseline/doctor-lock.before" >&2
+        return 1
     fi
-    if [ ! -f "$lock" ]; then
-        if [ "$before" = "present" ]; then
-            printf 'fixture assert: .doctor.lock existed at the baseline but is absent after undo for %s; doctor_runtime:3643 forbids teardown unlinking it\n' \
-                "$fm_id" >&2
-            return 1
-        fi
-        return 0
-    fi
-    if ! grep -qF "$DOCTOR_LOCK_EXPECTED_MARKER" "$lock"; then
-        printf 'fixture assert: .doctor.lock does not carry %s after undo for %s; undo overwrote a persistent lock\n' \
+    if ! printf '%s\n' "$DOCTOR_LOCK_EXPECTED_MARKER" | cmp -s - "$lock"; then
+        printf 'fixture assert: .doctor.lock does not match %s after undo for %s\n' \
             "$DOCTOR_LOCK_EXPECTED_MARKER" "$fm_id" >&2
         return 1
     fi
@@ -423,6 +439,7 @@ doctor_fixture_assert() {
     test -f "$marker_dir/$fm_id.json"
 
     if [ "${EE_DOCTOR_FIXTURE_RUN_EE:-0}" = "1" ]; then
+        doctor_fixture_isolate "$target"
         local ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
         # The fixture ID is not a doctor check selector. Verify the full
         # core health report so a repair cannot hide a second broken check.
@@ -487,17 +504,17 @@ doctor_fixture_assert() {
 
 # Refuse a symlink or non-empty target rather than touching somebody's state.
 doctor_fixture_prepare_target() {
-    local target="${1:?target required}"
-    if [ -L "$target" ]; then
-        printf 'fixture refuses a symlink target: %s\n' "$target" >&2
-        return 2
-    fi
-    mkdir -p "$target"
-    if [ -n "$(find "$target" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+    local target existing
+    target="$(ee_storage_root "${1:?target required}")" || return 2
+    umask 077
+    mkdir -p "$target" || return 2
+    existing="$(find "$target" -mindepth 1 -maxdepth 1 -print -quit)" || return 2
+    if [ -n "$existing" ]; then
         printf 'fixture requires an empty target: %s\n' "$target" >&2
         return 2
     fi
-    mkdir -p "$target/.fixture_baseline"
+    mkdir "$target/.fixture_baseline" || return 2
+    doctor_fixture_isolate "$target"
 }
 
 # A real store with one source memory and a populated index, asserted healthy
@@ -533,10 +550,9 @@ doctor_fixture_assert_advisory_receipt() {
 doctor_fixture_graph_source() {
     local fm_id="${1:?fm id required}" state="${2:?snapshot state required}"
     local ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}" target base first next n
-    target="$(ee_storage_root "$(doctor_fixture_target)")"
+    target="$(doctor_fixture_target)"
     doctor_fixture_prepare_target "$target"
     base="$target/.fixture_baseline"
-    ee_isolate_data_dirs "$base"
     doctor_fixture_healthy_store "$fm_id" "$target" "$ee_bin"
     first="$(jq -er '.data.memoryId' "$base/remember.json")"
     "$ee_bin" doctor --workspace "$target" --full --json > "$base/empty.json"
@@ -573,7 +589,7 @@ doctor_fixture_assert_graph_guidance() {
     local ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}" target base expected phase
     target="$(doctor_fixture_target)"
     base="$target/.fixture_baseline"
-    ee_isolate_data_dirs "$base"
+    doctor_fixture_isolate "$target"
     test -f "$(doctor_fixture_marker_dir "$target")/$fm_id.json"
     case "$state" in
         not_found) expected="1|0|0" ;;

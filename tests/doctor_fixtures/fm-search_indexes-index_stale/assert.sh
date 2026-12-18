@@ -9,6 +9,7 @@ if [ "${EE_DOCTOR_FIXTURE_RUN_EE:-0}" != "1" ]; then
     exit 2
 fi
 target="$(doctor_fixture_target)"
+doctor_fixture_isolate "$target"
 ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
 base="$target/.fixture_baseline"
 test -f "$(doctor_fixture_marker_dir "$target")/$FM.json"

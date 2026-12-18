@@ -4,14 +4,11 @@ umask 077
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tests/doctor_fixtures/lib.sh
 . "$SCRIPT_DIR/../lib.sh"
-# shellcheck source=scripts/lib/e2e_tmproot.sh
-. "$SCRIPT_DIR/../../../scripts/lib/e2e_tmproot.sh"
 
 FM=fm-state_files-missing-database-with-wal
-target="$(ee_storage_root "$(doctor_fixture_target)")"
+target="$(doctor_fixture_target)"
 doctor_fixture_prepare_target "$target"
 base="$target/.fixture_baseline"
-ee_isolate_data_dirs "$base"
 ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
 
 # In the same workspace, verify the advice before any sign of a prior store.

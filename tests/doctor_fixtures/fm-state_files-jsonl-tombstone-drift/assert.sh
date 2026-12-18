@@ -9,6 +9,7 @@ if [ "${EE_DOCTOR_FIXTURE_RUN_EE:-0}" != "1" ]; then
     exit 2
 fi
 target="$(doctor_fixture_target)"
+doctor_fixture_isolate "$target"
 base="$target/.fixture_baseline"
 test -f "$(doctor_fixture_marker_dir "$target")/$FM.json"
 gone="$(cat "$base/tombstoned-id")"

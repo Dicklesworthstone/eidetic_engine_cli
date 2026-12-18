@@ -8,11 +8,12 @@ if [ "${EE_DOCTOR_FIXTURE_RUN_EE:-0}" != "1" ]; then
     printf '%s assertion requires EE_DOCTOR_FIXTURE_RUN_EE=1; marker-only checks are insufficient\n' "$FM" >&2
     exit 2
 fi
+target="$(doctor_fixture_target)"
+doctor_fixture_isolate "$target"
 
 # REPAIR round trip: --fix rebuilds, doctor is healthy, undo restores the exact
 # corrupted baseline (so EE-E301 returns), and a second undo is a no-op.
 doctor_fixture_assert "$FM" "P1" "search_indexes"
-target="$(doctor_fixture_target)"
 ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
 base="$target/.fixture_baseline"
 jq -es '
