@@ -79,22 +79,25 @@ doctor_fixture_content_digest() {
 #
 # Keeping both means the cheap aggregate stays the assertion while the manifest
 # makes a failure self-explaining.
-doctor_fixture_content_manifest() {
+doctor_fixture_content_manifest() (
     local target="${1:?target required}"
-    find "$target" -type f \
-        -not -path '*/.doctor/*' \
-        -not -path '*/.fixture_baseline/*' \
-        -not -path '*/.ee/doctor-fixtures/*' \
-        -not -path '*/.ee/ee.db-shm' \
-        -not -path '*/.ee/ee.db-fsqlite-ns-use' \
-        -not -path '*/.ee/ee.db-fsqlite-ns-gate' \
-        -not -path '*/.ee/ee.write.lock' \
-        -not -path '*/.ee/.doctor.lock' \
-        -not -name '.assert.stdout' \
-        -not -name '.assert.stderr' \
+    # An ancestor named .doctor or .fixture_baseline must never hide the
+    # entire store. Only workspace-owned metadata has these exclusions.
+    CDPATH='' cd -- "$target" || exit 1
+    find . -type f \
+        -not -path './.doctor/*' \
+        -not -path './.fixture_baseline/*' \
+        -not -path './.ee/doctor-fixtures/*' \
+        -not -path './.ee/ee.db-shm' \
+        -not -path './.ee/ee.db-fsqlite-ns-use' \
+        -not -path './.ee/ee.db-fsqlite-ns-gate' \
+        -not -path './.ee/ee.write.lock' \
+        -not -path './.ee/.doctor.lock' \
+        -not -path './.assert.stdout' \
+        -not -path './.assert.stderr' \
         -not -name '._*' \
         -exec shasum -a 256 -- {} + | LC_ALL=C sort
-}
+)
 
 # Print the flock-gate epoch stored in an ee.write.lock file, or fail. Format
 # (src/db/mod.rs read_flock_gate_epoch): exactly 21 bytes, 20 ASCII digits,

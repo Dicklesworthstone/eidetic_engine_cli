@@ -30,6 +30,8 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=scripts/lib/ee_binary_resolution.sh
 # shellcheck disable=SC1091
 source "$REPO_ROOT/scripts/lib/ee_binary_resolution.sh"
+TMPDIR="$(e2e_temp_root)" || exit 3
+export TMPDIR
 EE_BIN="$(ee_resolve_fixture_binary verify-crash-recovery)"
 
 if ! command -v "$EE_BIN" >/dev/null 2>&1; then
@@ -47,8 +49,8 @@ fi
 # A caller umask of 022 would create .ee with mode 0755. Doctor would
 # legitimately tighten it, adding a second repair to a guidance-only case.
 umask 077
-target="$(mktemp -d "${TMPDIR:-/tmp}/ee-doctor-crash.XXXXXX")"
-work="$(mktemp -d "${TMPDIR:-/tmp}/ee-doctor-crash-work.XXXXXX")"
+target="$(mktemp -d "$TMPDIR/ee-doctor-crash.XXXXXX")"
+work="$(mktemp -d "$TMPDIR/ee-doctor-crash-work.XXXXXX")"
 ee_isolate_data_dirs "$work" || exit 3
 mkdir -p "$target/.ee"
 echo "verify-crash-recovery: workspace=$target outputs=$work" >&2
@@ -56,14 +58,17 @@ echo "verify-crash-recovery: workspace=$target outputs=$work" >&2
 # Store bytes: every regular file except doctor's own run directory and
 # coordination files (.doctor/, .doctor.lock, ee.write.lock) and the transient
 # ee.db-shm.
-store_digest() {
-    find "$1" -type f \
-        -not -path '*/.doctor/*' \
-        -not -name '.doctor.lock' \
-        -not -name 'ee.write.lock' \
-        -not -name 'ee.db-shm' \
+# Match exclusions relative to the workspace. A scratch parent named
+# .doctor would otherwise exclude the entire store from both digests.
+store_digest() (
+    CDPATH='' cd -- "$1" || exit 1
+    find . -type f \
+        -not -path './.doctor/*' \
+        -not -path './.ee/.doctor.lock' \
+        -not -path './.ee/ee.write.lock' \
+        -not -path './.ee/ee.db-shm' \
         -exec shasum -a 256 -- {} + | LC_ALL=C sort | shasum -a 256
-}
+)
 
 # Startup can take longer than the entire repair. Observe this child's
 # private run directory, then check both its wait status and the state left

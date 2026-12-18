@@ -85,7 +85,8 @@ class AssertionContract(unittest.TestCase):
         if evidence_root:
             Path(evidence_root).mkdir(parents=True, exist_ok=True)
         self.root = Path(tempfile.mkdtemp(prefix=self._testMethodName + "-", dir=evidence_root))
-        self.workspace = self.root / "workspace"
+        # Parent names matching exclusions cannot make both manifests empty.
+        self.workspace = self.root / ".fixture_baseline" / "workspace"
         (self.workspace / ".ee").mkdir(parents=True)
         (self.workspace / ".ee/config.toml").write_bytes(CORRUPT)
         # Real bytes and awkward filenames must survive a correct undo too.
@@ -525,12 +526,20 @@ class CrashRecoveryContract(unittest.TestCase):
 
     def run_harness(self, body, exit_code, write=None, start=True):
         (self.root / "body.json").write_text(body if isinstance(body, str) else json.dumps(body))
+        # The explicit scratch root wins. Its basename must not hide store
+        # changes from the relative-path digest.
+        scratch = self.root / ".doctor"
+        scratch.mkdir()
+        inherited = self.root / "inherited"
+        inherited.mkdir()
         env = dict(os.environ, EE_DOCTOR_FIXTURE_BINARY=str(self.double),
                    DOUBLE_BODY=str(self.root / "body.json"), DOUBLE_EXIT=str(exit_code),
                    DOUBLE_START="yes" if start else "no", DOUBLE_WRITE=write or "",
-                   TMPDIR=str(self.root), EE_E2E_TMPDIR=str(self.root))
+                   TMPDIR=str(inherited), EE_E2E_TMPDIR=str(scratch))
         result = subprocess.run(["bash", str(CRASH_HARNESS)], env=env, capture_output=True,
                                 text=True, timeout=60, shell=False, check=False)
+        self.assertEqual(list(inherited.iterdir()), [])
+        self.assertEqual(len(list(scratch.glob("ee-doctor-crash-work.*/run2.json"))), 1)
         (self.root / "harness.receipt.json").write_text(json.dumps({
             "exit": result.returncode, "stdout": result.stdout,
             "stderr": result.stderr}, indent=2) + "\n")
