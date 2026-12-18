@@ -884,8 +884,8 @@ doctor_fixture_check_resolution() {
     ' "$report" >/dev/null
 }
 
-# Derive the child search path from the caller on every invocation. A saved
-# path can confirm the setup, but must never supply executable directories.
+# Derive the child search path from the caller on every invocation. Use the
+# saved path only to check that setup and execution agree.
 doctor_fixture_path_without_cass() {
     local dir filtered="" tool
     local -a entries
