@@ -10,8 +10,12 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEST_ID="doctor_health_e2e"
 RUN_ID="$(date -u +"%Y%m%dT%H%M%SZ").${BASHPID:-$$}"
-ROOT_BASE="${EE_E2E_TMPDIR:-${TMPDIR:-/tmp}}"
-ARTIFACT_ROOT="$(mktemp -d "${ROOT_BASE%/}/ee-doctor-health-e2e.XXXXXX")" || exit 3
+# shellcheck source=scripts/lib/e2e_tmproot.sh
+source "$ROOT/scripts/lib/e2e_tmproot.sh" || exit 3
+TMPDIR="$(e2e_temp_root)" || exit 3
+export TMPDIR
+umask 077
+ARTIFACT_ROOT="$(mktemp -d "$TMPDIR/ee-doctor-health-e2e.XXXXXX")" || exit 3
 WORKSPACE="${ARTIFACT_ROOT}/workspace"
 EVENT_LOG="${ARTIFACT_ROOT}/events.jsonl"
 STDOUT_DIR="${ARTIFACT_ROOT}/stdout"
@@ -19,8 +23,6 @@ STDERR_DIR="${ARTIFACT_ROOT}/stderr"
 TOOL_DIR="${ARTIFACT_ROOT}/tools"
 FAILURES=0
 
-# shellcheck source=scripts/lib/e2e_tmproot.sh
-source "$ROOT/scripts/lib/e2e_tmproot.sh" || exit 3
 ee_isolate_data_dirs "$ARTIFACT_ROOT" || exit 3
 mkdir -p "${WORKSPACE}" "${STDOUT_DIR}" "${STDERR_DIR}" "${TOOL_DIR}" || exit 3
 
@@ -149,7 +151,8 @@ run_ee_json_with_env() {
     local stdout_file="${STDOUT_DIR}/${label}.json"
     local stderr_file="${STDERR_DIR}/${label}.txt"
     local rc=0
-    local command_display
+    local command_display command="$1"
+    set -- --workspace "$WORKSPACE" --json "$@"
     # Bash 3.2 treats an empty array as unset under nounset.
     command_display="$(quote_command ${env_display[@]+"${env_display[@]}"} "${EE_BIN}" "$@")"
     emit_note "command_start_${label}" "${command_display}"
@@ -157,14 +160,20 @@ run_ee_json_with_env() {
     local schema_status="failed"
     local diagnosis="none" status="pass" failure_label=""
     # jq -e alone uses the last result and accepts an error followed by success.
-    if jq -se 'length == 1 and (.[0] | .schema == "ee.response.v2" and .success == true)' "${stdout_file}" >/dev/null 2>&1; then
+    # diag host-profile has a typed schema instead of data.command.
+    if jq -se --arg cmd "$command" '
+        length == 1 and (.[0] |
+            .schema == "ee.response.v2" and .success == true and (has("error") | not) and
+            (if $cmd == "diag" then .data.schema == "ee.host_profile.v1"
+             else .data.command == $cmd end))
+    ' "${stdout_file}" >/dev/null 2>&1; then
         schema_status="passed"
     fi
     if [ "${rc}" -ne 0 ]; then
         diagnosis="command exited ${rc}"
         failure_label="${label}_exit_zero"
     elif [ "${schema_status}" != "passed" ]; then
-        diagnosis="expected one successful ee.response.v2 envelope"
+        diagnosis="expected one successful ee.response.v2 envelope for $command"
         failure_label="${label}_response"
     fi
     if [ -n "$failure_label" ]; then status="fail"; fi
@@ -260,7 +269,7 @@ emit_note "harness_start" "run_id=${RUN_ID} ee_bin=${EE_BIN} artifacts=${ARTIFAC
 emit_note "sanitized_env" "workspace_artifacts_retained=true raw_environment_not_logged=true"
 
 emit_note "init_workspace" "initializing retained workspace"
-run_ee_json "00_init" --workspace "${WORKSPACE}" --json init
+run_ee_json "00_init" init
 INIT_JSON="${LAST_STDOUT}"
 assert_jq_file "init_response_envelope" "${INIT_JSON}" '.schema == "ee.response.v2" and .success == true'
 if [ "${FAILURES}" -ne 0 ]; then
@@ -278,13 +287,13 @@ else
 fi
 
 emit_note "doctor_default_green" "running compact default doctor JSON on initialized workspace"
-run_ee_json "01_doctor_default" --workspace "${WORKSPACE}" --json doctor
+run_ee_json "01_doctor_default" doctor
 DEFAULT_JSON="${LAST_STDOUT}"
 assert_jq_file "default_response_envelope" "${DEFAULT_JSON}" '.schema == "ee.response.v2" and .success == true'
 assert_jq_file "default_mode_concise" "${DEFAULT_JSON}" '.fields == "doctor_concise" and .data.mode == "concise"'
 assert_jq_file "default_topline_green" "${DEFAULT_JSON}" '.data.healthy == true and (.data.posture == "ok" or .data.posture == "ready")'
 assert_jq_file "default_core_focused" "${DEFAULT_JSON}" '(.data.coreChecks | type) == "array" and (0 < (.data.coreChecks | length)) and ((.data.coreChecks | length) <= 6) and all(.data.coreChecks[]; .tier == "core" and .severity == "ok")'
-assert_jq_file "default_actionable_core_only" "${DEFAULT_JSON}" '(.data.actionable | type) == "array" and all(.data.actionable[]?; .tier == "core")'
+assert_jq_file "default_actionable_core_only" "${DEFAULT_JSON}" '.data.actionable == []'
 assert_jq_file "default_advisory_summary_compact" "${DEFAULT_JSON}" '(.data.advisorySummary.total | type) == "number" and (.data.advisorySummary.summary | contains("ee doctor --full --json"))'
 assert_jq_file "default_omits_full_firehose" "${DEFAULT_JSON}" '(.data | has("checks") | not) and (.data | has("advisories") | not) and (.data | has("meshAutoEnrollment") | not) and (.data | has("rchWorkerPressure") | not) and (.data | has("verificationPosture") | not) and (.data | has("verificationLedger") | not) and (.data | has("hostCalibration") | not)'
 assert_jq_file "default_no_calibration_downgrade_reason" "${DEFAULT_JSON}" '(tostring | contains("swarm->portable") | not) and (tostring | contains("lower_to_recommended_profile") | not) and (tostring | contains("conservative_calibration_missing") | not)'
@@ -295,7 +304,7 @@ DEFAULT_METRICS="$(jq -c --argjson bytes "${DEFAULT_BYTES}" --argjson key_count 
 emit_metric "default_doctor_summary" "${DEFAULT_METRICS}"
 
 emit_note "doctor_full_parity" "running exhaustive doctor JSON with --full"
-run_ee_json "02_doctor_full" --workspace "${WORKSPACE}" --json doctor --full
+run_ee_json "02_doctor_full" doctor --full
 FULL_JSON="${LAST_STDOUT}"
 assert_jq_file "full_response_envelope" "${FULL_JSON}" '.schema == "ee.response.v2" and .success == true'
 assert_jq_file "full_topline_green" "${FULL_JSON}" '.data.healthy == true and (.data.posture == "ok" or .data.posture == "ready")'
@@ -306,7 +315,11 @@ assert_jq_file "full_verification_posture_present" "${FULL_JSON}" '(.data.verifi
 assert_jq_file "full_host_calibration_budget_deltas_present" "${FULL_JSON}" '.data.hostCalibration.schema == "ee.host_calibration.posture.v1" and (.data.hostCalibration.effectiveProfile | type) == "string" and (.data.hostCalibration.budgetDeltas | type) == "array" and (.data.hostCalibration.budgetDeltas | length) >= 5 and all(.data.hostCalibration.budgetDeltas[]; (.surface | type) == "string" and (.reasonCode | type) == "string")'
 assert_jq_file "full_host_calibration_auto_calibrated_fresh" "${FULL_JSON}" '.data.hostCalibration.calibrationFreshness == "fresh" and ((.data.hostCalibration.reasonCodes // []) | index("calibration_missing") | not) and ((.data.hostCalibration.reasonCodes // []) | index("conservative_calibration_missing") | not)'
 # shellcheck disable=SC2016
-assert_jq_files "full_retains_default_core_check_verdicts" '.[1].data.checks as $full | all(.[0].data.coreChecks[]?; . as $core | any($full[]?; .name == $core.name and .tier == $core.tier and .severity == $core.severity))' "${DEFAULT_JSON}" "${FULL_JSON}"
+assert_jq_files "full_retains_default_core_check_verdicts" '
+    def verdicts: map([.name, .severity]) | sort;
+    length == 2 and (.[0].data.coreChecks | verdicts) ==
+        (.[1].data.checks | map(select(.tier == "core")) | verdicts)
+' "${DEFAULT_JSON}" "${FULL_JSON}"
 
 FULL_BYTES="$(wc -c <"${FULL_JSON}" | tr -d '[:space:]')"
 FULL_METRICS="$(jq -c --argjson bytes "${FULL_BYTES}" '{posture:.data.posture,healthy:.data.healthy,checkCount:(.data.checks|length),advisoryCount:(.data.advisories|length),rchStatus:.data.rchWorkerPressure.status,hostCalibration:{freshness:.data.hostCalibration.calibrationFreshness,effectiveProfile:.data.hostCalibration.effectiveProfile,budgetDeltaCount:(.data.hostCalibration.budgetDeltas|length)},bytes:$bytes}' "${FULL_JSON}")"
@@ -316,7 +329,7 @@ assert_less_than "default_under_12kb_budget" "${DEFAULT_BYTES}" "12000"
 assert_jq_file "full_exceeds_default_sections" "${FULL_JSON}" "(.data | keys | length) > ${DEFAULT_KEY_COUNT}"
 
 emit_note "diag_host_profile" "proving the raw host-profile diagnostic remains real-binary JSON"
-run_ee_json "03_diag_host_profile" --workspace "${WORKSPACE}" --json diag host-profile
+run_ee_json "03_diag_host_profile" diag host-profile
 HOST_PROFILE_JSON="${LAST_STDOUT}"
 assert_jq_file "host_profile_response_envelope" "${HOST_PROFILE_JSON}" '.schema == "ee.response.v2" and .success == true'
 assert_jq_file "host_profile_raw_probe_shape" "${HOST_PROFILE_JSON}" '.data.schema == "ee.host_profile.v1" and .data.sideEffectFree == true and (.data.redaction | test("paths_presence_only_env")) and (.data.paths | type) == "array" and (.data.topology.rch.status | type) == "string"'
@@ -332,7 +345,7 @@ if ! chmod +x "${BAD_CASS}"; then
         "" "" "not_applicable"
     exit 1
 fi
-run_ee_json_with_env "04_doctor_full_cass_limited" -- "EE_CASS_BINARY=${BAD_CASS}" --workspace "${WORKSPACE}" --json doctor --full
+run_ee_json_with_env "04_doctor_full_cass_limited" -- "EE_CASS_BINARY=${BAD_CASS}" doctor --full
 CASS_LIMITED_JSON="${LAST_STDOUT}"
 assert_jq_file "cass_limited_topline_green" "${CASS_LIMITED_JSON}" '.data.healthy == true and (.data.posture == "ok" or .data.posture == "ready")'
 assert_jq_file "cass_limited_is_advisory_ok" "${CASS_LIMITED_JSON}" 'any(.data.checks[]?; .name == "cass" and .tier == "advisory" and .severity == "ok" and ((.message // "") | contains("cass_limited")) and ((.repair // "") | contains("cass health")))'
@@ -341,7 +354,7 @@ emit_metric "cass_limited_summary" "$(json_or_null "${CASS_LIMITED_JSON}" '{post
 
 emit_note "rch_blocked_advisory_probe" "shadowing rch with deterministic pressure-blocked worker JSON"
 write_fake_rch
-run_ee_json_with_env "05_doctor_full_rch_blocked" -- "PATH=${TOOL_DIR}:${PATH}" --workspace "${WORKSPACE}" --json doctor --full
+run_ee_json_with_env "05_doctor_full_rch_blocked" -- "PATH=${TOOL_DIR}:${PATH}" doctor --full
 RCH_BLOCKED_JSON="${LAST_STDOUT}"
 assert_jq_file "rch_blocked_topline_green" "${RCH_BLOCKED_JSON}" '.data.healthy == true and (.data.posture == "ok" or .data.posture == "ready")'
 assert_jq_file "rch_blocked_pressure_status" "${RCH_BLOCKED_JSON}" '.data.rchWorkerPressure.status == "healthy_but_pressure_blocked" and .data.rchWorkerPressure.blockedWorkerCount == 2 and .data.rchWorkerPressure.usableWorkerCount == 0'
@@ -349,7 +362,7 @@ assert_jq_file "rch_blocked_is_advisory_ok" "${RCH_BLOCKED_JSON}" 'any(.data.che
 emit_metric "rch_blocked_summary" "$(json_or_null "${RCH_BLOCKED_JSON}" '{posture:.data.posture,healthy:.data.healthy,rchWorkerPressure:.data.rchWorkerPressure,rchCheck:(.data.checks[] | select(.name=="rch_worker_pressure"))}')"
 
 emit_note "default_under_advisory_probes" "default doctor remains concise under synthetic advisory inputs"
-run_ee_json_with_env "06_doctor_default_cass_and_rch" -- "EE_CASS_BINARY=${BAD_CASS}" "PATH=${TOOL_DIR}:${PATH}" --workspace "${WORKSPACE}" --json doctor
+run_ee_json_with_env "06_doctor_default_cass_and_rch" -- "EE_CASS_BINARY=${BAD_CASS}" "PATH=${TOOL_DIR}:${PATH}" doctor
 DEFAULT_ADVISORY_JSON="${LAST_STDOUT}"
 assert_jq_file "default_advisory_probe_topline_green" "${DEFAULT_ADVISORY_JSON}" '.data.healthy == true and (.data.posture == "ok" or .data.posture == "ready")'
 assert_jq_file "default_advisory_probe_no_firehose" "${DEFAULT_ADVISORY_JSON}" '.fields == "doctor_concise" and (.data | has("checks") | not) and (.data | has("rchWorkerPressure") | not) and (.data | has("hostCalibration") | not)'

@@ -226,6 +226,8 @@ fi
     [ "$?" = 3 ] || exit 1
     (harness_init linked) 2>init.err
     [ "$?" = 3 ] || exit 1
+    EE_BIN="$WORK/no-executable" bash "$REPO_ROOT/scripts/e2e_doctor_health.sh" 2>doctor.err
+    [ "$?" = 3 ] || exit 1
     entries="$(find outside -mindepth 1 -print)" || exit 1
     [ -z "$entries" ] || exit 1
     for invalid in / // /./ .. $'outside\n'; do
