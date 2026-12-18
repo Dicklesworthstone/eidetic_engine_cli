@@ -60,6 +60,7 @@ fi
 # shellcheck source=tests/doctor_fixtures/lib.sh
 . "$FIXTURES_SRC/lib.sh"
 
+runtime_root="$(mktemp -d "${TMPDIR:-/tmp}/ee-idempotence-home.XXXXXX")"
 mkdir -p "$FIXTURE_ROOT"
 PASS=0
 FAIL=0
@@ -95,11 +96,13 @@ for fm_dir in "$FIXTURES_SRC"/fm-*; do
             ;;
     esac
     target="$FIXTURE_ROOT/$fm_id"
+    ee_isolate_data_dirs "$runtime_root/$fm_id" || exit 3
     mkdir -p "$target"
 
     # Don't silently swallow corrupt.sh failures: count as SKIP and exit
     # non-zero if any fixture was skipped.
-    if ! EE_DOCTOR_FIXTURE_TARGET="$target" "$fm_dir/corrupt.sh" >/dev/null 2>&1; then
+    if ! EE_DOCTOR_FIXTURE_TARGET="$target" EE_DOCTOR_FIXTURE_BINARY="$EE_BIN" \
+        "$fm_dir/corrupt.sh" >/dev/null 2>&1; then
         SKIP=$((SKIP + 1))
         SKIPPED_FMS="$SKIPPED_FMS $fm_id"
         echo "verify-idempotence[$fm_id]: corrupt.sh failed; counted as SKIP" >&2

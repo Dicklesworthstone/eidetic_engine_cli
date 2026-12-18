@@ -4,9 +4,9 @@
 # Simulates SIGKILL mid-fix: spawn `ee doctor --fix`, kill it after a
 # short delay, then re-run `ee doctor --fix`. Asserts the second run
 # either:
-#   * completes (exit 0/2) because the lock or actions.jsonl was atomic
-#   * refuses with exit 5 (concurrency_lost) if the stale lock survives
-#   * refuses with exit 4 (refused_unsafe) if state is unrecoverable
+#   * completes with a successful fix summary (exit 0)
+#   * reports a conflicting doctor lock at startup (exit 2)
+#   * refuses an unsafe doctor lifecycle path (exit 7)
 #   * exits 6 in the ONE admissible guidance-only state (bd-2oh15 ruling
 #     c10026): an ee.response.v2 success envelope with no error, every
 #     data.unresolvedCoreChecks entry guidance-class (fixMode auto_guidance or
@@ -46,6 +46,7 @@ fi
 # they are never part of the store digest.
 target="$(mktemp -d "${TMPDIR:-/tmp}/ee-doctor-crash.XXXXXX")"
 work="$(mktemp -d "${TMPDIR:-/tmp}/ee-doctor-crash-work.XXXXXX")"
+ee_isolate_data_dirs "$work" || exit 3
 mkdir -p "$target/.ee"
 echo "verify-crash-recovery: workspace=$target outputs=$work" >&2
 
@@ -76,33 +77,46 @@ rc=0
 "$EE_BIN" doctor --workspace "$target" --fix --json > "$work/run2.json" 2> "$work/run2.stderr" || rc=$?
 store_digest "$target" > "$work/store-after-retry.sha256"
 
-case "$rc" in
-    0|2|4|5)
-        echo "verify-crash-recovery: PASS (retry exit=$rc)" >&2
-        exit 0
-        ;;
-    6)
-        if ! jq -es '
-            length == 1 and (.[0] |
-                .schema == "ee.response.v2" and .success == true and (has("error") | not) and
-                (.data.unresolvedCoreChecks | type == "array" and length > 0 and
-                    all(.[]; .fixMode == "auto_guidance" or .fixMode == "manual")) and
-                all(.data.fixerResults[]?; .outcome == "guidance_recorded"))
-        ' "$work/run2.json" >/dev/null 2>&1; then
-            echo "verify-crash-recovery: FAIL — retry exit=6 outside the admissible guidance-only state (error envelope, a non-guidance unresolved check, or a non-guidance fixer receipt)" >&2
-            cat "$work/run2.json" >&2 || true
-            exit 1
-        fi
-        if ! cmp -s "$work/store-before-retry.sha256" "$work/store-after-retry.sha256"; then
-            echo "verify-crash-recovery: FAIL — retry exit=6 changed store bytes" >&2
-            exit 1
-        fi
-        echo "verify-crash-recovery: PASS (retry exit=6, guidance-only, store bytes unchanged)" >&2
-        exit 0
-        ;;
-    *)
-        echo "verify-crash-recovery: FAIL — retry produced unexpected exit=$rc" >&2
-        cat "$work/run2.json" >&2 || true
-        exit 1
-        ;;
-esac
+# Configuration failures share exit 2 with a lost lock. Only count a
+# refusal that identifies the expected failure at the doctor boundary.
+if ! jq -es --argjson rc "$rc" '
+    def summary:
+        .schema == "ee.response.v2" and .success == true and (has("error") | not) and
+        .data.schema == "ee.doctor.fix_summary.v1" and
+        (.data.unresolvedCoreChecks | type == "array") and
+        .data.unresolvedCoreCheckCount == (.data.unresolvedCoreChecks | length) and
+        (.data.fixerResults | type == "array") and
+        .data.fixerResultCount == (.data.fixerResults | length) and
+        .data.failedFixerCount == 0 and .data.skippedFixerCount == 0 and
+        all(.data.fixerResults[]; .outcome == "applied" or .outcome == "guidance_recorded");
+    def refusal:
+        .schema == "ee.error.v2" and .success != true and (has("data") | not);
+    length == 1 and (.[0] |
+        if $rc == 0 then
+            summary and .data.status == "completed_ok" and .data.unresolvedCoreCheckCount == 0
+        elif $rc == 6 then
+            .data.fixerResults as $receipts |
+            summary and .data.status == "completed_partial" and
+            .data.unresolvedCoreCheckCount > 0 and
+            all(.data.unresolvedCoreChecks[]; .fixMode == "auto_guidance" or .fixMode == "manual") and
+            .data.guidanceOnlyFixerCount == .data.fixerResultCount and
+            all($receipts[]; .outcome == "guidance_recorded") and
+            all(.data.unresolvedCoreChecks[] | select(.fixMode == "auto_guidance") | .fixFinding;
+                . as $finding | any($receipts[]; .findingCode == $finding))
+        elif $rc == 2 then
+            refusal and .error.code == "doctor_concurrency_lost" and
+            .error.details.phase == "start"
+        elif $rc == 7 then
+            refusal and
+            (.error.code == "doctor_run_root_symlink_refused" or
+             .error.code == "doctor_run_root_changed" or .error.code == "doctor_latest_entry_unsafe")
+        else false end)
+' "$work/run2.json" >/dev/null; then
+    echo "verify-crash-recovery: FAIL — unexpected retry result (exit=$rc, see $work/run2.json)" >&2
+    exit 1
+fi
+if [ "$rc" -ne 0 ] && ! cmp -s "$work/store-before-retry.sha256" "$work/store-after-retry.sha256"; then
+    echo "verify-crash-recovery: FAIL — retry exit=$rc changed store bytes" >&2
+    exit 1
+fi
+echo "verify-crash-recovery: PASS (retry exit=$rc)" >&2

@@ -51,6 +51,7 @@ if [ ! -f "$MANIFEST" ]; then
 fi
 # shellcheck source=tests/doctor_fixtures/lib.sh
 . "$FIXTURES_SRC/lib.sh"
+runtime_root="$(mktemp -d "${TMPDIR:-/tmp}/ee-concurrency-home.XXXXXX")"
 mkdir -p "$FIXTURE_ROOT"
 
 holder_pid=""
@@ -73,6 +74,7 @@ for fm_dir in "$FIXTURES_SRC"/fm-*; do
     fm_id="$(basename "$fm_dir")"
     [ "$(doctor_fixture_bucket "$fm_id" "$MANIFEST")" = coverage ] || continue
     target="$FIXTURE_ROOT/$fm_id"
+    ee_isolate_data_dirs "$runtime_root/$fm_id" || exit 3
     mkdir -p "$target"
     if ! EE_DOCTOR_FIXTURE_TARGET="$target" EE_DOCTOR_FIXTURE_BINARY="$EE_BIN" \
         "$fm_dir/corrupt.sh" >/dev/null 2>&1; then

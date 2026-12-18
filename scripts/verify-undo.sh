@@ -56,6 +56,7 @@ fi
 # shellcheck source=tests/doctor_fixtures/lib.sh
 . "$FIXTURES_SRC/lib.sh"
 
+runtime_root="$(mktemp -d "${TMPDIR:-/tmp}/ee-undo-home.XXXXXX")"
 mkdir -p "$FIXTURE_ROOT"
 COVERAGE_PASS=0
 COVERAGE_FAIL=0
@@ -87,6 +88,7 @@ for fm_dir in "$FIXTURES_SRC"/fm-*; do
     esac
 
     target="$FIXTURE_ROOT/$fm_id"
+    ee_isolate_data_dirs "$runtime_root/$fm_id" || exit 3
     mkdir -p "$target"
     # A corrupt.sh failure is a SKIP, and any SKIP fails the run: a missing
     # fixture must not look like a pass.
