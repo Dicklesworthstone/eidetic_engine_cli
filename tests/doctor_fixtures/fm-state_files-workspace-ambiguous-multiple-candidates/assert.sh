@@ -14,16 +14,13 @@ doctor_fixture_pin_binary
 ee_bin="$EE_DOCTOR_FIXTURE_BINARY"
 base="$target/.fixture_baseline"
 test -f "$(doctor_fixture_marker_dir "$target")/$FM.json"
-. "$base/env.sh"
-test -d "$EE_WORKSPACE/.ee"
+EE_WORKSPACE="$(doctor_fixture_other_workspace "$target")"
+export EE_WORKSPACE
 
 # Independent witness: ee's own workspace resolution still sees two
 # candidates for this command and reports the conflict.
 (cd "$target" && "$ee_bin" --workspace "$target" --json workspace resolve) > "$base/resolve-assert.json"
-if ! jq -e '
-    .schema == "ee.response.v2" and .success == true and
-    ([.data.diagnostics[]?.code] == ["workspace_explicit_environment_conflict"])
-' "$base/resolve-assert.json" >/dev/null; then
+if ! doctor_fixture_check_resolution "$base/resolve-assert.json" "$target" "$EE_WORKSPACE"; then
     printf 'fixture assert: %s witness lost: resolve no longer reports workspace_explicit_environment_conflict; see %s\n' \
         "$FM" "$base/resolve-assert.json" >&2
     exit 1

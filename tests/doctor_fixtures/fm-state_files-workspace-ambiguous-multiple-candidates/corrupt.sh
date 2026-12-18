@@ -10,7 +10,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # silently wins. ee workspace resolve reports
 # workspace_explicit_environment_conflict; doctor reports nothing. The second
 # workspace lives under .fixture_baseline (outside the content digest), and
-# the environment is carried in .fixture_baseline/env.sh for assert.sh.
+# .fixture_baseline/env.sh records the environment for assert.sh.
 FM="fm-state_files-workspace-ambiguous-multiple-candidates"
 target="$(doctor_fixture_target)"
 doctor_fixture_pin_binary
@@ -30,18 +30,12 @@ jq -e '.schema == "ee.response.v2" and .success == true' "$base/other-init.json"
 # the current directory is the target itself and cannot add a second finding.
 # Negative control: without EE_WORKSPACE there is exactly one candidate.
 (cd "$target" && "$ee_bin" --workspace "$target" --json workspace resolve) > "$base/resolve-control.json"
-jq -e '
-    .schema == "ee.response.v2" and .success == true and
-    ([.data.diagnostics[]?.code] | length == 0)
-' "$base/resolve-control.json" >/dev/null
+doctor_fixture_check_resolution "$base/resolve-control.json" "$target"
 
-printf 'export EE_WORKSPACE=%q\n' "$other" > "$base/env.sh"
-. "$base/env.sh"
+export EE_WORKSPACE="$other"
+LC_ALL=C printf 'export EE_WORKSPACE=%q\n' "$other" > "$base/env.sh"
 (cd "$target" && "$ee_bin" --workspace "$target" --json workspace resolve) > "$base/resolve-ambiguous.json"
-if ! jq -e '
-    .schema == "ee.response.v2" and .success == true and
-    ([.data.diagnostics[]?.code] == ["workspace_explicit_environment_conflict"])
-' "$base/resolve-ambiguous.json" >/dev/null; then
+if ! doctor_fixture_check_resolution "$base/resolve-ambiguous.json" "$target" "$other"; then
     printf 'workspace-ambiguous fixture: resolve did not report exactly workspace_explicit_environment_conflict; see %s\n' \
         "$base/resolve-ambiguous.json" >&2
     exit 1

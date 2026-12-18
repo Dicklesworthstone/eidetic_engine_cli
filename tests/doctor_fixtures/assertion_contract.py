@@ -958,6 +958,9 @@ class CrashRecoveryContract(unittest.TestCase):
 class StandaloneIsolationContract(unittest.TestCase):
     """Observe the first child of each standalone entry point, before any recovery."""
 
+    SHARD = "fm-schema_migrations-shard-fanout-catalog-hash-mismatch"
+    AMBIGUOUS = "fm-state_files-workspace-ambiguous-multiple-candidates"
+
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(
             prefix="standalone-", dir=os.environ.get("EE_DOCTOR_ASSERTION_TEST_ROOT"))).resolve()
@@ -1019,6 +1022,79 @@ class StandaloneIsolationContract(unittest.TestCase):
         result = self.run_entry("fm-cass_integration-cass_unavailable-contract-mismatch",
                                 "condition.sh", str(self.probe))
         self.check_child(result, str(selected))
+
+    def shard_condition(self, *, linked=False, outside=False, extra=""):
+        directory = self.base / "shard-root/shards"
+        directory.mkdir(parents=True)
+        shard = directory / "wsp_test.db"
+        if linked:
+            other = self.outside / "other.db"
+            other.touch()
+            shard.symlink_to(other)
+        else:
+            shard.touch()
+        relative = shard.relative_to(self.target)
+        if outside:
+            (self.outside / "other.db").touch()
+            relative = Path("../unrelated/other.db")
+        (self.base / "shard-path").write_text(f"{relative}\n")
+        quoted = subprocess.check_output(["bash", "-c", 'LC_ALL=C printf "%q" "$1"', "quote", str(directory)],
+                                         text=True, env=self.env, timeout=30)
+        (self.base / "env.sh").write_text(
+            f"export EE_SHARD_FANOUT_ENABLED=1\nexport EE_SHARDS_DIR={quoted}\n{extra}")
+        return self.run_entry(self.SHARD, "condition.sh", "bash", "-c",
+                              'printf "%s\\n" "$EE_SHARDS_DIR" "$EE_SHARD_FANOUT_ENABLED" "${EE_DATABASE_PATH:-}"')
+
+    def test_shard_condition_passes_only_the_local_shard_directory(self):
+        result = self.shard_condition()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [str(self.base / "shard-root/shards"), "1", ""])
+
+    def test_shard_condition_refuses_a_linked_database(self):
+        result = self.shard_condition(linked=True)
+        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_shard_condition_refuses_a_traversing_marker(self):
+        result = self.shard_condition(outside=True)
+        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_shard_condition_never_executes_the_saved_environment(self):
+        result = self.shard_condition(extra='echo sourced\nexport EE_DATABASE_PATH="$CONTROL/unrelated/db"\n')
+        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_workspace_condition_never_executes_a_linked_environment(self):
+        other = self.base / "other-workspace"
+        (other / ".ee").mkdir(parents=True)
+        foreign = self.outside / "env.sh"
+        foreign.write_text(f'echo sourced\nexport EE_WORKSPACE={shlex.quote(str(other))}\n')
+        (self.base / "env.sh").symlink_to(foreign)
+        result = self.run_entry(self.AMBIGUOUS, "condition.sh", str(self.probe))
+        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse((self.root / "observed").exists())
+
+    def test_workspace_conflict_binds_both_roots_to_one_successful_resolution(self):
+        other = str(self.base / "other-workspace")
+        diagnostic = dict(code="workspace_explicit_environment_conflict", selectedRoot=str(self.target),
+                          selectedSource="explicit", conflictingSource="environment", conflictingRoot=other)
+        data = dict(schema="ee.workspace.resolve.v1", command="workspace resolve", source="explicit",
+                    root=str(self.target), diagnostics=[diagnostic])
+        body = dict(schema="ee.response.v2", success=True, data=data)
+        for number, reports in enumerate((
+                [body], [body, body], [dict(body, error={})], [dict(body, success=False)],
+                [dict(body, data=dict(data, diagnostics=[dict(diagnostic, conflictingRoot=str(self.outside))]))],
+                [dict(body, data=dict(data, diagnostics=[dict(diagnostic, selectedRoot=other)]))])):
+            with self.subTest(number=number):
+                report = self.root / f"resolve-{number}.json"
+                report.write_text("".join(json.dumps(row) + "\n" for row in reports))
+                result = subprocess.run(
+                    ["bash", "-c", '. "$1"; doctor_fixture_check_resolution "$2" "$3" "$4"',
+                     "resolve", str(HERE / "lib.sh"), str(report), str(self.target), other],
+                    cwd=self.root, env=self.env, capture_output=True, text=True, timeout=30, check=False)
+                self.assertEqual(result.returncode == 0, number == 0, result.stderr)
 
     def test_linked_parent_and_multiline_target_refused_before_creation(self):
         alias = self.root / "alias"

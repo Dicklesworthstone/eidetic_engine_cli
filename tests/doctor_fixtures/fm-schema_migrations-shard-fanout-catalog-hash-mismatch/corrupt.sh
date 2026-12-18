@@ -19,9 +19,8 @@ doctor_fixture_healthy_store "$FM" "$target" "$ee_bin"
 "$ee_bin" maintenance wal-checkpoint --workspace "$target" --mode truncate --json > "$base/checkpoint.json"
 
 mkdir -p "$base/shard-root/shards"
-printf 'export EE_SHARD_FANOUT_ENABLED=1\nexport EE_SHARDS_DIR=%q\n' "$base/shard-root/shards" > "$base/env.sh"
-# shellcheck disable=SC1091
-. "$base/env.sh"
+export EE_SHARD_FANOUT_ENABLED=1 EE_SHARDS_DIR="$base/shard-root/shards"
+LC_ALL=C printf 'export EE_SHARD_FANOUT_ENABLED=1\nexport EE_SHARDS_DIR=%q\n' "$EE_SHARDS_DIR" > "$base/env.sh"
 "$ee_bin" migrate shard-fanout --workspace "$target" --json > "$base/shard-migrate.json"
 jq -e --arg root "$EE_SHARDS_DIR" '
     .schema == "ee.response.v2" and .success == true and

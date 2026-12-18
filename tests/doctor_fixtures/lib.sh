@@ -845,6 +845,50 @@ doctor_fixture_assert_report_only() {
 # forgiven: a run that did not exercise the condition proves nothing.
 DOCTOR_FIXTURE_CONDITION_NOT_APPLIED=97
 
+# Treat the saved environment as a receipt. Derive the paths independently
+# before a witness can open another workspace or a shard.
+doctor_fixture_other_workspace() {
+    local base="${1:?target required}/.fixture_baseline"
+    local other="$base/other-workspace"
+    [[ -f "$base/env.sh" && ! -L "$base/env.sh" && ! -L "$other" &&
+       -d "$other/.ee" && ! -L "$other/.ee" && ! -L "$other/.ee/ee.db" ]] || return 1
+    LC_ALL=C printf 'export EE_WORKSPACE=%q\n' "$other" | cmp -s - "$base/env.sh" || return 1
+    printf '%s\n' "$other"
+}
+
+doctor_fixture_check_resolution() {
+    local report="${1:?resolution report required}" target="${2:?target required}"
+    jq -es --arg target "$target" --arg other "${3:-}" '
+        length == 1 and (.[0] | .schema == "ee.response.v2" and .success == true and
+        (has("error") | not) and (.data |
+            .schema == "ee.workspace.resolve.v1" and .command == "workspace resolve" and
+            .source == "explicit" and .root == $target and
+            if $other == "" then .diagnostics == []
+            else (.diagnostics | type == "array" and length == 1 and
+                (.[0] | .code == "workspace_explicit_environment_conflict" and
+                    .selectedSource == "explicit" and .selectedRoot == $target and
+                    .conflictingSource == "environment" and .conflictingRoot == $other))
+            end))
+    ' "$report" >/dev/null
+}
+
+doctor_fixture_damaged_shard() {
+    local target="${1:?target required}"
+    local base="$target/.fixture_baseline"
+    local dir="$base/shard-root/shards"
+    [[ -f "$base/env.sh" && ! -L "$base/env.sh" && ! -L "$base/shard-root" &&
+       ! -L "$base/shard-root/catalog.db" && -d "$dir" && ! -L "$dir" &&
+       -f "$base/shard-path" && ! -L "$base/shard-path" ]] || return 1
+    LC_ALL=C printf 'export EE_SHARD_FANOUT_ENABLED=1\nexport EE_SHARDS_DIR=%q\n' "$dir" |
+        cmp -s - "$base/env.sh" || return 1
+    # This fixture migrates exactly one workspace. Never follow a path read
+    # from the marker, even when it happens to name an existing file.
+    local -a shards=("$dir"/*.db)
+    [[ ${#shards[@]} == 1 && -f "${shards[0]}" && ! -L "${shards[0]}" ]] || return 1
+    printf '%s\n' "${shards[0]#"$target/"}" | cmp -s - "$base/shard-path" || return 1
+    printf '%s\n' "${shards[0]}"
+}
+
 # doctor_fixture_under_condition <fm_dir> <target> <command> [args...]
 # Runs the command under the fixture's condition, or directly when the fixture
 # has no condition.sh. Returns the command's status, or 97 (see above).

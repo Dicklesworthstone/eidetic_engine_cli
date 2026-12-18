@@ -16,14 +16,13 @@ not_applied() {
     printf 'condition: %s not applied: %s\n' "$FM" "$1" >&2
     exit "$DOCTOR_FIXTURE_CONDITION_NOT_APPLIED"
 }
-[ -f "$base/env.sh" ] || not_applied "no $base/env.sh"
-. "$base/env.sh"
-[ -d "${EE_WORKSPACE:-}/.ee" ] || not_applied "EE_WORKSPACE is not an initialized workspace"
+EE_WORKSPACE="$(doctor_fixture_other_workspace "$target")" ||
+    not_applied "invalid second workspace or environment receipt"
+export EE_WORKSPACE
 doctor_fixture_pin_binary || not_applied "missing fixture binary"
 cd "$target" || not_applied "cannot enter workspace"
 "$EE_DOCTOR_FIXTURE_BINARY" --workspace "$target" --json workspace resolve > "$base/condition-resolve.json" 2>/dev/null ||
     not_applied "workspace resolve failed"
-jq -e '[.data.diagnostics[]?.code] == ["workspace_explicit_environment_conflict"]' \
-    "$base/condition-resolve.json" >/dev/null ||
+doctor_fixture_check_resolution "$base/condition-resolve.json" "$target" "$EE_WORKSPACE" ||
     not_applied "resolve does not report workspace_explicit_environment_conflict"
 exec "$@"

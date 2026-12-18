@@ -36,7 +36,8 @@ with `--only`. The integration contract uses Cargo's test binary.
 `scripts/verify-undo.sh` also runs the fixture with `EE_DOCTOR_FIXTURE_RUN_EE=1`
 when an `ee` binary is on `PATH`.
 `scripts/verify-idempotence.sh` and `scripts/verify-metamorphic.sh` run every
-doctor call through `condition.sh`, which sources `.fixture_baseline/env.sh`
-(shard fan-out enabled, `EE_SHARDS_DIR` at the fixture's shard root). Before
+doctor call through `condition.sh`, which checks the saved environment and
+shard path against the single local shard. It enables shard fan-out and sets
+`EE_SHARDS_DIR` from the fixture directory without executing `env.sh`. Before
 bd-2oh15 ruling t2250 R2 they ran doctor without it, so their passes for this
 fixture checked shard fan-out switched off.

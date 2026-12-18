@@ -15,15 +15,14 @@ ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
 base="$target/.fixture_baseline"
 test -f "$(doctor_fixture_marker_dir "$target")/$FM.json"
 doctor_fixture_isolate "$target"
-# shellcheck disable=SC1091
-. "$base/env.sh"
-shard="$target/$(cat "$base/shard-path")"
+shard="$(doctor_fixture_damaged_shard "$target")"
+export EE_SHARD_FANOUT_ENABLED=1 EE_SHARDS_DIR="${shard%/*}"
 
 # Compare the content separately from the catalog and the routing posture.
 test "$(doctor_fixture_sha256 "$shard")" != "$(doctor_fixture_sha256 "$base/shard.migrated.db")"
 before="$(doctor_fixture_sha256 "$shard")"
 test "$(doctor_fixture_sha256 "$base/shard-root/catalog.db")" = "$(cat "$base/catalog.before")"
-doctor_fixture_assert_report_only "$FM" shard_fanout EE-E212 full "$(cat "$base/shard-path")"
+doctor_fixture_assert_report_only "$FM" shard_fanout EE-E212 full "${shard#"$target/"}"
 "$ee_bin" doctor --workspace "$target" --only EE-E212 --json > "$base/doctor-selected.json"
 jq -es '
     length == 4 and all(.[]; .success == true) and

@@ -16,8 +16,8 @@ Per `bd-2oh15`, the fixture lifecycle is:
    `.ee/doctor-fixtures/fm-state_files-workspace-ambiguous-multiple-candidates.json`, plus a baseline
    `.fixture_baseline/before.sha256`.
 2. `assert.sh` requires `EE_DOCTOR_FIXTURE_RUN_EE=1` and a binary in
-   `EE_DOCTOR_FIXTURE_BINARY` (it exits 2 without them). It sources
-   `.fixture_baseline/env.sh`, which sets `EE_WORKSPACE` to a second
+   `EE_DOCTOR_FIXTURE_BINARY` (it exits 2 without them). It checks the saved
+   `.fixture_baseline/env.sh` as data and sets `EE_WORKSPACE` to a second
    initialized workspace under `.fixture_baseline/`, while `--workspace`
    names the target. Its independent witness is `ee workspace resolve`, run
    from inside the target, reporting exactly
@@ -46,7 +46,7 @@ because `--fix` declares a conflict with `--only`.
 when an `ee` binary is on `PATH`; its caller, the `ee doctor Safety Harness`
 stage of `scripts/verify.sh`, is not run by any CI workflow (bd-feftl).
 `scripts/verify-idempotence.sh` and `scripts/verify-metamorphic.sh` run every
-doctor call through `condition.sh`, which sources `.fixture_baseline/env.sh`,
+doctor call through `condition.sh`, which verifies the same workspace,
 confirms the conflict with `ee workspace resolve`, and runs doctor from inside
 the target. If the conflict is not in place, the run counts as
 `condition_not_applied`: never a pass, and the harness fails.
