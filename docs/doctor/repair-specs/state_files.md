@@ -70,11 +70,11 @@ Labels, fields and the coverage rule are defined in
 - **Severity:** P0. Scored P0 as `pop-ee_db-empty_truncated`.
 - **Detector:** `database` reports EE-E202 ("the database is truncated: its header records N pages ... but the file holds 8192 bytes") and `search_index` carries the same EE-E202; posture `blocked`. A zero-byte store reports EE-E206 instead (not exercised by this fixture).
 - **Real trigger:** The real `.ee/ee.db` is moved into `.fixture_baseline/` and replaced by its own first 8192 bytes. Doctor's lock is provisioned by a healthy no-op `--fix` before the damage.
-- **Repair:** None. `--fix` exits 0 with status `completed_ok` and records one guidance-only fixer: finding `database_corrupted`, operation `manual`, outcome `guidance_recorded`. No index or migration repair runs and no index rebuild is requested.
+- **Repair:** `--fix` exits 6 with status `completed_partial` and records manual `database_corrupted` guidance. No index rebuild or migration runs.
 - **Undo:** Not applicable: nothing is written. The `.ee` content digest is identical before and after `--fix`.
 - **Oracle:** `doctor_fixture_assert_guidance_only` for `database_corrupted` / `database` EE-E202, plus: EE-E202 on `database` and `search_index` with posture `blocked` before and after `--fix`, every fixer result manual guidance, and an identical content digest around `--fix`. Before 9ed78b70d the fixture pinned bd-xa6ud (exit 3 `doctor_runtime_io`); at 466ee56ee that pin failed as designed, at its detection check (bd-2oh15 c9944).
 - **Negative control:** `doctor_fixture_healthy_store` asserts the undamaged store is healthy, and the lock-provisioning `--fix` reports `actionCount` 0.
-- **Pinned sha:** 466ee56ee, measured on its stamped release build (fix at 9ed78b70d).
+- **Pinned sha:** The strict safety harness on `3f8f98951` confirmed the partial exit and unchanged content.
 
 ## fm-state_files-merge-conflict-markers
 
@@ -114,7 +114,7 @@ Labels, fields and the coverage rule are defined in
 
 ## fm-state_files-permissions-too-permissive
 
-- **Label:** REPAIR (implementation and executable oracle; RCH runtime verification pending)
+- **Label:** REPAIR
 - **Severity:** P1. Scored P1 as `pop-state_files-permission_permissive`.
 - **Detector:** On Unix, `state_directory_permissions` and `state_file_permissions` inspect canonical `.ee` and `.ee/ee.db` metadata. Group or other permission bits emit EE-E208 and affect core health. Symlinks, unexpected entry types and inspection failures emit EE-E209 without an automatic permission repair. Missing artifacts remain the responsibility of the workspace and database checks.
 - **Real trigger:** A healthy store whose private modes (`ee init` sets `.ee` 0700 and `ee.db` 0600) are opened to `.ee` 0755 and `ee.db` 0644, so any local user can read the memory store. `corrupt.sh` fails unless the baseline was private and the store is group/other readable afterwards.
@@ -122,7 +122,7 @@ Labels, fields and the coverage rule are defined in
 - **Undo:** Restore each recorded original mode exactly through the existing chmod inverse, preserving database bytes. Runtime validation refuses redirected paths and changed postconditions.
 - **Oracle:** `assert.sh` requires both EE-E208 findings with unchanged bytes/modes during read-only diagnosis, two applied permission fixers with `chmod` operations, actual 0700/0600 modes and healthy diagnosis after repair, no permission dispatch on a second fix, then exact 0755/0644 modes and the full original content digest after undo. The independent mode witness uses `ls -ld`, portable across GNU and BSD.
 - **Negative control:** `corrupt.sh` requires a healthy private store before opening it up. Unit tests cover private and more restrictive owner modes, missing paths, symlink and wrong-type refusal, and unresolved database failure alongside permission repair. Runtime tests exercise restrictive modes and no-follow refusal.
-- **Pinned sha:** Pending RCH verification of the implementation. Historical 02524267e measured the former gap only; it is not evidence that this repair roundtrip has run.
+- **Pinned sha:** The strict safety harness on `3f8f98951` confirmed the permission changes and undo.
 
 ## fm-state_files-workspace-ambiguous-multiple-candidates
 

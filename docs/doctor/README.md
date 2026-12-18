@@ -35,6 +35,33 @@ in the same commit that classifies a fixture and never rises. The OUT-OF-SCOPE
 set is pinned by exact id, so relabelling a fixture OUT-OF-SCOPE can never
 satisfy the pin.
 
+## P0 recovery decisions
+
+Use `ee doctor --workspace . --full --json` to inspect the store before
+considering a fix. The [scored rows](failure_mode_scores.jsonl) identify
+the executable fixtures. The table follows [the checks](../../src/core/doctor.rs)
+through [dispatch](../../src/core/doctor_fixers.rs). The first seven rows
+are core database checks. An unresolved core check leaves `--fix` partial
+with exit 6, even when Doctor recorded guidance successfully.
+
+| Scored case | Condition and detector | Code | Response |
+| --- | --- | --- | --- |
+| `pop-ee_db-missing` | `missing_database_check` sees a missing main file and surviving WAL | EE-E200 | Preserve the WAL and inspect backups. Setup advice applies only without recovery evidence. |
+| `pop-ee_db-empty_truncated` | `unreadable_database_file` finds zero bytes or fewer pages than the header declares | EE-E206 or EE-E202 | Preserve the file and sidecars. The shell fixture tests truncation. |
+| `pop-ee_db-corrupt_header` | `unreadable_database_file` rejects the header before opening the file | EE-E202 | Review backups and leave the index alone. |
+| `pop-ee_db-corrupt_page` | `database_integrity_issue` sees a failed read-only quick check | EE-E202 | Preserve the store for recovery. A failed attempt to inspect it does not establish corruption. |
+| `pop-migrations-checksum_drift` | `check_database` receives typed migration drift | EE-E702 | Reconcile the binary with the applied migration ledger before any migration. |
+| `pop-workspace-identity_mismatch` | `addressed_workspace_row` reports a foreign binding | EE-E103 | Resolve the selected workspace manually. No fixer runs. |
+| `pop-wal_shm-stale_sidecar` | The WAL layout is suspect or the published index is ahead of the visible database | EE-E207 | Retain both generations. Check writers, source and backups before any checkpoint or rebuild. |
+| `pop-shard-content_drift` | `check_shard_fanout` finds a copy that disagrees with a completed receipt | EE-E212 | Advisory when fan-out is requested. Keep both copies and inspect the migration preview. No automatic cutover. |
+| `pop-runtime-unavailable` | `runtime_check_result` receives an initialization error | EE-E505 | Core error without an automatic fix. The Rust test `doctor_runtime_failure_reports_core_error` exercises the error boundary and a successful runtime. It does not force host resource failure. |
+
+The [safety harness](../../tests/doctor_fixtures/README.md) exercises the eight
+workspace cases in private stores. It counts only the effects it verifies.
+For example, `rewrite_jsonl` records advice, while `quarantine_by_rename`
+actually moves a file. [The runtime](../../src/core/doctor_runtime.rs) defines
+which operations write and which only record guidance.
+
 ## Spec fields
 
 Each `## <fm-id>` section lists, in this order: Label, Severity, Detector, Real

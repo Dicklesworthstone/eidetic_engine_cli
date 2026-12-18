@@ -25,20 +25,7 @@ Per `bd-2oh15`, the fixture lifecycle is:
    afterwards, no index rebuild request is written, and the workspace content
    digest is unchanged. No undo step runs because nothing is written.
 
-The shell scripts intentionally NEVER invoke Cargo and NEVER
-delete files. Recovery, including the post-undo step, runs
-through the read-only `corrupt` -> `marker write` -> `doctor`
--> `undo` sequence so an operator can audit every intermediate
-state on disk.
-
 ## Wiring status
 
-Label: **GUIDANCE-ONLY** (repair spec and `manifest.json`). Doctor detects
-the damage as `EE-E202`, and since bd-xa6ud closed `ee doctor --fix` records
-`database_corrupted` guidance instead of dispatching an index repair against a
-database it cannot open: nothing is repaired.
-There is no per-FM fix: `ee doctor --fix --only <id>` is a usage error,
-because `--fix` declares a conflict with `--only`.
-`scripts/verify-undo.sh` runs this fixture with `EE_DOCTOR_FIXTURE_RUN_EE=1`
-when an `ee` binary is on `PATH`; its caller, the `ee doctor Safety Harness`
-stage of `scripts/verify.sh`, is not run by any CI workflow (bd-feftl).
+Label: **GUIDANCE-ONLY**. The [safety harness](../README.md) checks that
+the store remains truncated and no index repair runs.
