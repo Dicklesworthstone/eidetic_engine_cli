@@ -76,35 +76,47 @@ peer_ids = ["$PRODUCER_PEER_ID"]
 origin_workspace_ids = ["$ORIGIN_WORKSPACE_ID"]
 default_action = "deny"
 
-[mesh.peer_group_bindings.origin_workspace_aliases]
-"$ORIGIN_WORKSPACE_ID" = "mesh_ns_release_remote"
-
 [mesh.peer_group_bindings.lanes]
 metadata = "allow"
 body = "$body_decision"
 embedding = "deny"
-graphLink = "$graph_decision"
-revisionNotice = "allow"
-curationSignal = "deny"
+graph_link = "$graph_decision"
+revision_notice = "allow"
+curation_signal = "deny"
 CONFIG
 }
 
 run_workspace_json() {
     local workspace="${1:?workspace required}"
+    local output
     shift
-    e2e_log_command "$EE_BINARY" "$@" --workspace "$workspace" --json
+    # epic_setup relaxes errexit. Never grade a failed invocation as a
+    # successful result, even if it printed a complete response first.
+    if ! output="$(e2e_log_command "$EE_BINARY" "$@" --workspace "$workspace" --json)"; then
+        printf 'mesh scope: ee %s failed in %s\n' "$1" "$workspace" >&2
+        return 1
+    fi
+    printf '%s' "$output"
 }
 
 assert_json_success() {
     local json="${1:-}"
     local label="${2:?label required}"
+    local schema="${3:-ee.response.v2}"
     local valid=false
-    if jq -es 'length == 1 and (.[0] | .schema == "ee.response.v2" and
+    if jq -es --arg schema "$schema" 'length == 1 and (.[0] | .schema == $schema and
         .success == true and (has("error") | not) and (.data | type == "object"))' \
         <<< "$json" >/dev/null; then
         valid=true
     fi
     e2e_log_assert_eq "$valid" "true" "$label"
+}
+
+remembered_memory_id() {
+    jq -er --arg workspace "$2" '
+        .data | select(.command == "remember" and .persisted == true and .dry_run == false
+            and .database_path == ($workspace + "/.ee/ee.db") and .memory_id == .memoryId)
+        | .memoryId | strings | select(test("^mem_[0-7][0-9A-HJKMNP-TV-Z]{25}$"))' <<< "$1"
 }
 
 assert_returned_memory() {
@@ -154,8 +166,8 @@ if ! "$EE_BINARY" init --workspace "$WORKSPACE_B" --json >/dev/null; then
     e2e_log_assert_eq "init failed" "workspace B init ok" "mesh_scope_workspace_b_init"
 fi
 
-write_mesh_config "$WORKSPACE_A" "wsp_local_release_a_001" "workspace-a" "allow" "allow"
-write_mesh_config "$WORKSPACE_B" "wsp_local_release_b_001" "workspace-b" "deny" "deny"
+write_mesh_config "$WORKSPACE_A" "wsp_local_release_a_001" "workspace-a" "allow" "allow" || exit 1
+write_mesh_config "$WORKSPACE_B" "wsp_local_release_b_001" "workspace-b" "deny" "deny" || exit 1
 
 for lane in metadata body graphLink revisionNotice; do
     case "$lane" in
@@ -178,15 +190,19 @@ done
 
 mesh_phase_log "action" "node01" "seeding A-authorized mesh material"
 A_REMEMBER_JSON="$(run_workspace_json "$WORKSPACE_A" remember --level procedural --kind rule "$QUERY_TEXT: $A_BODY_MARKER keep workspace A mesh material isolated from B. tag=$A_TAG_MARKER")"
-assert_json_success "$A_REMEMBER_JSON" "mesh_scope_workspace_a_remember_success"
-A_MEMORY_ID="$(printf '%s' "$A_REMEMBER_JSON" | jq -r '.data.memory_id // empty' 2>/dev/null || true)"
-assert_jq_nonempty "$A_REMEMBER_JSON" '.data.memory_id // empty' "mesh_scope_workspace_a_memory_id_present"
+assert_json_success "$A_REMEMBER_JSON" "mesh_scope_workspace_a_remember_success" || exit 1
+if ! A_MEMORY_ID="$(remembered_memory_id "$A_REMEMBER_JSON" "$WORKSPACE_A")"; then
+    e2e_log_assert_eq "invalid" "A memory id" "mesh_scope_workspace_a_memory_id_present"
+    exit 1
+fi
 
 mesh_phase_log "action" "node02" "seeding B-local control memory"
 B_REMEMBER_JSON="$(run_workspace_json "$WORKSPACE_B" remember --level procedural --kind rule "$QUERY_TEXT: $B_SAFE_MARKER keep local workspace B material separate.")"
-assert_json_success "$B_REMEMBER_JSON" "mesh_scope_workspace_b_remember_success"
-B_MEMORY_ID="$(printf '%s' "$B_REMEMBER_JSON" | jq -r '.data.memory_id // empty' 2>/dev/null || true)"
-assert_jq_nonempty "$B_REMEMBER_JSON" '.data.memory_id // empty' "mesh_scope_workspace_b_memory_id_present"
+assert_json_success "$B_REMEMBER_JSON" "mesh_scope_workspace_b_remember_success" || exit 1
+if ! B_MEMORY_ID="$(remembered_memory_id "$B_REMEMBER_JSON" "$WORKSPACE_B")"; then
+    e2e_log_assert_eq "invalid" "B memory id" "mesh_scope_workspace_b_memory_id_present"
+    exit 1
+fi
 
 mesh_phase_log "assert" "node01" "A can query authorized material"
 A_SEARCH_JSON="$(run_workspace_json "$WORKSPACE_A" search "$QUERY_TEXT" --mesh cache)"
@@ -208,17 +224,15 @@ assert_json_success "$B_CONTEXT_JSON" "mesh_scope_workspace_b_context_success"
 assert_returned_memory "$B_CONTEXT_JSON" pack "$B_MEMORY_ID" "$B_SAFE_MARKER" "mesh_scope_workspace_b_context_sees_local_body"
 assert_no_a_leak "$B_CONTEXT_JSON" "mesh_scope_workspace_b_context"
 
-if [ -n "$B_MEMORY_ID" ]; then
-    B_WHY_JSON="$(run_workspace_json "$WORKSPACE_B" why "$B_MEMORY_ID" --mesh cache)"
-    assert_json_success "$B_WHY_JSON" "mesh_scope_workspace_b_why_success"
-    assert_no_a_leak "$B_WHY_JSON" "mesh_scope_workspace_b_why"
+B_WHY_JSON="$(run_workspace_json "$WORKSPACE_B" why "$B_MEMORY_ID" --mesh cache)"
+assert_json_success "$B_WHY_JSON" "mesh_scope_workspace_b_why_success"
+assert_jq "$B_WHY_JSON" '.data.memoryId' "$B_MEMORY_ID" "mesh_scope_workspace_b_why_local_id"
+assert_no_a_leak "$B_WHY_JSON" "mesh_scope_workspace_b_why"
 
-    B_GRAPH_JSON="$(run_workspace_json "$WORKSPACE_B" graph neighborhood "$B_MEMORY_ID")"
-    assert_json_success "$B_GRAPH_JSON" "mesh_scope_workspace_b_graph_success"
-    assert_no_a_leak "$B_GRAPH_JSON" "mesh_scope_workspace_b_graph"
-else
-    e2e_log_assert_eq "<empty>" "B memory id" "mesh_scope_workspace_b_graph_memory_id_present"
-fi
+B_GRAPH_JSON="$(run_workspace_json "$WORKSPACE_B" graph neighborhood "$B_MEMORY_ID")"
+assert_json_success "$B_GRAPH_JSON" "mesh_scope_workspace_b_graph_success" "ee.graph.neighborhood.v1"
+assert_jq "$B_GRAPH_JSON" '.data.memoryId' "$B_MEMORY_ID" "mesh_scope_workspace_b_graph_local_id"
+assert_no_a_leak "$B_GRAPH_JSON" "mesh_scope_workspace_b_graph"
 
 B_STATUS_JSON="$(run_workspace_json "$WORKSPACE_B" status --mesh cache)"
 assert_json_success "$B_STATUS_JSON" "mesh_scope_workspace_b_status_success"
