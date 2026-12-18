@@ -1257,14 +1257,18 @@ def measure_hooks(measure, workspace, spans):
     return result
 
 
-def read_observations(path):
+def observation_bytes(path):
     assert_no_symlink_component(path, "measurement")
     if not path.is_file():
         raise Harness("missing measurement")
     try:
-        raw = path.read_bytes()
+        return path.read_bytes()
     except OSError as exc:
         raise Harness("unreadable measurement JSON") from exc
+
+
+def read_observations(path):
+    raw = observation_bytes(path)
     return parse_observation(raw), hashlib.sha256(raw).hexdigest()
 
 
@@ -1542,37 +1546,75 @@ def check_private_export(rows, source_digest):
 
 
 def recovery_spans(backup, workspace):
-    """Read only evidence chunks under the synthetic corpus backup."""
+    """Score only the evidence bytes committed by this backup command."""
     store = pathlib.Path(workspace) / ".ee"
     key = backup.get("backupId")
+    workspace_id = backup.get("workspaceId")
     if (backup.get("schema") != "ee.backup.create.v1" or backup.get("command") != "backup create"
             or backup.get("dryRun") is not False or backup.get("workspacePath") != str(workspace)
+            or not isinstance(workspace_id, str) or not workspace_id
             or backup.get("databasePath") != str(store / "ee.db")
             or not isinstance(key, str) or not re.fullmatch(r"bk_[0-7][0-9A-HJKMNP-TV-Z]{25}", key)
             or backup.get("backupPath") != str(store / "backups" / key)
+            or backup.get("manifestPath") != str(store / "backups" / key / "manifest.json")
             or not isinstance(backup.get("manifestHash"), str)
             or not re.fullmatch(r"blake3:[0-9a-f]{64}", backup["manifestHash"])):
         raise Harness("recovery backup does not identify the measured store")
-    rows = {}
-    directory = store / "backups" / key / "derived" / "cass"
+    root = store / "backups" / key
+    blake3_hex = importlib.import_module("check-readme-invariants").blake3_hex
+    raw = observation_bytes(root / "manifest.json")
+    if "blake3:" + blake3_hex(raw) != backup["manifestHash"]:
+        raise Harness("recovery manifest differs from the backup receipt")
+    manifest = parse_observation(raw)
+    inventory = backup.get("recoveryInventory")
+    if (not isinstance(manifest, dict) or manifest.get("schema") != "ee.backup.manifest.v2"
+            or not isinstance(manifest.get("workspace"), dict)
+            or manifest["workspace"].get("id") != workspace_id
+            or manifest["workspace"].get("path") != str(workspace)
+            or manifest.get("backupId") != key or manifest.get("databasePath") != backup["databasePath"]
+            or backup.get("redactionLevel") not in ("none", "minimal")
+            or manifest.get("redactionLevel") != backup["redactionLevel"]
+            or not hmac.compare_digest(recovery_digest(manifest.get("recoveryInventory")),
+                                       recovery_digest(inventory))
+            or not isinstance(manifest.get("derived"), list)):
+        raise Harness("recovery manifest does not describe the measured backup")
+
+    # Use only canonical, locally constructed paths, including when reading
+    # the second export made directly from a restored workspace.
+    assets = {}
+    for asset in manifest["derived"]:
+        if not isinstance(asset, dict) or not isinstance(asset.get("path"), str):
+            raise Harness("invalid recovery asset")
+        name = asset["path"]
+        if asset.get("kind") == "cass_evidence_spans" or name.startswith("derived/cass/evidence-spans-"):
+            if (name in assets or asset.get("kind") != "cass_evidence_spans"
+                    or type(asset.get("byte_size")) is not int or asset["byte_size"] <= 0):
+                raise Harness("duplicate or invalid evidence asset")
+            assets[name] = asset
+    expected = [f"derived/cass/evidence-spans-{index:04}.json" for index in range(len(assets))]
+    directory = root / "derived" / "cass"
     assert_no_symlink_component(directory, "recovery evidence")
-    for path in sorted(directory.glob("evidence-spans-*.json")):
-        try:
-            chunk, _ = read_observations(path)
-        except Harness:
-            raise Harness("unreadable recovery evidence chunk") from None
+    if (not assets or assets.keys() != set(expected)
+            or set(directory.glob("evidence-spans-*.json")) != {root / name for name in expected}):
+        raise Harness("recovery evidence files disagree with the manifest")
+    rows = {}
+    for index, name in enumerate(expected):
+        raw = observation_bytes(root / name)
+        if len(raw) != assets[name]["byte_size"] or "blake3:" + blake3_hex(raw) != assets[name].get("hash"):
+            raise Harness("recovery evidence bytes differ from the manifest")
+        chunk = parse_observation(raw)
         if (not isinstance(chunk, dict) or chunk.get("schema") != "ee.backup.derived.cass_evidence_spans.v1"
-                or not isinstance(chunk.get("evidenceSpans"), list)):
+                or type(chunk.get("chunkIndex")) is not int or chunk["chunkIndex"] != index
+                or not isinstance(chunk.get("evidenceSpans"), list) or not chunk["evidenceSpans"]):
             raise Harness("unexpected recovery evidence schema")
         for row in chunk["evidenceSpans"]:
             key = row.get("id") if isinstance(row, dict) else None
             if not isinstance(key, str) or not key or key in rows:
                 raise Harness("missing or duplicate evidence identity")
-            if (not isinstance(row.get("excerpt"), str)
+            if (row.get("workspaceId") != workspace_id or not isinstance(row.get("excerpt"), str)
                     or row.get("contentHash") != excerpt_hash(row["excerpt"])):
-                raise Harness("recovery excerpt disagrees with its content hash")
+                raise Harness("recovery evidence workspace or content hash mismatch")
             rows[key] = row
-    inventory = backup.get("recoveryInventory")
     if (not rows or not isinstance(inventory, dict) or inventory.get("snapshotCoverageComplete") is not True
             or inventory.get("schemaCoverageComplete") is not True):
         raise Harness("missing or incomplete recovery inventory")
@@ -3974,30 +4016,61 @@ def self_test(ee=None, keep=False):
                         excerpt="use version 1", searchEligibility="admitted", packEligibility="admitted")
         quarantined = dict(original, searchEligibility="quarantined", packEligibility="quarantined")
         exported = dict(original, id="ev_a", contentHash=excerpt_hash(original["excerpt"]))
-        chunk = json.dumps(dict(schema="ee.backup.derived.cass_evidence_spans.v1", evidenceSpans=[exported]))
-        counts = dict(admitted=1, denied=0, quarantined=0)
-        coverage = dict(snapshotCoverageComplete=True, schemaCoverageComplete=True,
-                        evidenceAdmission=dict(exportedSearch=counts, exportedPack=counts))
         backup_id = "bk_" + "0" * 26
-        for name in ("direct", "duplicate", "linked", "foreign"):
+        for name in ("direct", "two-chunks", "duplicate", "linked", "foreign", "wrong-owner", "wrong-index",
+                     "wrong-role", "wrong-size", "extra-chunk", "duplicate-asset", "changed-chunk",
+                     "changed-manifest", "wrong-inventory", "wrong-workspace", "wrong-redaction"):
             root = pathlib.Path(scratch) / name
             backup_dir = root / ".ee/backups" / backup_id
             directory = backup_dir / "derived/cass"
             directory.mkdir(parents=True)
-            file = directory / "evidence-spans-0001.json"
+            file = directory / "evidence-spans-0000.json"
+            row = dict(exported, workspaceId="other") if name == "wrong-owner" else exported
+            chunk = json.dumps(dict(schema="ee.backup.derived.cass_evidence_spans.v1",
+                                    chunkIndex=False if name == "wrong-index" else 0, evidenceSpans=[row]))
+            if name == "duplicate":
+                chunk = '{"evidenceSpans":[],' + chunk[1:]
             if name == "linked":
                 file.symlink_to(pathlib.Path(scratch) / "direct/.ee/backups" / backup_id / "derived/cass" / file.name)
             else:
-                file.write_text('{"evidenceSpans":[],' + chunk[1:] if name == "duplicate" else chunk, encoding="utf-8")
+                # Preserve size, excerpt hash and admission counts in the substitution control.
+                file.write_bytes((chunk.replace("ev_a", "ev_b") if name == "changed-chunk" else chunk).encode())
+            asset = dict(path="derived/cass/" + file.name, hash=excerpt_hash(chunk),
+                         byte_size=1 if name == "wrong-size" else len(chunk.encode()),
+                         kind="cass_sessions" if name == "wrong-role" else "cass_evidence_spans")
+            assets = [asset, asset] if name == "duplicate-asset" else [asset]
+            expected = {"ev_a": exported}
+            if name in ("two-chunks", "extra-chunk"):
+                expected["ev_b"] = dict(exported, id="ev_b")
+                second = json.dumps(dict(schema="ee.backup.derived.cass_evidence_spans.v1", chunkIndex=1,
+                                         evidenceSpans=[expected["ev_b"]]))
+                (directory / "evidence-spans-0001.json").write_bytes(second.encode())
+                if name == "two-chunks":
+                    assets.append(dict(asset, path="derived/cass/evidence-spans-0001.json",
+                                       byte_size=len(second.encode()), hash=excerpt_hash(second)))
+            counts = dict(admitted=len(expected), denied=0, quarantined=0)
+            coverage = dict(snapshotCoverageComplete=True, schemaCoverageComplete=True,
+                            evidenceAdmission=dict(exportedSearch=counts, exportedPack=counts))
+            manifest = json.dumps(dict(
+                schema="ee.backup.manifest.v2", backupId=backup_id, databasePath=str(root / ".ee/ee.db"),
+                workspace=dict(id="test", path=str(root)), redactionLevel="none", recoveryInventory=coverage,
+                derived=assets))
+            manifest_path = backup_dir / "manifest.json"
+            manifest_path.write_bytes(manifest.encode())
             backup = dict(schema="ee.backup.create.v1", command="backup create", backupId=backup_id,
                           dryRun=False, workspacePath=str(root), databasePath=str(root / ".ee/ee.db"),
-                          manifestHash=digest, backupPath=str(backup_dir), recoveryInventory=coverage)
+                          workspaceId="other" if name == "wrong-workspace" else "test",
+                          redactionLevel="minimal" if name == "wrong-redaction" else "none",
+                          manifestHash=digest if name == "changed-manifest" else excerpt_hash(manifest),
+                          manifestPath=str(manifest_path), backupPath=str(backup_dir),
+                          recoveryInventory=dict(coverage, extra=1) if name == "wrong-inventory" else coverage)
+            valid = name in ("direct", "two-chunks")
             try:
                 rows = recovery_spans(backup, root if name != "foreign" else pathlib.Path(scratch) / "direct")
             except Harness:
-                arm(f"recovery evidence chunk {name}", name != "direct")
+                arm(f"recovery evidence chunk {name}", not valid)
             else:
-                arm(f"recovery evidence chunk {name}", name == "direct" and rows == {"ev_a": exported})
+                arm(f"recovery evidence chunk {name}", valid and rows == expected)
         denied = {
             **original, "searchEligibility": "denied", "packEligibility": "denied",
             "canonicalProvenanceRevision": 0, "securityPolicyEpoch": 0, "canonicalExcerptHash": None,
