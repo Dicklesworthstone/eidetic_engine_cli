@@ -26,19 +26,16 @@ child="$target/nested/child"
 # directory inside the target finds one marker and reports nothing.
 mkdir -p "$child"
 (cd "$child" && "$ee_bin" --json workspace resolve) > "$base/resolve-control.json"
-jq -e --arg target "$target" '
-    .schema == "ee.response.v2" and .success == true and
-    ([.data.diagnostics[]?.code] | length == 0)
-' "$base/resolve-control.json" >/dev/null
+doctor_fixture_check_resolution "$base/resolve-control.json" "$target" "" discovered
 
 "$ee_bin" --workspace "$child" init --skip-boilerplate --json > "$base/child-init.json"
-jq -e '.schema == "ee.response.v2" and .success == true' "$base/child-init.json" >/dev/null
+jq -es 'length == 1 and (.[0] | .schema == "ee.response.v2" and .success == true and
+    (has("error") | not))' "$base/child-init.json" >/dev/null
 test -d "$child/.ee"
 printf '%s\n' "nested/child" > "$base/child-path"
 
 (cd "$child" && "$ee_bin" --json workspace resolve) > "$base/resolve-nested.json"
-if ! jq -e '[.data.diagnostics[]?.code] == ["workspace_nested_markers"]' \
-    "$base/resolve-nested.json" >/dev/null; then
+if ! doctor_fixture_check_resolution "$base/resolve-nested.json" "$child" "$target" discovered; then
     printf 'nested-markers fixture: resolve from the child did not report exactly workspace_nested_markers; see %s\n' \
         "$base/resolve-nested.json" >&2
     exit 1

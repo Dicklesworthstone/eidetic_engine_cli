@@ -255,6 +255,22 @@ class AssertionContract(unittest.TestCase):
         self.scenario["write_lock"] = "00000000000000000003\n"
         self.assert_outcome(True, "went backwards")
 
+    def test_invalid_saved_epoch_cannot_hide_a_regression(self):
+        (self.workspace / ".fixture_baseline/write-lock.before").write_bytes(b"0\n")
+        self.scenario["write_lock"] = "00000000000000000003\n"
+        self.assert_outcome(True, "invalid write-lock baseline")
+
+    def test_link_to_live_epoch_cannot_supply_the_baseline(self):
+        before = self.workspace / ".fixture_baseline/write-lock.before"
+        before.rename(self.root / "original-epoch")
+        before.symlink_to(self.workspace / ".ee/ee.write.lock")
+        self.assert_outcome(True, "unsafe write-lock baseline")
+
+    def test_absent_marker_must_be_exact_even_without_a_live_lock(self):
+        (self.workspace / ".ee/ee.write.lock").rename(self.root / "original-lock")
+        (self.workspace / ".fixture_baseline/write-lock.before").write_bytes(b"absent\n\n")
+        self.assert_outcome(True, "invalid write-lock baseline")
+
     def test_unreadable_write_lock_is_rejected(self):
         self.scenario["write_lock"] = "not-an-epoch\n"
         self.assert_outcome(True, "missing or unreadable")
@@ -960,6 +976,8 @@ class StandaloneIsolationContract(unittest.TestCase):
 
     SHARD = "fm-schema_migrations-shard-fanout-catalog-hash-mismatch"
     AMBIGUOUS = "fm-state_files-workspace-ambiguous-multiple-candidates"
+    NESTED = "fm-workspace_config-nested-ee-markers"
+    NO_CASS = "fm-cass_integration-cass_not_found"
 
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(
@@ -1126,16 +1144,93 @@ class StandaloneIsolationContract(unittest.TestCase):
         self.assertEqual(list(self.outside.iterdir()), [])
         self.assertFalse((self.root / "observed").exists())
 
-    def test_nested_witness_keeps_selected_binary_after_cd(self):
-        fixture = "fm-workspace_config-nested-ee-markers"
+    def prepare_witness(self, fixture):
         self.base.mkdir(parents=True)
-        (self.base / "child-path").write_text("nested/child\n")
-        (self.target / "nested/child").mkdir(parents=True)
         markers = self.target / ".ee/doctor-fixtures"
         markers.mkdir(parents=True)
         (markers / f"{fixture}.json").write_text("{}")
+
+    def test_nested_witness_keeps_selected_binary_after_cd(self):
+        self.prepare_witness(self.NESTED)
+        (self.base / "child-path").write_text("nested/child\n")
+        (self.target / "nested/child/.ee").mkdir(parents=True)
         self.env["EE_DOCTOR_FIXTURE_BINARY"] = "./first-child"
-        self.check_child(self.run_entry(fixture, "assert.sh"))
+        self.check_child(self.run_entry(self.NESTED, "assert.sh"))
+
+    def test_nested_witness_refuses_traversal_before_resolution(self):
+        self.prepare_witness(self.NESTED)
+        (self.base / "child-path").write_text("../unrelated\n")
+        (self.target / "nested/child/.ee").mkdir(parents=True)
+        result = self.run_entry(self.NESTED, "assert.sh")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertFalse((self.base / "resolve-assert.json").exists())
+        self.assertFalse((self.root / "observed").exists())
+
+    def test_nested_witness_refuses_linked_parent_before_resolution(self):
+        self.prepare_witness(self.NESTED)
+        (self.base / "child-path").write_text("nested/child\n")
+        (self.outside / "child/.ee").mkdir(parents=True)
+        (self.target / "nested").symlink_to(self.outside)
+        result = self.run_entry(self.NESTED, "assert.sh")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertFalse((self.root / "observed").exists())
+
+    def test_nested_resolution_requires_both_markers_in_order(self):
+        child = str(self.target / "nested/child")
+        outer = str(self.target)
+        diagnostic = dict(code="workspace_nested_markers", selectedRoot=child, selectedSource="discovered",
+                          conflictingSource="discovered", conflictingRoot=outer, markerRoots=[child, outer])
+        data = dict(schema="ee.workspace.resolve.v1", command="workspace resolve", source="discovered",
+                    root=child, markerPresent=True, diagnostics=[diagnostic])
+        body = dict(schema="ee.response.v2", success=True, data=data)
+        for number, reports in enumerate((
+                [body], [body, body], [dict(body, success=False)], [dict(body, error={})],
+                [dict(body, data=dict(data, root=outer))], [dict(body, data=dict(data, markerPresent=False))],
+                [dict(body, data=dict(data, diagnostics=[dict(diagnostic, markerRoots=[outer, child])]))],
+                [dict(body, data=dict(data, diagnostics=[dict(diagnostic, conflictingRoot=str(self.outside))]))])):
+            with self.subTest(number=number):
+                report = self.root / f"nested-{number}.json"
+                report.write_text("".join(json.dumps(row) + "\n" for row in reports))
+                result = subprocess.run(
+                    ["bash", "-c", '. "$1"; doctor_fixture_check_resolution "$2" "$3" "$4" discovered',
+                     "resolve", str(HERE / "lib.sh"), str(report), child, outer],
+                    cwd=self.root, env=self.env, capture_output=True, text=True, timeout=30, check=False)
+                self.assertEqual(result.returncode == 0, number == 0, result.stderr)
+
+    def prepare_cass_path(self):
+        self.prepare_witness(self.NO_CASS)
+        cass = self.root / "cass"
+        cass.write_text("#!/bin/sh\nexit 1\n")
+        cass.chmod(0o700)
+        expected = ":".join(d for d in self.env["PATH"].split(":")
+                            if d.startswith("/") and not os.access(Path(d) / "cass", os.X_OK))
+        self.env["PATH"] = f"{self.root}:.:relative::{self.env['PATH']}"
+        return expected
+
+    def test_cass_condition_filters_caller_path_and_preserves_exit(self):
+        expected = self.prepare_cass_path()
+        (self.base / "path-without-cass").write_text(expected + "\n")
+        result = self.run_entry(self.NO_CASS, "condition.sh", "bash", "-c",
+                                'printf "%s\\n" "$PATH" "${EE_CASS_BINARY:-}"; exit 42')
+        self.assertEqual(result.returncode, 42, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [expected, ""])
+
+    def test_cass_witnesses_never_use_changed_or_linked_search_paths(self):
+        expected = self.prepare_cass_path()
+        receipt = self.base / "path-without-cass"
+        saved = self.outside / "saved"
+        saved.write_text(expected + "\n")
+        for path in (f"{self.outside}:{expected}\n", expected + "\nextra\n", None):
+            if path is None:
+                receipt.rename(self.root / "extra-line")
+                receipt.symlink_to(saved)
+            else:
+                receipt.write_text(path)
+            for entry in ("condition.sh", "assert.sh"):
+                with self.subTest(entry=entry, linked=path is None):
+                    result = self.run_entry(self.NO_CASS, entry, str(self.probe))
+                    self.assertEqual(result.returncode, 97, result.stderr)
+                    self.assertFalse((self.root / "observed").exists())
 
 
 class ConditionContract(unittest.TestCase):

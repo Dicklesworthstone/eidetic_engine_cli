@@ -207,15 +207,22 @@ doctor_fixture_assert_write_lock_monotonic() {
     local fm_id="${1:?fm id required}"
     local target="${2:?target required}"
     local lock="$target/.ee/ee.write.lock"
-    local before after LC_ALL=C
-    before="$(cat "$target/.fixture_baseline/write-lock.before")"
-    if [ "$before" = "absent" ]; then
+    local baseline="$target/.fixture_baseline/write-lock.before" before after LC_ALL=C
+    if [[ ! -f "$baseline" || -L "$baseline" ]]; then
+        printf 'fixture assert: missing or unsafe write-lock baseline for %s\n' "$fm_id" >&2
+        return 1
+    fi
+    if printf 'absent\n' | cmp -s - "$baseline"; then
         if [ -e "$lock" ] || [ -L "$lock" ]; then
             printf 'fixture assert: ee.write.lock was absent at the baseline but exists after undo for %s\n' \
                 "$fm_id" >&2
             return 1
         fi
         return 0
+    fi
+    if ! before="$(doctor_fixture_write_lock_epoch "$baseline")"; then
+        printf 'fixture assert: invalid write-lock baseline for %s\n' "$fm_id" >&2
+        return 1
     fi
     if ! after="$(doctor_fixture_write_lock_epoch "$lock")"; then
         printf 'fixture assert: ee.write.lock is missing or unreadable after undo for %s\n' "$fm_id" >&2
@@ -858,18 +865,45 @@ doctor_fixture_other_workspace() {
 
 doctor_fixture_check_resolution() {
     local report="${1:?resolution report required}" target="${2:?target required}"
-    jq -es --arg target "$target" --arg other "${3:-}" '
+    jq -es --arg target "$target" --arg other "${3:-}" --arg source "${4:-explicit}" '
         length == 1 and (.[0] | .schema == "ee.response.v2" and .success == true and
         (has("error") | not) and (.data |
             .schema == "ee.workspace.resolve.v1" and .command == "workspace resolve" and
-            .source == "explicit" and .root == $target and
+            .source == $source and .root == $target and
+            ($source == "explicit" or ($source == "discovered" and .markerPresent == true)) and
             if $other == "" then .diagnostics == []
-            else (.diagnostics | type == "array" and length == 1 and
-                (.[0] | .code == "workspace_explicit_environment_conflict" and
-                    .selectedSource == "explicit" and .selectedRoot == $target and
-                    .conflictingSource == "environment" and .conflictingRoot == $other))
+            else (.diagnostics | type == "array" and length == 1 and (.[0] |
+                .selectedSource == $source and .selectedRoot == $target and .conflictingRoot == $other and
+                if $source == "discovered" then
+                    .code == "workspace_nested_markers" and .conflictingSource == "discovered" and
+                    .markerRoots == [$target, $other]
+                else
+                    .code == "workspace_explicit_environment_conflict" and .conflictingSource == "environment"
+                end))
             end))
     ' "$report" >/dev/null
+}
+
+# Derive the child search path from the caller on every invocation. A saved
+# path can confirm the setup, but must never supply executable directories.
+doctor_fixture_path_without_cass() {
+    local dir filtered="" tool
+    local -a entries
+    [[ -n "$PATH" && "$PATH" != *$'\n'* ]] || return 1
+    IFS=: read -r -a entries <<< "$PATH" || return 1
+    for dir in "${entries[@]}"; do
+        [[ "$dir" == /* && ! -x "$dir/cass" ]] || continue
+        filtered="${filtered:+$filtered:}$dir"
+    done
+    [[ -n "$filtered" ]] || return 1
+    for tool in jq shasum; do
+        PATH="$filtered" type -P "$tool" >/dev/null || return 1
+    done
+    if [ "$#" -gt 0 ]; then
+        [[ -f "$1" && ! -L "$1" ]] || return 1
+        printf '%s\n' "$filtered" | cmp -s - "$1" || return 1
+    fi
+    printf '%s\n' "$filtered"
 }
 
 doctor_fixture_damaged_shard() {

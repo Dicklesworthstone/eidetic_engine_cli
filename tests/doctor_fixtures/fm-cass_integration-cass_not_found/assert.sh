@@ -12,8 +12,10 @@ target="$(doctor_fixture_target)"
 doctor_fixture_isolate "$target"
 base="$target/.fixture_baseline"
 test -f "$(doctor_fixture_marker_dir "$target")/$FM.json"
-EE_DOCTOR_FIXTURE_BINARY="$(command -v "${EE_DOCTOR_FIXTURE_BINARY:-ee}")"
-export EE_DOCTOR_FIXTURE_BINARY
-PATH="$(cat "$base/path-without-cass")"
-export PATH
+doctor_fixture_pin_binary
+if ! path_without_cass="$(doctor_fixture_path_without_cass "$base/path-without-cass")"; then
+    printf 'fixture assert: could not reproduce the PATH without cass\n' >&2
+    exit "$DOCTOR_FIXTURE_CONDITION_NOT_APPLIED"
+fi
+export PATH="$path_without_cass"
 doctor_fixture_assert_report_only "$FM" "cass" "EE-E506" full "-"

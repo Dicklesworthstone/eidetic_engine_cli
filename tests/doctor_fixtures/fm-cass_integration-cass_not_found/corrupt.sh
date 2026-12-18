@@ -11,26 +11,18 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # dispatch.
 FM="fm-cass_integration-cass_not_found"
 target="$(doctor_fixture_target)"
-ee_bin="$(command -v "${EE_DOCTOR_FIXTURE_BINARY:-ee}")"
+doctor_fixture_pin_binary
+ee_bin="$EE_DOCTOR_FIXTURE_BINARY"
 export EE_EMBED_DOWNLOAD="${EE_EMBED_DOWNLOAD:-off}"
 doctor_fixture_prepare_target "$target"
 doctor_fixture_healthy_store "$FM" "$target" "$ee_bin"
 base="$target/.fixture_baseline"
 
-path_without_cass=""
-IFS=':' read -r -a entries <<< "$PATH"
-for dir in "${entries[@]}"; do
-    [ -n "$dir" ] || continue
-    [ -x "$dir/cass" ] && continue
-    path_without_cass="${path_without_cass:+$path_without_cass:}$dir"
-done
+if ! path_without_cass="$(doctor_fixture_path_without_cass)"; then
+    printf 'cass_not_found fixture requires jq and shasum on an absolute PATH without cass\n' >&2
+    exit 2
+fi
 printf '%s\n' "$path_without_cass" > "$base/path-without-cass"
-for tool in jq shasum; do
-    if ! PATH="$path_without_cass" command -v "$tool" >/dev/null; then
-        printf 'cass_not_found fixture cannot isolate cass: %s shares a directory with it\n' "$tool" >&2
-        exit 2
-    fi
-done
 
 doctor_fixture_corrupt "$FM" "P1" "cass_integration"
 PATH="$path_without_cass" "$ee_bin" doctor --workspace "$target" --full --json > "$base/doctor-corrupt.json"

@@ -7,8 +7,7 @@ set -euo pipefail
 # ee executable even when it originally shared a directory with cass.
 target="$(doctor_fixture_target)"
 doctor_fixture_isolate "$target"
-if ! IFS= read -r path_without_cass < "$target/.fixture_baseline/path-without-cass" ||
-   [ -z "$path_without_cass" ] || PATH="$path_without_cass" command -v cass >/dev/null; then
+if ! path_without_cass="$(doctor_fixture_path_without_cass "$target/.fixture_baseline/path-without-cass")"; then
     echo "condition: could not exclude cass from PATH" >&2
     exit "$DOCTOR_FIXTURE_CONDITION_NOT_APPLIED"
 fi
