@@ -46,8 +46,14 @@ python3 tests/doctor_fixtures/assertion_contract.py
 per-FM harnesses. They use a doctor test double to plant unhealthy/missing
 reports, unsuccessful process exits, and incomplete byte restoration, alongside
 valid round trips. They retain their workspaces and receipts under temporary
-scratch, or under `EE_DOCTOR_ASSERTION_TEST_ROOT` when provided. Passing them
-verifies the assertion helper, not real doctor repairs.
+scratch, or under `EE_DOCTOR_ASSERTION_TEST_ROOT` when provided.
+
+`scripts/verify-crash-recovery.sh` launches the selected binary in a private
+workspace. It requires a SIGKILL exit and a matching run record still marked
+`running`. A first process that finishes before interruption fails the check
+even if its retry succeeds. This exercises interruption during the doctor
+lifecycle. The empty workspace cannot demonstrate recovery of a half-written
+database. The Python controls exercise the harness separately with a test double.
 
 The suite remains incomplete (bd-2oh15): `fm-search_indexes-index_missing` now
 initializes a real workspace, requires a healthy baseline, preserves the index
@@ -63,7 +69,7 @@ named corruption for real (NOT-DETECTED and PINNED-DEFECT pin a gap and are not
 coverage).
 The remaining UNCLASSIFIED fixtures (count pinned in `lib.sh`) and the two
 OUT-OF-SCOPE fixtures still write markers only.
-Also,
-`doctor --only` is currently advisory, so the after-report does not establish
-per-FM detector coverage. The helper's health check follows the doctor's core
-health contract; it does not certify optional advisory subsystems as repaired.
+
+The shared helper checks the full core health report after a completed fix.
+Each fixture must separately demonstrate its own detector and repair. Fixture
+IDs are not valid `doctor --only` selectors.
