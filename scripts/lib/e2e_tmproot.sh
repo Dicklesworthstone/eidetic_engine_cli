@@ -25,8 +25,8 @@
 # absolute path (fixed at 081e766fc). Callers may interpolate this value into
 # patterns. Callers must stop on failure before using any derived path.
 
-if [ -z "${_EE_TMPROOT_SOURCED:-}" ]; then
-_EE_TMPROOT_SOURCED=1
+# Define the helpers on every source. With set -a, a child can inherit a
+# "sourced" variable without inheriting the functions that isolate its store.
 
 # e2e_temp_root — print the temp root this host should use.
 #   1. an explicit EE_E2E_TMPDIR always wins (caller's choice is never overridden)
@@ -179,5 +179,3 @@ ee_isolate_data_dirs() {
     export XDG_RUNTIME_DIR="$xdg_dir/run" || exit 3
     export EE_EMBED_DOWNLOAD=off || exit 3
 }
-
-fi

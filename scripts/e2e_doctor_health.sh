@@ -21,13 +21,24 @@ FAILURES=0
 
 # shellcheck source=scripts/lib/e2e_tmproot.sh
 source "$ROOT/scripts/lib/e2e_tmproot.sh" || exit 3
-ee_isolate_data_dirs "$ARTIFACT_ROOT"
+ee_isolate_data_dirs "$ARTIFACT_ROOT" || exit 3
 mkdir -p "${WORKSPACE}" "${STDOUT_DIR}" "${STDERR_DIR}" "${TOOL_DIR}" || exit 3
 
 if ! command -v jq >/dev/null 2>&1; then
     printf '%s\n' '{"schema":"ee.test_event.v1","test_id":"doctor_health_e2e","kind":"assert_result","fields":{"label":"jq_available","status":"fail","first_failure_diagnosis":"jq executable missing before harness init","stdout_artifact_path":"","stderr_artifact_path":"stderr","schema_validation_status":"not_run","redaction_status":"not_run"}}' >&2
     exit 1
 fi
+
+# A partial log can still contain valid JSON. Persist each event before
+# reporting it, including the final verdict, even with errexit disabled.
+write_event() {
+    local kind="$1" event
+    shift
+    event="$(jq -cen --arg test_id "$TEST_ID" --arg kind "$kind" "$@" \
+        '{schema:"ee.test_event.v1",test_id:$test_id,kind:$kind,fields:($ARGS.named | del(.test_id,.kind))}')" || exit 3
+    printf '%s\n' "$event" >>"$EVENT_LOG" || exit 3
+    printf '%s\n' "$event" >&2 || exit 3
+}
 
 resolve_ee_bin() {
     if [ -n "${EE_BIN:-}" ]; then
@@ -45,18 +56,6 @@ resolve_ee_bin() {
     printf ''
 }
 
-EE_BIN="$(resolve_ee_bin || true)"
-if [ -z "${EE_BIN}" ] || [ ! -x "${EE_BIN}" ]; then
-    jq -cn \
-        --arg schema "ee.test_event.v1" \
-        --arg test_id "${TEST_ID}" \
-        --arg label "ee_binary_available" \
-        --arg diag "prebuilt ee binary missing; set EE_BIN or EE_BINARY" \
-        '{schema:$schema,test_id:$test_id,kind:"assert_result",fields:{label:$label,status:"fail",first_failure_diagnosis:$diag,stdout_artifact_path:"",stderr_artifact_path:"stderr",schema_validation_status:"not_run",redaction_status:"not_run"}}' \
-        | tee -a "${EVENT_LOG}" >&2
-    exit 1
-fi
-
 emit_event() {
     local kind="$1"
     local label="$2"
@@ -66,45 +65,35 @@ emit_event() {
     local stderr_path="$6"
     local schema_status="$7"
     local redaction_status="$8"
-    jq -cn \
-        --arg schema "ee.test_event.v1" \
-        --arg test_id "${TEST_ID}" \
-        --arg kind "${kind}" \
+    write_event "$kind" \
         --arg label "${label}" \
         --arg status "${status}" \
-        --arg diagnosis "${diagnosis}" \
-        --arg stdout_path "${stdout_path}" \
-        --arg stderr_path "${stderr_path}" \
-        --arg schema_status "${schema_status}" \
-        --arg redaction_status "${redaction_status}" \
-        '{schema:$schema,test_id:$test_id,kind:$kind,fields:{label:$label,status:$status,first_failure_diagnosis:$diagnosis,stdout_artifact_path:$stdout_path,stderr_artifact_path:$stderr_path,schema_validation_status:$schema_status,redaction_status:$redaction_status}}' \
-        | tee -a "${EVENT_LOG}" >&2
+        --arg first_failure_diagnosis "${diagnosis}" \
+        --arg stdout_artifact_path "${stdout_path}" \
+        --arg stderr_artifact_path "${stderr_path}" \
+        --arg schema_validation_status "${schema_status}" \
+        --arg redaction_status "${redaction_status}"
 }
+
+EE_BIN="$(resolve_ee_bin || true)"
+if [ ! -f "$EE_BIN" ] || [ ! -x "$EE_BIN" ]; then
+    emit_event "assert_result" "ee_binary_available" "fail" \
+        "prebuilt ee binary missing; set EE_BIN or EE_BINARY" "" "stderr" "not_run" "not_run"
+    exit 1
+fi
 
 emit_note() {
     local label="$1"
     local detail="$2"
     printf '[doctor-health-e2e][STEP] %s %s\n' "${label}" "${detail}" >&2
-    jq -cn \
-        --arg schema "ee.test_event.v1" \
-        --arg test_id "${TEST_ID}" \
-        --arg label "${label}" \
-        --arg detail "${detail}" \
-        '{schema:$schema,test_id:$test_id,kind:"step",fields:{label:$label,detail:$detail}}' \
-        | tee -a "${EVENT_LOG}" >&2
+    write_event step --arg label "$label" --arg detail "$detail"
 }
 
 emit_metric() {
     local label="$1"
     local json="$2"
     printf '[doctor-health-e2e][METRIC] %s %s\n' "${label}" "${json}" >&2
-    jq -cn \
-        --arg schema "ee.test_event.v1" \
-        --arg test_id "${TEST_ID}" \
-        --arg label "${label}" \
-        --argjson values "${json}" \
-        '{schema:$schema,test_id:$test_id,kind:"metric",fields:{label:$label,values:$values}}' \
-        | tee -a "${EVENT_LOG}" >&2
+    write_event metric --arg label "$label" --argjson values "${json:-null}"
 }
 
 emit_assert_result() {
@@ -227,7 +216,7 @@ json_or_null() {
 
 write_fake_rch() {
     local fake="${TOOL_DIR}/rch"
-    cat >"${fake}" <<'FAKE_RCH'
+    cat >"${fake}" <<'FAKE_RCH' || exit 3
 #!/usr/bin/env bash
 if [ "$1" = "status" ] && [ "$2" = "--workers" ] && [ "$3" = "--jobs" ] && [ "$4" = "--json" ]; then
     cat <<'JSON'
@@ -336,7 +325,7 @@ emit_note "cass_limited_advisory_probe" "forcing invalid EE_CASS_BINARY to simul
 # validate_import_binary rejects the basename before checking metadata.
 # Keep the fixture executable so the wrong name is the only intended fault.
 BAD_CASS="${TOOL_DIR}/not-cass"
-printf '#!/usr/bin/env bash\nexit 0\n' >"${BAD_CASS}"
+printf '#!/usr/bin/env bash\nexit 0\n' >"${BAD_CASS}" || exit 3
 if ! chmod +x "${BAD_CASS}"; then
     emit_assert_result "bad_cass_stub_executable" "fail" \
         "could not prepare the executable CASS fixture with an invalid name" \
@@ -377,14 +366,13 @@ else
     emit_assert_result "event_log_schema_shape" "fail" "event log contains a non ee.test_event.v1 entry" "${EVENT_LOG}" "" "failed"
 fi
 
-jq -cn \
-    --arg schema "ee.test_event.v1" \
-    --arg test_id "${TEST_ID}" \
+summary_status=pass
+if [ "$FAILURES" -ne 0 ]; then summary_status=fail; fi
+write_event summary \
     --arg artifact_root "${ARTIFACT_ROOT}" \
     --arg event_log "${EVENT_LOG}" \
     --argjson failures "${FAILURES}" \
-    '{schema:$schema,test_id:$test_id,kind:"summary",fields:{artifact_root:$artifact_root,event_log:$event_log,failures:$failures,status:(if $failures == 0 then "pass" else "fail" end)}}' \
-    | tee -a "${EVENT_LOG}" >&2
+    --arg status "$summary_status"
 
 printf 'doctor health e2e artifacts: %s\n' "${ARTIFACT_ROOT}" >&2
 if [ "${FAILURES}" -ne 0 ]; then

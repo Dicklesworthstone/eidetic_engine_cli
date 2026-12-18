@@ -43,6 +43,18 @@ SCRATCH_ROOT="$(mktemp -d "$SCRATCH_PARENT/ee-binary-resolution-test.XXXXXXXX")"
 FAKE_BIN="$SCRATCH_ROOT/bin"
 mkdir -p "$FAKE_BIN"
 
+# With automatic export, a parent shell can pass a source guard to a new
+# interpreter without the functions it guards. Start with no imported functions.
+env -i PATH="$PATH" _EE_TMPROOT_SOURCED=1 HOME="$SCRATCH_ROOT/parent" \
+    EE_DATABASE_PATH="$SCRATCH_ROOT/parent.db" EE_INDEX_DIR="$SCRATCH_ROOT/parent-index" \
+    "$BASH" -su -- "$REPO_ROOT/scripts/lib/e2e_tmproot.sh" "$SCRATCH_ROOT/fresh-shell" <<'BASH'
+source "$1" || exit 1
+ee_isolate_data_dirs "$2" || exit 1
+[[ "$HOME" == "$2/home" && "$XDG_DATA_HOME" == "$2/xdg/data" &&
+   -z "${EE_DATABASE_PATH+set}" && -z "${EE_INDEX_DIR+set}" ]]
+BASH
+printf 'ok fresh shell isolates storage despite an inherited source guard\n'
+
 # Every storage override wins over HOME and XDG in the CLI. Keep model
 # fixtures accessible while discarding paths into the parent environment.
 (
