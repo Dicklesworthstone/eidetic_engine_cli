@@ -490,6 +490,84 @@ doctor_fixture_healthy_store() {
     doctor_fixture_assert_health_report "$fm_id" "$base/doctor-healthy.json"
 }
 
+# A missing snapshot is healthy until there are visible links. For the stale
+# case publish the one-link snapshot before adding a second link.
+doctor_fixture_graph_source() {
+    local fm_id="${1:?fm id required}" state="${2:?snapshot state required}"
+    local ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}" target base first next n
+    target="$(ee_storage_root "$(doctor_fixture_target)")"
+    doctor_fixture_prepare_target "$target"
+    base="$target/.fixture_baseline"
+    ee_isolate_data_dirs "$base"
+    doctor_fixture_healthy_store "$fm_id" "$target" "$ee_bin"
+    first="$(jq -er '.data.memoryId' "$base/remember.json")"
+    "$ee_bin" doctor --workspace "$target" --full --json > "$base/empty.json"
+    jq -es 'length == 1 and .[0].success == true and any(.[0].data.checks[];
+        .name == "graph_snapshot" and .severity == "ok" and
+        (.message | contains("No visible memory links")))' "$base/empty.json" >/dev/null
+
+    local notes=("Check the backup manifest before marking it complete.")
+    case "$state" in
+        not_found) ;;
+        stale) notes+=("Use owner-only access for private scratch directories.") ;;
+        *) return 2 ;;
+    esac
+    for n in "${!notes[@]}"; do
+        "$ee_bin" remember "${notes[$n]}" --level procedural --kind rule \
+            --workspace "$target" --json > "$base/memory-$n.json"
+        next="$(jq -er '.data.memoryId' "$base/memory-$n.json")"
+        "$ee_bin" link "$first" "$next" --relation supports --workspace "$target" --json > "$base/link-$n.json"
+        jq -es 'length == 1 and .[0].success == true and .[0].data.persisted == true
+            and .[0].data.changed == true' "$base/link-$n.json" >/dev/null
+        if [ "$state" = stale ] && [ "$n" = 0 ]; then
+            "$ee_bin" graph centrality-refresh --workspace "$target" --json > "$base/refresh.json"
+            jq -es 'length == 1 and .[0].success == true and (.[0].data |
+                .status == "refreshed" and .graph.edgeCount == 1 and .snapshot.status == "valid"
+                and .snapshot.sourceGeneration == 1)' "$base/refresh.json" >/dev/null
+        fi
+    done
+    "$ee_bin" index rebuild --workspace "$target" --json > "$base/index.json"
+    doctor_fixture_corrupt "$fm_id" P1 graph_subsystem
+}
+
+doctor_fixture_assert_graph_guidance() {
+    local fm_id="${1:?fm id required}" state="${2:?snapshot state required}"
+    local ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}" target base expected phase
+    target="$(doctor_fixture_target)"
+    base="$target/.fixture_baseline"
+    ee_isolate_data_dirs "$base"
+    test -f "$(doctor_fixture_marker_dir "$target")/$fm_id.json"
+    case "$state" in
+        not_found) expected="1|0|0" ;;
+        stale) expected="2|1|1" ;;
+        *) return 2 ;;
+    esac
+    test "$(sqlite3 -readonly "$target/.ee/ee.db" "
+        SELECT (SELECT count(*) FROM memory_links), count(*), coalesce(max(source_generation),0)
+        FROM graph_snapshots WHERE graph_type='memory_links';")" = "$expected"
+    for phase in before after; do
+        "$ee_bin" doctor --workspace "$target" --full --json > "$base/graph-$phase.json"
+        jq -es --arg state "$state" '
+            length == 1 and (.[0] | .schema == "ee.response.v2" and .success == true and
+                (has("error") | not) and .data.command == "doctor" and .data.healthy == true and
+                any(.data.checks[]; .name == "graph_snapshot" and .tier == "advisory" and
+                    .severity == "warning" and .errorCode == "EE-E304" and
+                    (.message | contains("snapshot is " + $state + ".")) and
+                    .repair == "ee graph centrality-refresh --workspace . --json"))
+        ' "$base/graph-$phase.json" >/dev/null
+        doctor_fixture_content_digest "$target" | cmp "$base/before.sha256" -
+        if [ "$phase" = before ]; then
+            "$ee_bin" doctor --workspace "$target" --fix --json > "$base/graph-fix.json"
+            doctor_fixture_fix_receipt "$base/graph-fix.json" 0
+            jq -e '.data | .fixerResultCount == 1 and .actionCount == 1 and
+                (.fixerResults[0] | .findingCode == "graph_snapshot_stale" and
+                    .operation == "run_graph_refresh" and .outcome == "guidance_recorded")
+            ' "$base/graph-fix.json" >/dev/null
+            doctor_fixture_content_digest "$target" | cmp "$base/before.sha256" -
+        fi
+    done
+}
+
 # Keep the healthy database outside the selected path. This allows a fixture
 # to expose a single new main file or a lone WAL without editing the original.
 doctor_fixture_seed_image() (
@@ -653,7 +731,11 @@ doctor_fixture_assert_report_only() {
     local before="" doctor_args=(--json) filter fix_exit=0
     if [ "$view" = "full" ]; then
         doctor_args=(--full --json)
-        filter='any(.data.checks[]; .name == $check and .errorCode == $code and (.severity == "warning" or .severity == "error"))'
+        # Limited CASS is a healthy advisory. The CLI retains its code and
+        # skips dispatch because the check is healthy.
+        filter='any(.data.checks[]; .name == $check and .errorCode == $code and
+            (if $check == "cass" and $code == "EE-E507" then .severity == "ok" and .tier == "advisory"
+             else .severity == "warning" or .severity == "error" end))'
     else
         filter='any(.data.actionable[]?; .name == $check and .errorCode == $code)'
     fi
@@ -759,7 +841,7 @@ doctor_fixture_label() {
 # directions: more untested fixtures than the pin fails (a new fixture must
 # arrive classified), and fewer also fails until the pin is lowered in the same
 # commit that classified the fixture, so the pin can only move down.
-DOCTOR_FIXTURE_PIN_UNCLASSIFIED=3
+DOCTOR_FIXTURE_PIN_UNCLASSIFIED=0
 DOCTOR_FIXTURE_PIN_UNRESOLVED=0
 # OUT-OF-SCOPE fixtures are pinned by EXACT id (bd-2oh15 ruling on c9985), so
 # relabelling a fixture OUT-OF-SCOPE can never be used to satisfy the pins

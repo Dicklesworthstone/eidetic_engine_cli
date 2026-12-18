@@ -483,9 +483,12 @@ class UntestedRatchetContract(unittest.TestCase):
         self.root = Path(tempfile.mkdtemp(prefix=self._testMethodName + "-", dir=evidence_root))
         self.manifest = json.loads((HERE / "manifest.json").read_text())
 
-    def ratchet(self, src):
-        command = ["bash", "-c", 'set -euo pipefail; source "$1"; doctor_fixture_untested_ratchet ratchet-control "$2"',
-                   "ratchet-control", str(HERE / "lib.sh"), str(src)]
+    def ratchet(self, src, *, stale_pin=False):
+        command = ["bash", "-c", 'set -euo pipefail; source "$1"; '
+                   'if [ "$3" = stale ]; then DOCTOR_FIXTURE_PIN_UNCLASSIFIED=1; fi; '
+                   'doctor_fixture_untested_ratchet ratchet-control "$2"',
+                   "ratchet-control", str(HERE / "lib.sh"), str(src),
+                   "stale" if stale_pin else "actual"]
         result = subprocess.run(command, capture_output=True, text=True, timeout=60,
                                 shell=False, check=False)
         (self.root / "ratchet.receipt.json").write_text(json.dumps({
@@ -525,14 +528,13 @@ class UntestedRatchetContract(unittest.TestCase):
         self.assertIn("ratchet exceeded", result.stderr)
 
     def test_classified_fixture_with_unlowered_pin_is_rejected(self):
-        result = self.ratchet(self.planted(("UNCLASSIFIED", "REPAIR")))
+        result = self.ratchet(HERE, stale_pin=True)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("pin is stale", result.stderr)
 
     def test_new_out_of_scope_id_cannot_satisfy_the_pin(self):
-        # Relabelling an UNCLASSIFIED fixture OUT-OF-SCOPE would lower the
-        # UNCLASSIFIED count; the exact-id set must reject it.
-        result = self.ratchet(self.planted(("UNCLASSIFIED", "OUT-OF-SCOPE")))
+        # Neither untested count changes. The exact-id set must reject it.
+        result = self.ratchet(self.planted(("GUIDANCE-ONLY", "OUT-OF-SCOPE")))
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("OUT-OF-SCOPE set changed", result.stderr)
 

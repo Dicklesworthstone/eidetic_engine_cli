@@ -241,6 +241,20 @@ fn doctor_fixtures_scored_population_is_well_formed_and_maps_to_manifest() {
             "{fm_id}: detected_by must be null or name a check"
         );
         let mapped = row["fixtures"].as_array().expect("fixtures array");
+        // Runtime initialization has its own Rust error-boundary test. Every
+        // other P0 needs an executable case, even if the only safe response
+        // is manual recovery advice.
+        if severity == "P0" && fm_id != "pop-runtime-unavailable" {
+            assert!(
+                mapped.iter().any(|id| {
+                    id.as_str()
+                        .and_then(|id| fixtures.get(id))
+                        .and_then(|fixture| fixture["label"].as_str())
+                        .is_some_and(|label| COVERAGE_LABELS.contains(&label))
+                }),
+                "{fm_id}: missing P0 recovery fixture"
+            );
+        }
         let gap_reason = row["gap_reason"].as_str().unwrap_or("");
         if mapped.is_empty() && severity != "P2" {
             assert!(
@@ -511,9 +525,9 @@ fn doctor_fixtures_labels_match_what_the_scripts_do() {
             // record manual guidance and must still leave the damage reported.
             "GUIDANCE-ONLY" => assert!(
                 assert.contains("doctor_fixture_assert_report_only ")
+                    || assert.contains("doctor_fixture_assert_graph_guidance ")
                     || assert.contains("doctor_fixture_assert_guidance_only "),
-                "{id}: GUIDANCE-ONLY must use doctor_fixture_assert_report_only or \
-                 doctor_fixture_assert_guidance_only"
+                "{id}: GUIDANCE-ONLY needs a report-only or guidance assertion"
             ),
             "NOT-DETECTED" => assert!(
                 assert.contains("doctor_fixture_assert_pinned_gap "),
@@ -577,6 +591,37 @@ fn doctor_fixtures_pinned_gaps_are_never_coverage() {
 #[test]
 fn doctor_fixtures_preserve_a_newer_index_beside_an_older_wal() {
     run_cli_fixture("fm-state_files-sqlite-wal-shm-sidecar-drift");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_fixtures_preserve_orphaned_wal_instead_of_initializing() {
+    run_cli_fixture("fm-state_files-missing-database-with-wal");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_fixtures_preserve_a_database_with_a_damaged_header() {
+    run_cli_fixture("fm-state_files-invalid-database-header");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_fixtures_refuse_repairs_on_a_foreign_database() {
+    run_cli_fixture("fm-state_files-workspace-identity-mismatch");
+}
+
+#[cfg(all(unix, feature = "graph"))]
+#[test]
+fn doctor_fixtures_distinguish_missing_and_stale_graph_snapshots() {
+    run_cli_fixture("fm-graph_subsystem-snapshot-missing");
+    run_cli_fixture("fm-graph_subsystem-snapshot-stale");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_fixtures_keep_limited_cass_advisory() {
+    run_cli_fixture("fm-cass_integration-cass_unavailable-contract-mismatch");
 }
 
 #[cfg(unix)]

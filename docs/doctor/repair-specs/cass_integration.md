@@ -18,12 +18,12 @@ Labels, fields and the coverage rule are defined in
 
 ## fm-cass_integration-cass_unavailable-contract-mismatch
 
-- **Label:** UNCLASSIFIED
+- **Label:** GUIDANCE-ONLY
 - **Severity:** P1. Scored P1 as `pop-cass-contract_mismatch`.
-- **Detector:** Not measured by this fixture. The inventory shows `cass` reports EE-E507, which `doctor --fix` dispatches to `fix_cass_integration_drift`.
-- **Real trigger:** Not yet built.
-- **Repair:** Not classified.
-- **Undo:** Not classified.
-- **Oracle:** None yet. `assert.sh` checks only the marker.
-- **Negative control:** None yet.
-- **Pinned sha:** None. Marker-only; no binary measured.
+- **Detector:** The full `cass` advisory carries EE-E507, `cass_limited` and severity `ok`.
+- **Real trigger:** Set `EE_CASS_BINARY` to an executable with a disallowed basename. The executable leaves evidence if invoked.
+- **Repair:** The full report recommends `cass health`. Dispatch skips healthy checks before resolving their fixer, so `--fix` records zero actions.
+- **Undo:** No change to restore. Check the original store digest.
+- **Oracle:** Require EE-E507 before and after the fix, a healthy core, no fixer results and no execution of the rejected path.
+- **Negative control:** With no CASS binary on PATH and no override, the same workspace reports EE-E506.
+- **Pinned sha:** Verified with 0.20.1 at `31bd1e1ff5` under Bash 3.2 and 5.

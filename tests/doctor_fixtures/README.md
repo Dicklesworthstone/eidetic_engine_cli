@@ -101,8 +101,10 @@ can only describe (the truncated-database fixture uses it). The fixtures
 labelled REPAIR, GUIDANCE-ONLY and NOT-DETECTED in `manifest.json` build their
 named corruption for real (NOT-DETECTED and PINNED-DEFECT pin a gap and are not
 coverage).
-The remaining UNCLASSIFIED fixtures (count pinned in `lib.sh`) and the two
-OUT-OF-SCOPE fixtures still write markers only.
+Both UNCLASSIFIED and UNRESOLVED counts are pinned to zero in `lib.sh`.
+Only the two OUT-OF-SCOPE fixtures still write markers alone. The graph
+fixtures verify guidance for missing and stale snapshots. A limited CASS
+binary is a healthy advisory that causes no fixer dispatch.
 
 The shared helper checks the full core health report after a completed fix.
 Each fixture must separately demonstrate its own detector and repair. Fixture

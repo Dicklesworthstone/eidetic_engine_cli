@@ -25,40 +25,40 @@ legacy snapshots emit `EE-E304`. This code maps only the `graph_snapshot` check
 to `graph_snapshot_stale`. `ee doctor --fix` records **AutoGuidance**, never a
 completed graph repair: run the supplied workspace-specific
 `ee graph centrality-refresh --workspace <path> --json`, then inspect
-`ee doctor --workspace <path> --json`. The refresh command performs the existing
+`ee doctor --workspace <path> --full --json`. The refresh command performs the existing
 transactional snapshot publication, archive audit, and algorithm-cache
 invalidation. If the final source link was removed, refresh publishes an empty
 replacement, clearing the old scores; an initially empty graph needs no
 snapshot. Dry runs do not publish replacements.
 
 Regression coverage lives in `src/graph/mod.rs`, `src/core/doctor.rs`,
-`src/core/doctor_fixers.rs`, and `src/core/graph_diff.rs`. The historical shell
-fixtures below have not been upgraded or measured by this change; these code
-changes do not count as a pinned fixture execution or database undo coverage.
+`src/core/doctor_fixers.rs`, and `src/core/graph_diff.rs`. The shell fixtures
+verify that the advisory leaves the graph and its source intact. Only an
+explicit refresh publishes a new snapshot.
 
 ## fm-graph_subsystem-snapshot-stale
 
-- **Label:** UNCLASSIFIED
+- **Label:** GUIDANCE-ONLY
 - **Severity:** P1. Scored P1 as `pop-graph_snapshot-stale` in `docs/doctor/failure_mode_scores.jsonl`.
-- **Detector:** Implemented by `graph_snapshot` (`EE-E304`), as described above. This shell fixture remains unmeasured.
-- **Real trigger:** Not yet built.
-- **Repair:** AutoGuidance for the audited `graph centrality-refresh` command; no automatic database undo is claimed.
-- **Undo:** Not classified.
-- **Oracle:** None yet. `assert.sh` checks only the marker.
-- **Negative control:** None yet.
-- **Pinned sha:** None. Marker-only; no binary measured.
+- **Detector:** The full report shows an advisory `graph_snapshot` warning with `EE-E304` and status `stale`.
+- **Real trigger:** Publish a valid one-link snapshot, add a second link and rebuild the search index.
+- **Repair:** Record one `run_graph_refresh` guidance action for `graph_snapshot_stale`. The operator runs the refresh.
+- **Undo:** The guidance leaves the original snapshot and links intact.
+- **Oracle:** Independently count two links and one snapshot at generation one. Require a healthy core, the same advisory before and after the fix, and unchanged workspace bytes throughout.
+- **Negative control:** The publication receipt must show one edge and a valid snapshot before the second link is added.
+- **Pinned sha:** Verified with 0.20.1 at `31bd1e1ff5`. A separate explicit refresh published generation two and cleared the advisory.
 
 ## fm-graph_subsystem-snapshot-missing
 
-- **Label:** UNCLASSIFIED
+- **Label:** GUIDANCE-ONLY
 - **Severity:** P1. Scored P1 as `pop-graph_snapshot-missing`.
-- **Detector:** Implemented by `graph_snapshot` (`EE-E304`) when visible source links exist. An empty source without a snapshot is healthy. This shell fixture remains unmeasured.
-- **Real trigger:** Not yet built.
-- **Repair:** AutoGuidance for the audited `graph centrality-refresh` command.
-- **Undo:** Not classified.
-- **Oracle:** None yet. `assert.sh` checks only the marker.
-- **Negative control:** None yet.
-- **Pinned sha:** None. Marker-only; no binary measured.
+- **Detector:** The full report shows an advisory `graph_snapshot` warning with `EE-E304` and status `not_found`.
+- **Real trigger:** Link two persisted memories and rebuild the search index without publishing graph metrics.
+- **Repair:** Record one `run_graph_refresh` guidance action for `graph_snapshot_stale`.
+- **Undo:** No snapshot is created or restored by guidance.
+- **Oracle:** Independently check one link and zero snapshots. Require the same advisory and unchanged workspace bytes before and after the fix.
+- **Negative control:** A populated memory store without any links has a healthy graph check.
+- **Pinned sha:** Verified with 0.20.1 at `31bd1e1ff5`. A separate explicit refresh published generation one and cleared the advisory.
 
 ## fm-graph_subsystem-snapshot-write-lock-held
 

@@ -133,7 +133,7 @@
       "id": "fm-cass_integration-cass_unavailable-contract-mismatch",
       "severity": "P1",
       "subsystem": "cass_integration",
-      "label": "UNCLASSIFIED",
+      "label": "GUIDANCE-ONLY",
       "spec": "docs/doctor/repair-specs/cass_integration.md"
     },
     {
@@ -154,14 +154,14 @@
       "id": "fm-graph_subsystem-snapshot-stale",
       "severity": "P1",
       "subsystem": "graph_subsystem",
-      "label": "UNCLASSIFIED",
+      "label": "GUIDANCE-ONLY",
       "spec": "docs/doctor/repair-specs/graph_subsystem.md"
     },
     {
       "id": "fm-graph_subsystem-snapshot-missing",
       "severity": "P1",
       "subsystem": "graph_subsystem",
-      "label": "UNCLASSIFIED",
+      "label": "GUIDANCE-ONLY",
       "spec": "docs/doctor/repair-specs/graph_subsystem.md"
     },
     {
