@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Shrink-only ratchet for shell E2E `ee` data-dir isolation (bd-xuznt).
 
-Shell E2E, doctor verification, benchmark and release probe scripts
+Shell E2E, Doctor verification and fixture scripts, benchmarks and release probes
 that invoke `ee` must isolate `HOME` and the `XDG_*` data/config/cache/state
 directories (plus `EE_EMBED_DOWNLOAD=off` by default) so running a shell E2E
 never reads or mutates the operator's live `~/.local/share/ee` store, global
@@ -29,6 +29,7 @@ from pathlib import Path
 
 BASELINE = "tests/fixtures/ee_shell_spawn_isolation_baseline.tsv"
 E2E_LIB = "scripts/e2e_lib"
+DOCTOR_FIXTURES = "tests/doctor_fixtures"
 SCRIPT_DIR_ASSIGNMENT = 'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"'
 
 SPAWN_PATTERNS = (
@@ -44,6 +45,9 @@ SPAWN_PATTERNS = (
     re.compile(r"\bee_assert_(?:ok|fail|json|exit)\b"),
     re.compile(r"\binvoke_ee\b"),
     re.compile(r"\bee_resolve_(?:fixture_)?binary\b"),
+    # These helpers perform their own setup and dispatch inside lib.sh.
+    # Keep them in the indirect inventory even without a visible CLI call.
+    re.compile(r"(?m)^\s*doctor_fixture_(?:assert|graph_source|assert_graph_guidance)\b"),
 )
 
 SETUP = {
@@ -106,6 +110,8 @@ STANDALONE = re.compile(
 )
 EE_COMMAND = re.compile(
     r"""\$\{?(?:REAL_EE|LIVE_EE_BIN|EE_BIN(?:ARY|_RESOLVED|_ABS)?)\}?|ee|"""
+    r"""\$(?:ee_bin|\{ee_bin\}|EE_DOCTOR_FIXTURE_BINARY|\{EE_DOCTOR_FIXTURE_BINARY(?::-ee)?\})|"""
+    r"""doctor_fixture_(?:healthy_store|seed_image|under_condition|assert_(?:pinned_gap|report_only|guidance_only))|"""
     r"""harness_ee(?:_with_env|_expect_error|_timed)?|run_ee(?:_json)?(?:_env)?|"""
     r"""ee_json|ee_global|ee_(?:in_)?workspace|"""
     r"""run_capture|capture_ee|ee_capture|invoke_ee|ee_assert_(?:ok|fail|json|exit)"""
@@ -179,7 +185,7 @@ def split_substitutions(line: str) -> tuple[str, list[str]]:
         return line, []
     children = []
     outer = []
-    offset = 0
+    offset = begin = body = 0
     quote = ""
     parents: list[tuple[str, str]] = []
     escaped = -1
@@ -248,7 +254,9 @@ def split_substitutions(line: str) -> tuple[str, list[str]]:
     return "".join(outer), children
 
 
-def launches(line: str) -> Iterator[tuple[set[str], set[str], set[str], bool, bool]]:
+def launches(
+    line: str, *, fixture: bool = False,
+) -> Iterator[tuple[set[str], set[str], set[str], bool, bool]]:
     """Yield shell and env assignments, unsets, clear flag and unknown env changes."""
     pending = list(reversed(command_parts(line)))
     while pending:
@@ -271,6 +279,7 @@ def launches(line: str) -> Iterator[tuple[set[str], set[str], set[str], bool, bo
         dynamic = False
         options = True
         via_env = False
+        unknown_executable = False
         args = command[spawn.end():]
         pos = 0
         # Consume an option's operand before looking for the executable.
@@ -285,9 +294,17 @@ def launches(line: str) -> Iterator[tuple[set[str], set[str], set[str], bool, bo
             # Match the complete executable after shell quote removal. Only
             # env treats a quoted NOTE=/bin/ee argument as an assignment.
             assignment = "=" in arg if via_env else bool(ASSIGNMENT.fullmatch(word[0].rstrip()))
+            # condition.sh runs the harness-supplied command. Its executable
+            # and any additional environment overrides are unknown here.
+            # Do not mistake forwarded arguments to another executable
+            # (env -i ... "$br_bin" "$@") for a command in their own right.
+            if fixture and not unknown_executable and arg in ("$@", "${@}"):
+                yield assigned, restored, removed, clear, True
+                break
             if not assignment and not arg.startswith("-") and (
                 arg.endswith("/ee") or EE_COMMAND.fullmatch(arg)
             ):
+                dynamic |= arg == "doctor_fixture_under_condition"
                 yield assigned, restored, removed, clear, dynamic
                 break
             if not via_env:
@@ -336,15 +353,16 @@ def launches(line: str) -> Iterator[tuple[set[str], set[str], set[str], bool, bo
                     restored.add(name)
             elif "$" in arg:
                 dynamic = True
+                unknown_executable = True
             else:
                 # "env echo ee" runs echo, not ee.
                 break
 
 
-def spawns_ee(text: str) -> bool:
+def spawns_ee(text: str, *, fixture: bool = False) -> bool:
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
     return any(pattern.search(code) for pattern in SPAWN_PATTERNS) or any(
-        any(launches(line))
+        any(launches(line, fixture=fixture))
         for line in group_captures([FUNCTION.sub("", s).lstrip() for s in shell_lines(text)])
     )
 
@@ -388,8 +406,7 @@ def command_parts(line: str) -> list[tuple[str, str]]:
     return parts
 
 
-def isolation_status(text: str, *, script_dir: Path | None = None) -> str:
-    """Follow straight-line setup, including the common main -> setup idiom."""
+def script_body(text: str) -> tuple[list[str], dict[str, list[str]]]:
     functions: dict[str, list[str]] = {}
     commands: list[str] = []
     body = commands
@@ -407,14 +424,46 @@ def isolation_status(text: str, *, script_dir: Path | None = None) -> str:
             body = commands
             continue
         body.append(line)
+    return commands, functions
 
+
+def fixture_setup_helpers(library: str) -> frozenset[str]:
+    """Verify the setup chain in lib.sh before trusting it at a call site."""
+    # The shared imports precede the first definition. Probe each function
+    # with a subsequent launch in the caller, so a helper that only prints
+    # a path, or isolates a subshell, cannot establish isolation.
+    preamble = []
+    for line in shell_lines(library):
+        if FUNCTION.match(line):
+            break
+        preamble.append(line)
+    _, functions = script_body(library)
+    verified = set()
+    for name in ("doctor_fixture_prepare_target", "doctor_fixture_isolate"):
+        if name not in functions:
+            continue
+        commands = [*preamble, f'{name} "$target"', 'ee doctor']
+        overrides: set[str] = set()
+        status = check_commands(commands, functions, set(), REDIRECTS.copy(), (), overrides)
+        if status == "isolated" and not overrides:
+            verified.add(name)
+    return frozenset(verified)
+
+
+def isolation_status(
+    text: str, *, script_dir: Path | None = None, fixture_helpers: frozenset[str] = frozenset(),
+) -> str:
+    """Follow straight-line setup, including the common main -> setup idiom."""
+    commands, functions = script_body(text)
     overrides: set[str] = set()
     # The five roots need explicit setup. Optional redirects start with no
     # observed assignment, but an export can supersede even a valid setup.
     # Before the first workspace there is no saved redirect to restore.
     trusted = REDIRECTS.union(SAVED_ROOTS.values())
     loaded = {E2E_LIB} if script_dir == Path(E2E_LIB) else set()
-    status = check_commands(commands, functions, loaded, trusted, (), overrides)
+    if script_dir and script_dir.parent == Path(DOCTOR_FIXTURES) and script_dir.name.startswith("fm-"):
+        loaded.add(DOCTOR_FIXTURES)
+    status = check_commands(commands, functions, loaded, trusted, (), overrides, fixture_helpers)
     return "unresolved" if overrides and status == "isolated" else status
 
 
@@ -433,6 +482,7 @@ def group_captures(lines: list[str]) -> Iterator[str]:
 def check_commands(
     commands: list[str], functions: dict[str, list[str]], loaded: set[str],
     trusted: set[str], ancestors: tuple[str, ...], overrides: set[str],
+    fixture_helpers: frozenset[str] = frozenset(),
 ) -> str:
     branches: list[tuple[set[str], set[str]]] = []
     case_entries: list[tuple[set[str], set[str]]] = []
@@ -454,10 +504,16 @@ def check_commands(
         # Changes within one substitution reach later commands there, never
         # a sibling substitution or the parent.
         binds_script_dir = line == SCRIPT_DIR_ASSIGNMENT
+        fixture = DOCTOR_FIXTURES in loaded
+        fixture_source = fixture and (
+            line == '. "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"'
+            or ("SCRIPT_DIR" in trusted and line == '. "$SCRIPT_DIR/../lib.sh"')
+        )
         line, children = ("", [line]) if scope == "background" else split_substitutions(line)
         for body in children:
             child = check_commands(
-                body.splitlines(), functions, loaded.copy(), trusted.copy(), callers, overrides
+                body.splitlines(), functions, loaded.copy(), trusted.copy(), callers, overrides,
+                fixture_helpers,
             )
             if child == "unisolated":
                 return child
@@ -519,7 +575,8 @@ def check_commands(
             continue
         if scope != "parent":
             child_loaded, child_trusted = loaded.copy(), trusted.copy()
-            child = check_commands([line], functions, child_loaded, child_trusted, callers, overrides)
+            child = check_commands([line], functions, child_loaded, child_trusted, callers, overrides,
+                                   fixture_helpers)
             if child == "unisolated":
                 return child
             dispatched |= child == "isolated"
@@ -530,7 +587,7 @@ def check_commands(
         if word in functions and word not in callers:
             enqueue(functions[word], (*callers, word))
             continue
-        for assigned, restored, removed, clear, dynamic in launches(line):
+        for assigned, restored, removed, clear, dynamic in launches(line, fixture=fixture):
             dispatched = True
             if dynamic:
                 overrides.add("env")
@@ -550,6 +607,10 @@ def check_commands(
             overrides.update(redirects, ((assigned - removed) | restored) & (ROOTS | REDIRECTS))
         if source := SOURCE.fullmatch(line):
             path = source[1]
+            if fixture_source:
+                loaded.update(fixture_helpers)
+            elif fixture and path.endswith("/env.sh"):
+                overrides.add("fixture_environment")
             for library, helpers in SETUP.items():
                 if path.endswith("/" + library):
                     loaded.update(helpers)
@@ -635,6 +696,7 @@ def candidate_scripts(root: Path) -> list[Path]:
             if (scripts_dir / name).is_file():
                 found.append(scripts_dir / name)
     found.extend(sorted(root.glob("tests/e2e*.sh")))
+    found.extend(sorted(root.glob(f"{DOCTOR_FIXTURES}/fm-*/*.sh")))
     found.extend(sorted(root.glob("tests/fixtures/corpus/*_seed.sh")))
     return found
 
@@ -643,13 +705,15 @@ def census(root: Path) -> tuple[dict[str, int], int, list[str]]:
     counts: dict[str, int] = {}
     spawn_files = 0
     unresolved: list[str] = []
+    library = root / DOCTOR_FIXTURES / "lib.sh"
+    helpers = fixture_setup_helpers(library.read_text(encoding="utf-8") if library.is_file() else "")
     for path in candidate_scripts(root):
         text = path.read_text(encoding="utf-8")
-        if not spawns_ee(text):
+        relative = path.relative_to(root)
+        if not spawns_ee(text, fixture=relative.parent.parent == Path(DOCTOR_FIXTURES)):
             continue
         spawn_files += 1
-        relative = path.relative_to(root)
-        status = isolation_status(text, script_dir=relative.parent)
+        status = isolation_status(text, script_dir=relative.parent, fixture_helpers=helpers)
         rel = relative.as_posix()
         if status == "unisolated":
             counts[rel] = 1
@@ -1040,6 +1104,70 @@ def self_test() -> int:
     arm("Python binary handoff stays in inventory",
         spawns_ee(driver) and isolation_status(driver) == "unresolved")
     arm("a log description alone is not a launch", not spawns_ee('command="resolve ee binary"'))
+    fixture_dir = Path(DOCTOR_FIXTURES) / "fm-example"
+    fixture_source = SCRIPT_DIR_ASSIGNMENT + '\n. "$SCRIPT_DIR/../lib.sh"\n'
+    fixture_setup = 'doctor_fixture_prepare_target "$target"\n'
+    fixture_assert = 'doctor_fixture_isolate "$target"\n'
+    helpers = fixture_setup_helpers(
+        source + 'doctor_fixture_prepare_target() { doctor_fixture_isolate "$1"; }\n'
+        'doctor_fixture_isolate() { ee_isolate_data_dirs "$1"; }\n'
+    )
+    arm("verified Doctor helpers include the nested call",
+        helpers == {"doctor_fixture_prepare_target", "doctor_fixture_isolate"})
+    for body in ('mkdir -p "$1"', 'out=$(ee_isolate_data_dirs "$1")',
+                 'ee doctor; ee_isolate_data_dirs "$1"'):
+        arm(f"ineffective Doctor helper {body!r}",
+            not fixture_setup_helpers(source + 'doctor_fixture_prepare_target() { ' + body + '; }\n'))
+
+    def fixture_status(script: str) -> str:
+        return isolation_status(script, script_dir=fixture_dir, fixture_helpers=helpers)
+
+    for call in (
+        '"$ee_bin" init',
+        '"${EE_DOCTOR_FIXTURE_BINARY:-ee}" doctor',
+        'doctor_fixture_seed_image "$FM" "$target"',
+        'doctor_fixture_healthy_store "$FM" "$target" "$ee_bin"',
+        'doctor_fixture_assert_report_only "$FM" cass EE-E507 full -',
+    ):
+        arm(f"inventory Doctor entry {call}", spawns_ee(call, fixture=True))
+        arm(f"Doctor entry needs setup before {call}",
+            fixture_status(fixture_source + call + "\n" + fixture_setup) == "unisolated")
+        arm(f"Doctor entry has a prepared target before {call}",
+            fixture_status(fixture_source + fixture_setup + call) == "isolated")
+    conditioned = 'doctor_fixture_under_condition "$src" "$target" "$EE_BIN" doctor'
+    arm("condition wrapper needs setup and remains indirect",
+        fixture_status(conditioned) == "unisolated"
+        and fixture_status(fixture_source + fixture_setup + conditioned) == "unresolved")
+    handoff = 'exec "$@"'
+    inline_source = '. "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"\n'
+    arm("fixture handoff is a launch only in its fixture context",
+        spawns_ee(handoff, fixture=True) and not spawns_ee(handoff))
+    arm("handed-off commands require isolation even when the executable is unknown",
+        fixture_status(inline_source + handoff) == "unisolated")
+    arm("protected condition handoff stays dynamic",
+        fixture_status(inline_source + fixture_assert + handoff) == "unresolved")
+    arm("forwarding argv to br is not a second launch",
+        not spawns_ee('env -i HOME="$base" "$br_bin" "$@"', fixture=True))
+    arm("env clearing prior isolation still exposes a forwarded command",
+        fixture_status(fixture_source + fixture_assert + 'env -i "$@"') == "unisolated")
+    arm("loading the library alone does not protect a fixture",
+        fixture_status(fixture_source + 'ee doctor') == "unisolated")
+    arm("a library without an effective helper does not protect a fixture",
+        isolation_status(fixture_source + fixture_setup + 'ee doctor',
+                         script_dir=fixture_dir) == "unisolated")
+    arm("a sibling library outside the fixture tree cannot authorize a launch",
+        isolation_status(fixture_source + fixture_assert + 'ee doctor',
+                         script_dir=Path("tests/other/fm-example"), fixture_helpers=helpers) == "unisolated")
+    for prefix in (
+        'SCRIPT_DIR=/elsewhere\n. "$SCRIPT_DIR/../lib.sh"\n' + fixture_assert,
+        fixture_source + 'if ok; then ' + fixture_setup + 'fi\n',
+        fixture_source + 'ignored=$(doctor_fixture_isolate "$target")\n',
+        fixture_source + 'doctor_fixture_isolate() { true; }\n' + fixture_assert,
+    ):
+        arm("unverified Doctor setup cannot protect the caller " + repr(prefix),
+            fixture_status(prefix + '"$ee_bin" doctor') == "unisolated")
+    arm("fixture-specific selectors require a runtime check",
+        fixture_status(fixture_source + fixture_assert + '. "$base/env.sh"\nee doctor') == "unresolved")
     for command in (
         "exec ./ee status",
         'command -- "/tmp/test bin/ee" status',
