@@ -70,23 +70,19 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH='' cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 DEFAULT_AGENT_BUILD_ROOT="${EE_AGENT_BUILD_ROOT:-/Volumes/USBNVME16TB/temp_agent_space}"
 BUDGETS_FILE="$PROJECT_ROOT/benches/budgets.toml"
 BASELINE_FILE="${EE_BENCH_BASELINE_FILE:-$PROJECT_ROOT/benches/baselines/v0.1.json}"
 WORKLOAD_FILE="$PROJECT_ROOT/tests/fixtures/swarm_scale/workloads.json"
-if [ "$(uname -s 2>/dev/null || true)" = "Darwin" ] && [ -d "$DEFAULT_AGENT_BUILD_ROOT" ]; then
+TARGET_ROOT="${TMPDIR:-/tmp}/rch_target_ee_bench"
+if test "$(uname -s 2>/dev/null || true)" = Darwin && test -d "$DEFAULT_AGENT_BUILD_ROOT"; then
     mkdir -p "$DEFAULT_AGENT_BUILD_ROOT/cargo-target" "$DEFAULT_AGENT_BUILD_ROOT/tmp" 2>/dev/null || true
     export TMPDIR="${EE_AGENT_TMPDIR:-$DEFAULT_AGENT_BUILD_ROOT/tmp}"
-fi
-if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-    TARGET_ROOT="$CARGO_TARGET_DIR"
-elif [ "$(uname -s 2>/dev/null || true)" = "Darwin" ] && [ -d "$DEFAULT_AGENT_BUILD_ROOT" ]; then
     TARGET_ROOT="$DEFAULT_AGENT_BUILD_ROOT/cargo-target"
-else
-    TARGET_ROOT="${TMPDIR:-/tmp}/rch_target_ee_bench"
 fi
+TARGET_ROOT="${CARGO_TARGET_DIR:-$TARGET_ROOT}"
 CRITERION_DIR="$TARGET_ROOT/criterion"
 ARTIFACT_DIR="${EE_BENCH_ARTIFACT_DIR:-$TARGET_ROOT/ee-bench}"
 OUTPUT_FILE="${EE_BENCH_OUTPUT:-$ARTIFACT_DIR/ee-perf.v1.json}"
@@ -759,6 +755,26 @@ run_context_arena_mode_bench() {
     fi
 }
 
+# Keep the caller's toolchain environment for Cargo. The measured CLI must
+# never inherit a database or index override that outranks --workspace.
+# Prepare storage outside the timed section and reuse it for warm calls.
+prepare_smoke_home() {
+    smoke_home=$(mktemp -d "$1/runtime.XXXXXX") || exit 3
+    smoke_home=$(CDPATH='' cd "$smoke_home" && pwd -P) || exit 3
+    mkdir -p "$smoke_home/data" "$smoke_home/config" "$smoke_home/cache" "$smoke_home/state" || exit 3
+    (umask 077 && mkdir "$smoke_home/run") || exit 3
+    smoke_models="${EE_EMBED_MODEL_DIR:-${EE_EMBED_MODEL_FIXTURE_DIR:-}}"
+}
+
+run_smoke_ee() {
+    env -i PATH="$PATH" HOME="$smoke_home" USERPROFILE="$smoke_home" \
+        TMPDIR="$smoke_home" XDG_RUNTIME_DIR="$smoke_home/run" \
+        XDG_DATA_HOME="$smoke_home/data" XDG_CONFIG_HOME="$smoke_home/config" \
+        XDG_CACHE_HOME="$smoke_home/cache" XDG_STATE_HOME="$smoke_home/state" \
+        EE_EMBED_DOWNLOAD=off ${smoke_models:+"EE_EMBED_MODEL_DIR=$smoke_models"} \
+        "$EE_BIN" "$@"
+}
+
 run_pack_replay_freshness_smoke() {
     echo "" >&2
     echo "[*] Pack replay/freshness overhead smoke..." >&2
@@ -809,6 +825,7 @@ run_pack_replay_freshness_smoke() {
     smoke_query_file="$smoke_root/query.eeq.json"
     smoke_marker="dcub pack replay freshness smoke"
     mkdir -p "$smoke_workspace" "$smoke_artifacts"
+    prepare_smoke_home "$smoke_root"
     printf '%s\n' "$smoke_marker source evidence line" > "$smoke_source"
     cat > "$smoke_query_file" <<EOF
 {
@@ -826,7 +843,7 @@ EOF
         LAST_STDOUT_FILE="$smoke_artifacts/$step_slug.stdout.json"
         LAST_STDERR_FILE="$smoke_artifacts/$step_slug.stderr.log"
         start_ns=$(now_ns)
-        if "$EE_BIN" "$@" >"$LAST_STDOUT_FILE" 2>"$LAST_STDERR_FILE"; then
+        if run_smoke_ee "$@" >"$LAST_STDOUT_FILE" 2>"$LAST_STDERR_FILE"; then
             LAST_EXIT_CODE=0
         else
             LAST_EXIT_CODE=$?
@@ -1009,6 +1026,7 @@ run_ask_fixture_smoke() {
     ask_artifacts="$ask_root/artifacts"
     ask_rows="$ask_artifacts/source_memories.jsonl"
     mkdir -p "$ask_workspace" "$ask_artifacts"
+    prepare_smoke_home "$ask_root"
 
     run_ask_smoke_command() {
         step="$1"
@@ -1017,7 +1035,7 @@ run_ask_fixture_smoke() {
         LAST_STDOUT_FILE="$ask_artifacts/$step_slug.stdout.json"
         LAST_STDERR_FILE="$ask_artifacts/$step_slug.stderr.log"
         start_ns=$(now_ns)
-        if "$EE_BIN" "$@" >"$LAST_STDOUT_FILE" 2>"$LAST_STDERR_FILE"; then
+        if run_smoke_ee "$@" >"$LAST_STDOUT_FILE" 2>"$LAST_STDERR_FILE"; then
             LAST_EXIT_CODE=0
         else
             LAST_EXIT_CODE=$?
@@ -1048,7 +1066,9 @@ run_ask_fixture_smoke() {
         level=$(printf '%s' "$memory_row" | jq -r '.level // "episodic"')
         kind=$(printf '%s' "$memory_row" | jq -r '.kind // "fact"')
         confidence=$(printf '%s' "$memory_row" | jq -r '.confidence // 0.8')
-        source=$(printf '%s' "$memory_row" | jq -r '.provenance_uri // "fixture://ask_v1/unknown"')
+        # The eval corpus uses internal fixture:// identifiers. Give the CLI
+        # a supported benchmark URI while retaining the exact fixture row ID.
+        source=$(printf '%s' "$memory_row" | jq -er '"bench-run://ask_v1/" + (.id | select(length > 0))')
         if ! run_ask_smoke_command "remember-$(printf '%s' "$source" | sed 's/[^A-Za-z0-9_]/_/g')" \
             --workspace "$ask_workspace" --json remember \
             --level "$level" --kind "$kind" --confidence "$confidence" \
@@ -1138,6 +1158,7 @@ run_journal_capture_smoke() {
     journal_artifacts="$journal_root/artifacts"
     journal_cmd="cargo test --lib journal_capture"
     mkdir -p "$journal_workspace" "$journal_artifacts"
+    prepare_smoke_home "$journal_root"
 
     run_journal_smoke_command() {
         step="$1"
@@ -1146,7 +1167,7 @@ run_journal_capture_smoke() {
         LAST_STDOUT_FILE="$journal_artifacts/$step_slug.stdout.json"
         LAST_STDERR_FILE="$journal_artifacts/$step_slug.stderr.log"
         start_ns=$(now_ns)
-        if "$EE_BIN" "$@" >"$LAST_STDOUT_FILE" 2>"$LAST_STDERR_FILE"; then
+        if run_smoke_ee "$@" >"$LAST_STDOUT_FILE" 2>"$LAST_STDERR_FILE"; then
             LAST_EXIT_CODE=0
         else
             LAST_EXIT_CODE=$?
@@ -1213,7 +1234,7 @@ run_journal_capture_smoke() {
     LAST_STDOUT_FILE="$journal_artifacts/append_batch_50.stdout.json"
     LAST_STDERR_FILE="$journal_artifacts/append_batch_50.stderr.log"
     start_ns=$(now_ns)
-    if "$EE_BIN" --workspace "$journal_workspace" journal append --stdin --source stdin --json \
+    if run_smoke_ee --workspace "$journal_workspace" journal append --stdin --source stdin --json \
         <"$batch_rows" >"$LAST_STDOUT_FILE" 2>"$LAST_STDERR_FILE"; then
         LAST_EXIT_CODE=0
     else
@@ -1244,7 +1265,7 @@ run_journal_capture_smoke() {
         i=$((i + 1))
     done >"$distill_rows"
 
-    if ! "$EE_BIN" --workspace "$journal_workspace" journal append --stdin --source stdin --json \
+    if ! run_smoke_ee --workspace "$journal_workspace" journal append --stdin --source stdin --json \
         <"$distill_rows" >"$journal_artifacts/distill_seed.stdout.json" 2>"$journal_artifacts/distill_seed.stderr.log"; then
         echo "[-] journal distill seed failed; stdout=$journal_artifacts/distill_seed.stdout.json stderr=$journal_artifacts/distill_seed.stderr.log" >&2
         append_smoke_failure "ee_journal_distill_200"

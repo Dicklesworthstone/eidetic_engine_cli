@@ -1498,11 +1498,14 @@ chmod +x "$EE_BIN"
 binary_sha="$(sha256_of "$EE_BIN")" || die_env "cannot hash unpacked executable"
 printf '%s\n' "$binary_sha" >"$CAP/binary.sha256" || die_env "cannot record unpacked executable digest"
 
-export HOME="$WORK/home"
-export XDG_CONFIG_HOME="$WORK/config" XDG_DATA_HOME="$WORK/data" XDG_CACHE_HOME="$WORK/cache"
-export EE_WORKSPACE_REGISTRY="$WORK/workspace-registry.json" EE_EMBED_DOWNLOAD=off EE_NO_COLOR=1
-unset EE_EMBED_MODEL_DIR EE_EMBED_MODEL_PATH
-mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME/ee/models" "$XDG_CACHE_HOME"
+# An inherited database or index path takes precedence over --workspace.
+# Isolate both the CLI and the Python pack probe before the first capture.
+# shellcheck source=scripts/lib/e2e_tmproot.sh
+source "$SCRIPT_DIR/lib/e2e_tmproot.sh" || die_env "cannot load storage isolation"
+ee_isolate_data_dirs "$WORK" || die_env "cannot isolate the release probe"
+export EE_WORKSPACE_REGISTRY="$WORK/workspace-registry.json" EE_NO_COLOR=1
+unset EE_EMBED_MODEL_DIR EE_EMBED_MODEL_FIXTURE_DIR
+mkdir -p "$XDG_DATA_HOME/ee/models" || die_env "cannot prepare the model directory"
 
 if [ -z "$MODEL_CACHE" ]; then
     MODEL_CACHE="$OPERATOR_HOME/.local/share/ee/models"
