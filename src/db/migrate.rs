@@ -252,6 +252,52 @@ fn workspace_generation(
     })
 }
 
+// A missing table is not evidence of an old schema. Replaying surviving
+// rows can silently replace a lost revision or policy with a fresh default.
+fn verified_source_version(
+    source: &DbConnection,
+    tables: &BTreeSet<String>,
+) -> Result<u32, DomainError> {
+    let invalid = || {
+        storage_error(
+            "Cannot verify the source migration history before shard fan-out.".to_owned(),
+            Some("Preserve the source and compare its history with a backup.".to_owned()),
+        )
+    };
+    let applied = source.applied_migrations().map_err(|_| invalid())?;
+    super::validate_applied_migration_records(&applied).map_err(|_| invalid())?;
+    let version = applied.last().ok_or_else(invalid)?.version();
+    // Only a complete prefix can establish which tables may be absent.
+    // A gap must not turn off reference checks on a current database.
+    let expected = MIGRATIONS.get(..applied.len()).ok_or_else(invalid)?;
+    if applied
+        .iter()
+        .zip(expected)
+        .any(|(record, migration)| record.version() != migration.version())
+    {
+        return Err(invalid());
+    }
+    for (since, table) in [
+        (super::V001_INIT_SCHEMA.version(), "agents"),
+        (super::V001_INIT_SCHEMA.version(), "memories"),
+        (super::V001_INIT_SCHEMA.version(), "memory_tags"),
+        (super::V001_INIT_SCHEMA.version(), "audit_log"),
+        (super::V021_CURATION_TTL_POLICY.version(), POLICY_TABLE),
+        (
+            super::V071_WORKSPACE_GENERATIONS.version(),
+            GENERATION_TABLE,
+        ),
+    ] {
+        if version >= since && !tables.contains(table) {
+            return Err(storage_error(
+                format!("Source schema v{version} requires the missing table {table}."),
+                Some("Preserve the source and review backups before retrying.".to_owned()),
+            ));
+        }
+    }
+    Ok(version)
+}
+
 // Rebuild the complete inventory before apply. A caller-provided plan can
 // omit an entire workspace or a count without changing the source digest.
 fn inventory_migration(
@@ -344,6 +390,7 @@ fn inventory_migration(
             ));
         }
         let tables = source_user_tables(source)?;
+        let version = verified_source_version(source, &tables)?;
         // Pre-V071 sources have no revision to preserve. For newer sources
         // require exactly one stamp per workspace before creating any files.
         if tables.contains(GENERATION_TABLE) {
@@ -352,9 +399,7 @@ fn inventory_migration(
                 generations.insert(id.clone(), workspace_generation(source, id)?);
             }
         }
-        if tables.contains("audit_log") {
-            verify_source_audit(source)?;
-        }
+        verify_source_audit(source)?;
         if tables.contains(POLICY_TABLE) {
             policies = Some(source.list_curation_ttl_policies().map_err(|error| {
                 storage_error(format!("Cannot inventory curation policies: {error}"), None)
@@ -363,12 +408,7 @@ fn inventory_migration(
         annotate_workspace_row_counts(source, &tables, &mut plan)?;
         // Older sources can predate the native pack tables. Every target
         // uses the current schema and must pass the same check before commit.
-        if !source.needs_migration().map_err(|_| {
-            storage_error(
-                "Cannot verify the source schema before shard fan-out.".to_owned(),
-                None,
-            )
-        })? {
+        if version == super::latest_schema_version() {
             check_migration_references(source, "source")?;
         }
         // Apply checks the rollback image under the preservation lock.
@@ -3290,6 +3330,63 @@ mod tests {
             &format!("DELETE FROM workspace_generations WHERE workspace_id = '{WSP_B}'"),
             "Cannot verify the workspace generation",
         )
+    }
+
+    #[test]
+    fn fanout_refuses_missing_tables_before_copy() -> Result<(), Box<dyn std::error::Error>> {
+        for table in [GENERATION_TABLE, POLICY_TABLE, "audit_log"] {
+            assert_source_refused(
+                &format!("ALTER TABLE {table} RENAME TO unavailable_table"),
+                &format!("requires the missing table {table}"),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fanout_refuses_incomplete_source_history() -> Result<(), Box<dyn std::error::Error>> {
+        for fault in [
+            "ALTER TABLE ee_schema_migrations RENAME TO unavailable_history",
+            "DELETE FROM ee_schema_migrations",
+            "DELETE FROM ee_schema_migrations WHERE version = 71",
+        ] {
+            assert_source_refused(fault, "Cannot verify the source migration history")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fanout_accepts_a_source_before_workspace_generations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let path = root.join("ee.db");
+        let source = DbConnection::open_file(&path)?;
+        source.ensure_migration_table()?;
+        for migration in MIGRATIONS {
+            if migration.version() == crate::db::V071_WORKSPACE_GENERATIONS.version() {
+                break;
+            }
+            source.apply_migration(migration, DETERMINISTIC_MIGRATION_APPLIED_AT)?;
+        }
+        source.execute_raw(&format!(
+            "INSERT INTO workspaces (id, path, created_at, updated_at) VALUES \
+             ('{WSP_A}', '/tmp/workspace-a', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+        ))?;
+        source.wal_checkpoint(WalCheckpointMode::Truncate)?;
+        drop(source);
+
+        let before = blake3_file_hash(&path)?;
+        let shards = root.join("shards");
+        let plan = plan_shard_fanout_migration_from_database(path.clone(), Some(shards.clone()))?;
+        assert!(plan.blockers.is_empty());
+        let inventory = inventory_migration(path.clone(), Some(shards.clone()), Some(&plan))?;
+        assert_eq!(inventory.plan.workspaces.len(), 1);
+        assert!(inventory.generations.is_empty());
+        assert_eq!(blake3_file_hash(&path)?, before);
+        assert!(!plan.preserved_source_database_path.exists());
+        assert!(!shards.exists());
+        Ok(())
     }
 
     #[test]
