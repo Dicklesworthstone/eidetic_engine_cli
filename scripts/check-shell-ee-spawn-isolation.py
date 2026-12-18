@@ -65,21 +65,18 @@ SOURCE = re.compile(
     r"""^(?:source|\.)\s+(.+?\.sh)["']?(?:\s+\|\|\s+exit\s+\d+)?(?:\s+#.*)?$"""
 )
 FUNCTION = re.compile(r"^(?:function\s+)?(\w+)\s*\(\s*\)\s*\{")
-CAPTURE = re.compile(
-    r'^(?:(?:local|export|readonly|declare)\s+)?[A-Za-z_]\w*="?\$\(\s*(\w+)(?=[\s)])'
-)
 # Consume case patterns before treating their alternatives as pipelines.
 # One word can mix literals, bracket globs, quotes and escaped separators.
 # A standalone "(ee)" is a subshell, not the start of an arm.
 CASE_PATTERN = r"""(?!#)(?:[^\s'"\\;&|()<>$]|\$(?!\{)|\$\{[^}]*\}|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)+"""
 CASE_LABEL = rf"""(?!\([^()]*\)\s*(?:[;&|]|$))\(?\s*{CASE_PATTERN}(?:\s*\|\s*{CASE_PATTERN})*\s*\)\s*"""
 CASE_HEADER = rf"""case\s+{CASE_PATTERN}\s+in"""
-# Skip quoted words, simple substitutions, tests and descriptor redirections
+# Skip quoted words, tests and descriptor redirections
 # before recognizing a command boundary. "prep 2>&1 &" still runs in a child.
 CALL_TOKEN = re.compile(
     rf"""(?:^|(?<=;)|(?<=;&))\s*(?:(?P<header>{CASE_HEADER})\s+)?(?P<label>{CASE_LABEL})|"""
-    r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.|(?<!\S)\#.*|[$<>]\([^()]*\)|\[\[.*?\]\]|\(\(.*?\)\)|"""
-    r"""`(?:[^`\\]|\\.)*`|[<>]&|&>>?|>\||(?P<operator>&&|\|\||;;&|;&|;;|[;&|]|$)"""
+    r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.|(?<!\S)\#.*|\[\[.*?\]\]|\(\(.*?\)\)|"""
+    r"""[<>]&|&>>?|>\||(?P<operator>&&|\|\||;;&|;&|;;|[;&|]|$)"""
 )
 # One assignment can contain quoted spaces, escaped separators or an empty
 # value. Read the whole word so NOTE="example HOME=here" never sets HOME.
@@ -100,7 +97,6 @@ ENV_OPTION = re.compile(r"-(i*)([uCS])(.*)|--(unset|chdir|split-string)(?:=(.*))
 # In env -S a bare \_ separates arguments. Leave quoted text and escaped
 # backslashes intact so they cannot introduce another option or command.
 ENV_SPLIT_TOKEN = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.""")
-ENV_SUBSTITUTION = re.compile(r"[$<>]\([^()]*\)|`(?:[^`\\]|\\.)*`")
 ENV_EXPANSION = re.compile(r"""\\.|'[^']*'|"(?:[^"\\]|\\.)*"|\$|\{(?=[^,}]*,[^}]*\})""")
 STANDALONE = re.compile(
     rf"(?P<export>export\s+)?(?P<assignments>{ASSIGNMENT.pattern}(?:\s+{ASSIGNMENT.pattern})*)(?:\s+#.*)?"
@@ -162,13 +158,32 @@ def without_redirections(line: str) -> str:
     return REDIRECTION.sub(lambda m: " " if m["redirect"] else m[0], line)
 
 
-def command_starts(line: str) -> Iterator[int]:
-    """Include substitutions inside double quotes, ignoring literal examples."""
-    yield 0
+# A NUL cannot occur in a shell argument. The dollar preserves the field
+# splitting check, and the marker prevents trusting a computed HOME as a path.
+SUBSTITUTION = "$\0"
+
+
+def split_substitutions(line: str) -> tuple[str, list[str]]:
+    """Mask child shells without moving the parent's command boundaries."""
+    if not any(op in line for op in ("$(", "<(", ">(", "`")):
+        return line, []
+    children = []
+    outer = []
+    offset = 0
     quote = ""
     parents: list[tuple[str, str]] = []
     escaped = -1
-    for token in re.finditer(r"""[\\'"`]|[$<>]\(|[<>]&|&>>?|>\||[()#;&|]""", line):
+
+    def capture(end: int, stop: int) -> None:
+        # In $((ee)) the name is arithmetic, not an executable. Keep the
+        # arithmetic delimiters so real substitutions inside still run.
+        if line.startswith("$((", begin):
+            children.append(line[begin + 1:stop])
+        else:
+            children.append(line[body:end])
+        outer.append(SUBSTITUTION.ljust(stop - begin, "x"))
+
+    for token in re.finditer(r"""[\\'"`]|[$<>]\(|[()#]""", line):
         char = token[0]
         if token.start() == escaped:
             continue
@@ -177,12 +192,17 @@ def command_starts(line: str) -> Iterator[int]:
                 quote = ""
         elif char == "\\":
             escaped = token.end()
-        elif char == "`" and parents and parents[-1][0] == "`":
+        elif parents and parents[-1][0] == char and (char == "`" or not quote):
             _, quote = parents.pop()
+            if not parents:
+                capture(token.start(), token.end())
+                offset = token.end()
         elif char in ("$(", "`") or (not quote and char in ("<(", ">(")):
+            if not parents:
+                begin, body = token.span()
+                outer.append(line[offset:begin])
             parents.append(("`" if char == "`" else ")", quote))
             quote = ""
-            yield token.end()
         elif quote:
             if char == quote:
                 quote = ""
@@ -190,24 +210,29 @@ def command_starts(line: str) -> Iterator[int]:
             quote = char
         elif char == "#" and (not token.start() or line[token.start() - 1] in " \t(;&|"):
             break
-        elif char == "(":
+        elif char == "(" and parents:
             parents.append((")", quote))
-        elif char == ")" and parents and parents[-1][0] == ")":
-            _, quote = parents.pop()
-        elif char in (";", "&", "|"):
-            yield token.end()
+    if parents:
+        # Keep the visible command prefix of a multiline capture. Later
+        # lines will still be inspected independently by shell_lines.
+        capture(len(line), len(line))
+    else:
+        outer.append(line[offset:])
+    return "".join(outer), children
 
 
-def launches(
-    line: str, *, skip_outer: bool = False,
-) -> Iterator[tuple[set[str], set[str], set[str], bool, bool]]:
+def launches(line: str) -> Iterator[tuple[set[str], set[str], set[str], bool, bool]]:
     """Yield shell and env assignments, unsets, clear flag and unknown env changes."""
-    for start in command_starts(line):
-        if skip_outer and start == 0:
+    pending = list(reversed(command_parts(line)))
+    while pending:
+        part, scope = pending.pop()
+        if scope == "background":
+            pending.extend(reversed(command_parts(part)))
             continue
-        # Hide substitutions before reading assignments. In out=$(HOME=x ee)
-        # the inner assignment belongs to ee, and out is never its prefix.
-        command = without_redirections(ENV_SUBSTITUTION.sub("$dynamic", line[start:]))
+        outer, children = split_substitutions(part)
+        for child in reversed(children):
+            pending.extend(reversed(command_parts(child)))
+        command = without_redirections(outer)
         spawn = COMMAND_PREFIX.match(command)
         if not spawn:
             continue
@@ -287,8 +312,7 @@ def launches(
 def spawns_ee(text: str) -> bool:
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
     return any(pattern.search(code) for pattern in SPAWN_PATTERNS) or any(
-        any(launches(part)) for line in shell_lines(text)
-        for part, _ in command_parts(FUNCTION.sub("", line).lstrip())
+        any(launches(FUNCTION.sub("", line).lstrip())) for line in shell_lines(text)
     )
 
 
@@ -299,10 +323,11 @@ def command_parts(line: str) -> list[tuple[str, str]]:
     group_start = 0
     start = 0
     previous = ""
-    for match in CALL_TOKEN.finditer(line):
+    outer, _ = split_substitutions(line)
+    for match in CALL_TOKEN.finditer(outer):
         if match["label"]:
             if match["header"]:
-                parts.append((match["header"], "parent"))
+                parts.append((line[match.start("header"):match.end("header")], "parent"))
             start = group_start = match.end()
             continue
         operator = match["operator"]
@@ -318,7 +343,7 @@ def command_parts(line: str) -> list[tuple[str, str]]:
             # A background list shares one shell. In "unset HOME && work &"
             # the unset reaches work, but never reaches the parent.
             if operator == "&":
-                parts.append((line[group_start:match.start()].strip(), "child"))
+                parts.append((line[group_start:match.start()].strip(), "background"))
             else:
                 parts.extend(group)
                 if operator in (";;", ";&", ";;&"):
@@ -359,6 +384,25 @@ def isolation_status(text: str) -> str:
     return "unresolved" if overrides and status == "isolated" else status
 
 
+def group_captures(lines: list[str]) -> Iterator[str]:
+    """Keep a multiline assignment's commands in the shell that executes them."""
+    start = depth = 0
+    for index, line in enumerate(lines):
+        if re.fullmatch(r'(?:(?:local|export|readonly|declare)\s+)?\w+="?\$\(', line):
+            if not depth:
+                start = index
+            depth += 1
+        elif depth and re.fullmatch(r'\)"?(?:\s.*)?', line):
+            depth -= 1
+            if not depth:
+                yield "\n".join(lines[start:index + 1])
+        elif not depth:
+            yield line
+    if depth:
+        # Unknown terminator. Still inspect all visible commands.
+        yield from lines[start:]
+
+
 def check_commands(
     commands: list[str], functions: dict[str, list[str]], loaded: set[str],
     trusted: set[str], ancestors: tuple[str, ...], overrides: set[str],
@@ -371,16 +415,26 @@ def check_commands(
     pending: list[tuple[str, tuple[str, ...], str]] = []
 
     def enqueue(lines: list[str], callers: tuple[str, ...]) -> None:
-        for line in reversed(lines):
+        for line in reversed(list(group_captures(lines))):
             pending.extend((part, callers, mode) for part, mode in reversed(command_parts(line)))
 
     enqueue(commands, ancestors)
     while pending:
         line, callers, scope = pending.pop()
-        # Also see redirected builtins and helpers such as 2>log unset HOME.
-        # Keep substitutions visible until their inner launches are checked.
-        if not ENV_SUBSTITUTION.search(line):
-            line = without_redirections(line).strip()
+        # A background list must be split in its own shell first. In
+        # "unset HOME && echo $(ee) &" the unset precedes the expansion.
+        # Expansion runs before the outer command (including a setup helper).
+        # Changes within one substitution reach later commands there, never
+        # a sibling substitution or the parent.
+        line, children = ("", [line]) if scope == "background" else split_substitutions(line)
+        for body in children:
+            child = check_commands(
+                body.splitlines(), functions, loaded.copy(), trusted.copy(), callers, overrides
+            )
+            if child == "unisolated":
+                return child
+            dispatched |= child == "isolated"
+        line = without_redirections(line).strip()
         if not line or line.startswith("#"):
             continue
         # In "if test_a | test_b", only the tests run in children. The
@@ -445,23 +499,10 @@ def check_commands(
                 loaded.intersection_update(child_loaded)
                 trusted.intersection_update(child_trusted)
             continue
-        # In result="$(read_pack ...)" the function runs now, with a copy
-        # of the current environment. Its exports cannot protect later calls
-        # in the parent. A quoted literal such as '$(read_pack)' does not run.
-        if (call := CAPTURE.match(line)) and call[1] in functions and call[1] not in callers:
-            name = call[1]
-            child_loaded, child_trusted = loaded.copy(), trusted.copy()
-            child = check_commands(
-                functions[name], functions, child_loaded, child_trusted, (*callers, name), overrides
-            )
-            if child == "unisolated":
-                return child
-            dispatched |= child == "isolated"
-        # Shell expansions run before setup, assignments and function calls.
-        # Follow local wrappers through their bodies below, but still check
-        # every substitution in their arguments against the caller's roots.
-        local_call = word in functions and word not in callers
-        for assigned, restored, removed, clear, dynamic in launches(line, skip_outer=local_call):
+        if word in functions and word not in callers:
+            enqueue(functions[word], (*callers, word))
+            continue
+        for assigned, restored, removed, clear, dynamic in launches(line):
             dispatched = True
             if dynamic:
                 overrides.add("env")
@@ -498,9 +539,6 @@ def check_commands(
                         trusted.discard(saved)
             trusted.update(ROOTS, REDIRECTS)
             continue
-        if local_call:
-            enqueue(functions[word], (*callers, word))
-            continue
         if match := STANDALONE.fullmatch(line):
             for name, append, value in ASSIGNMENT.findall(match["assignments"]):
                 trusted.discard(name)
@@ -510,6 +548,7 @@ def check_commands(
                     match["export"]
                     and not append
                     and value.strip("\"'")
+                    and SUBSTITUTION not in value
                     and not re.search(r"\$\{?(?:HOME|XDG_\w+_HOME)\b", value)
                 ):
                     trusted.add(name)
@@ -972,6 +1011,8 @@ def self_test() -> int:
         'echo "<(env -u HOME ./ee)"',
         "echo '>(env -u HOME ./ee)'",
         "echo '`env -u HOME ./ee`'",
+        'echo $((ee))',
+        'echo "$(echo "example; unset HOME; ./ee")"',
         r'echo \`env -u HOME ./ee\`',
     ):
         arm(f"path outside command position {command!r}", not spawns_ee(command))
@@ -995,6 +1036,20 @@ def self_test() -> int:
         'result=`env -u HOME ./ee`',
         'echo "`env -u HOME ./ee status`"',
         '2>errors unset HOME\n./ee',
+        '2>$(printf /dev/null) unset HOME\n./ee',
+        '2> >(cat) unset HOME\n./ee',
+        'out=$(unset HOME; ./ee)',
+        'out=`unset HOME; ./ee`',
+        'echo "$(unset HOME && ./ee)"',
+        'echo "$(echo "a;b"; unset HOME; echo "$(./ee)")"',
+        'cat <(unset HOME; ./ee)',
+        'echo ok > >(unset XDG_DATA_HOME; ./ee)',
+        'out="$(\nunset HOME\n./ee\n)"',
+        'echo $((1 + $(env -u HOME ./ee)))',
+        'unset HOME && echo "$(./ee)" & wait',
+        'echo "$(unset HOME && ./ee & wait)"',
+        'unset HOME && ./ee & wait',
+        'export HOME="$(printf %s "$HOME")"\n./ee',
         'ee_isolate_data_dirs "$(env -u HOME ./ee)"',
         'ee_isolate_data_dirs "$root" 2> >(env -u HOME ./ee)',
         'run_ee() { ./ee status; }\nrun_ee "$(env -u HOME ./ee)"',
@@ -1096,6 +1151,30 @@ def self_test() -> int:
     arm("unquoted capture loses HOME",
         isolation_status(source + setup + spawn + 'result=$(/usr/bin/env -u HOME ee status)')
         == "unisolated")
+    arm("a child redirect reaches a local wrapper",
+        isolation_status(reader + source + setup + 'echo "$(export EE_PROFILE=other; read_pack)"')
+        == "unresolved")
+    arm("a child unset reaches a local wrapper",
+        isolation_status(reader + source + setup + 'echo "$(unset HOME; read_pack)"')
+        == "unisolated")
+    for command in (
+        'out=$(ee_isolate_data_dirs "$scratch"; ./ee)',
+        'out="$(\nee_isolate_data_dirs "$scratch"\n./ee\n)"',
+        'cat <(ee_isolate_data_dirs "$scratch"; ./ee)',
+    ):
+        arm(f"child establishes its own roots {command!r}",
+            isolation_status(source + command) == "isolated")
+        arm(f"child cannot set up parent {command!r}",
+            isolation_status(source + command + "\n" + spawn) == "unisolated")
+    for command in (
+        'echo "$(unset HOME)$(./ee)"',
+        'echo "$(echo "a; unset HOME"; ./ee)"',
+        'out="$(\nunset HOME\n)"\n./ee',
+        'out=$(unset HOME; ee_isolate_data_dirs "$scratch"; ./ee)',
+        'echo "$(unset HOME | cat; ./ee)"',
+    ):
+        arm(f"child scope retains isolation {command!r}",
+            isolation_status(source + setup + command) == "isolated")
     for assignment in (
         'NOTE="{x,EE_DATABASE_PATH=/other}"',
         'NOTE="$text"', "NOTE='$text'", r'NOTE=\$text', 'NOTE="$*"', 'NOTE="${args[*]}"',
