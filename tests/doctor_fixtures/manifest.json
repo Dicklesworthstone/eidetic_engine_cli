@@ -4,6 +4,27 @@
   "bead": "bd-2oh15",
   "fixtures": [
     {
+      "id": "fm-state_files-missing-database-with-wal",
+      "severity": "P0",
+      "subsystem": "state_files",
+      "label": "GUIDANCE-ONLY",
+      "spec": "docs/doctor/repair-specs/state_files.md"
+    },
+    {
+      "id": "fm-state_files-invalid-database-header",
+      "severity": "P0",
+      "subsystem": "state_files",
+      "label": "GUIDANCE-ONLY",
+      "spec": "docs/doctor/repair-specs/state_files.md"
+    },
+    {
+      "id": "fm-state_files-workspace-identity-mismatch",
+      "severity": "P0",
+      "subsystem": "state_files",
+      "label": "GUIDANCE-ONLY",
+      "spec": "docs/doctor/repair-specs/state_files.md"
+    },
+    {
       "id": "fm-state_files-sqlite-wal-shm-sidecar-drift",
       "severity": "P0",
       "subsystem": "state_files",

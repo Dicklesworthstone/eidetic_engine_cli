@@ -490,6 +490,55 @@ doctor_fixture_healthy_store() {
     doctor_fixture_assert_health_report "$fm_id" "$base/doctor-healthy.json"
 }
 
+# Keep the healthy database outside the selected path. This allows a fixture
+# to expose a single new main file or a lone WAL without editing the original.
+doctor_fixture_seed_image() (
+    local fm_id="${1:?fm id required}" workspace="${2:?source workspace required}"
+    local ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
+    local base="$workspace/.fixture_baseline"
+    export EE_DATABASE_PATH="$base/seed.db"
+    doctor_fixture_healthy_store "$fm_id" "$workspace" "$ee_bin"
+    if [ "${3:-}" = wal ]; then
+        test "$(wc -c < "$EE_DATABASE_PATH-wal")" -gt 32
+        return
+    fi
+    "$ee_bin" maintenance wal-checkpoint --workspace "$workspace" --database "$EE_DATABASE_PATH" \
+        --mode truncate --json > "$base/checkpoint.json"
+    jq -es 'length == 1 and .[0].success == true' "$base/checkpoint.json" >/dev/null
+    if [ -s "$EE_DATABASE_PATH-wal" ]; then
+        test "$(wc -c < "$EE_DATABASE_PATH-wal")" -le 32
+    fi
+)
+
+# A missing, invalid or foreign database blocks derived index repairs.
+# Check both sides of --fix so a change in remediation cannot hide behind
+# an unchanged error code.
+doctor_fixture_assert_store_blocked() {
+    local code="${1:?error code required}" repair="${2:?repair command required}"
+    local report
+    shift 2
+    [ "$#" -eq 2 ] && [ "$1" != "$2" ] || return 1
+    for report in "$@"; do
+        if ! jq -es --arg code "$code" --arg repair "$repair" '
+            def findings:
+                map(select(.name == "database" or .name == "search_index")) | sort_by(.name);
+            length == 1 and (.[0] |
+                .schema == "ee.response.v2" and .success == true and (has("error") | not) and
+                .data.command == "doctor" and .data.healthy == false and
+                (.data.actionable | findings) as $checks |
+                ($checks | map(.name)) == ["database", "search_index"] and
+                all($checks[]; .tier == "core" and .errorCode == $code and
+                    (.severity == "warning" or .severity == "error")) and
+                $checks[0].repair == $repair and $checks[1].repair == null and
+                (.data.coreChecks | findings | map({name, tier, severity})) ==
+                    ($checks | map({name, tier, severity})))
+        ' "$report" >/dev/null; then
+            printf 'fixture assert: invalid blocked store report for %s in %s\n' "$code" "$report" >&2
+            return 1
+        fi
+    done
+}
+
 # Invalidate one live secondary index page in a new copy. The registry,
 # database header and all memory records remain readable.
 doctor_fixture_damaged_copy() {
@@ -601,10 +650,10 @@ doctor_fixture_assert_report_only() {
     target="$(doctor_fixture_target)"
     local ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
     local base="$target/.fixture_baseline"
-    local before="" doctor_args=(--json) filter
+    local before="" doctor_args=(--json) filter fix_exit=0
     if [ "$view" = "full" ]; then
         doctor_args=(--full --json)
-        filter='any(.data.checks[]; .name == $check and .errorCode == $code and .severity != "ok")'
+        filter='any(.data.checks[]; .name == $check and .errorCode == $code and (.severity == "warning" or .severity == "error"))'
     else
         filter='any(.data.actionable[]?; .name == $check and .errorCode == $code)'
     fi
@@ -623,9 +672,18 @@ doctor_fixture_assert_report_only() {
             return 1
         fi
         if [ "$phase" = before ]; then
-            "$ee_bin" doctor --workspace "$target" --fix --json > "$base/report-fix.json"
-            if ! doctor_fixture_fix_receipt "$base/report-fix.json" 0 ||
-               ! jq -e '.data.fixerResultCount == 0' "$base/report-fix.json" >/dev/null; then
+            "$ee_bin" doctor --workspace "$target" --fix --json > "$base/report-fix.json" || fix_exit=$?
+            # An advisory permits completion. A core finding with no fixer
+            # must still be present in the partial result at exit 6.
+            if ! doctor_fixture_fix_receipt "$base/report-fix.json" "$fix_exit" ||
+               ! jq -e --arg view "$view" --arg check "$check_name" --arg code "$error_code" '
+                    .data.fixerResultCount == 0 and
+                    (if $view == "full" then .data.status == "completed_ok"
+                     else any(.data.unresolvedCoreChecks[];
+                         .name == $check and .errorCode == $code and
+                         .fixMode == "manual" and .fixFinding == null)
+                     end)
+               ' "$base/report-fix.json" >/dev/null; then
                 printf 'fixture assert: %s is REPORT-ONLY but --fix acted; upgrade the spec and fixture (V6); see %s\n' \
                     "$fm_id" "$base/report-fix.json" >&2
                 return 1

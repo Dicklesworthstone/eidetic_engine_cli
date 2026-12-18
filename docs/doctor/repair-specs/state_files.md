@@ -4,6 +4,42 @@ Repair specs for the `state_files` fixtures under `tests/doctor_fixtures/`.
 Labels, fields and the coverage rule are defined in
 [`docs/doctor/README.md`](../README.md).
 
+## fm-state_files-missing-database-with-wal
+
+- **Label:** GUIDANCE-ONLY
+- **Severity:** P0. Scored P0 as `pop-ee_db-missing`.
+- **Detector:** The `database` and dependent `search_index` checks report EE-E200 when a WAL survives its main database. Only the database check offers a recovery command.
+- **Real trigger:** Populate a private store, then copy its WAL with live frames to the default location without a main file.
+- **Repair:** Inspect backups with `ee backup list --workspace .`. A partial run records one `database_missing` guidance action and exits 6.
+- **Undo:** Leave the main file absent. Preserve the original WAL and compare its bytes after every invocation.
+- **Oracle:** Check recovery guidance before and after the fix. Reject creation of a database or shared-memory sidecar, an index repair or any change to workspace content.
+- **Negative control:** The same workspace without prior store evidence receives setup advice. The private populated source passes the core health checks.
+- **Pinned sha:** Release 0.20.1 at `31bd1e1ff5` suggested an index rebuild on the missing store. The strict harness checks the build under test.
+
+## fm-state_files-invalid-database-header
+
+- **Label:** GUIDANCE-ONLY
+- **Severity:** P0. Scored P0 as `pop-ee_db-corrupt_header`.
+- **Detector:** The `database` check reports a SQLite header error with EE-E202 and blocked posture. The dependent index check carries the same code without a repair.
+- **Real trigger:** Replace the first signature byte in a new copy of a checkpointed, populated store. Compare the rest of the image to the intact original.
+- **Repair:** Preserve the store for backup review. A partial fix records a single `database_corrupted` guidance action and exits 6.
+- **Undo:** No database mutation is expected. Compare the workspace digest after diagnosis and guidance.
+- **Oracle:** Require the specific header diagnosis, backup advice and blocked index probe. Refuse creation of shared memory or an index rebuild request.
+- **Negative control:** The source store has the SQLite signature and a passing health report before the copy.
+- **Pinned sha:** Release 0.20.1 at `31bd1e1ff5` repeated the backup command on the dependent index check. The strict harness checks the build under test.
+
+## fm-state_files-workspace-identity-mismatch
+
+- **Label:** GUIDANCE-ONLY
+- **Severity:** P0. Scored P0 as `pop-workspace-identity_mismatch`.
+- **Detector:** The `database` check reports EE-E103 for a readable local store bound to another root. Dependent index inspection stops.
+- **Real trigger:** Checkpoint a healthy store at a different workspace, independently read its sole workspace path, then copy the database into the selected root.
+- **Repair:** Inspect the selected root with `ee workspace resolve --workspace . --json`. Fix exits 6 with a manual unresolved check and zero fixer results.
+- **Undo:** No binding or index change is allowed. The store bytes and its sole workspace path must survive.
+- **Oracle:** Require EE-E103 before and after the fix. Reject an index repair suggestion, a new index, any fixer dispatch or a changed database.
+- **Negative control:** The original workspace is healthy with the same database bytes.
+- **Pinned sha:** Release 0.20.1 at `31bd1e1ff5` suggested an index rebuild and exited 3 on fix. The strict harness checks the build under test.
+
 ## fm-state_files-sqlite-wal-shm-sidecar-drift
 
 - **Label:** GUIDANCE-ONLY

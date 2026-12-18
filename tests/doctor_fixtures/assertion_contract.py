@@ -322,20 +322,20 @@ class GuidanceOnlyContract(unittest.TestCase):
                         EE_DOCTOR_FIXTURE_RUN_EE="1", EE_DOCTOR_FIXTURE_BINARY=str(double),
                         DOCTOR_ASSERTION_SCENARIO=str(self.root / "scenario.json"),
                         DOCTOR_ASSERTION_CALLS=str(self.root / "calls.jsonl"))
-        marker = self.run_helper("doctor_fixture_corrupt", "P1", "search_indexes")
+        marker = self.run_helper("doctor_fixture_corrupt", GUIDANCE_FM, "P1", "search_indexes")
         self.assertEqual(marker.returncode, 0, marker.stderr)
 
     def run_helper(self, helper, *args):
         return subprocess.run(
             ["bash", "-c", 'set -euo pipefail; source "$1"; shift; "$@"',
-             "guidance-control", str(HERE / "lib.sh"), helper, GUIDANCE_FM, *args],
+             "guidance-control", str(HERE / "lib.sh"), helper, *args],
             env=self.env, capture_output=True, text=True, timeout=30, shell=False, check=False)
 
     def assert_outcome(self, rejected, message=None):
         self.scenario.setdefault("report", json.dumps(self.report))
         (self.root / "scenario.json").write_text(json.dumps(self.scenario))
-        result = self.run_helper("doctor_fixture_assert_guidance_only", "search_index_missing",
-                                 "search_index", "EE-E300", ".ee/index")
+        result = self.run_helper("doctor_fixture_assert_guidance_only", GUIDANCE_FM,
+                                 "search_index_missing", "search_index", "EE-E300", ".ee/index")
         (self.root / "assert.receipt.json").write_text(json.dumps({
             "exit": result.returncode, "stdout": result.stdout,
             "stderr": result.stderr}, indent=2) + "\n")
@@ -416,6 +416,58 @@ class GuidanceOnlyContract(unittest.TestCase):
     def test_marker_only_mode_is_refused(self):
         self.env["EE_DOCTOR_FIXTURE_RUN_EE"] = "0"
         self.assertEqual(self.assert_outcome(True, "marker-only").returncode, 2)
+
+    def blocked_store(self, *, split=False, rebuild=False):
+        repair = "ee backup list --workspace ."
+        checks = [
+            {"name": "database", "tier": "core", "severity": "error",
+             "errorCode": "EE-E202", "repair": repair},
+            {"name": "search_index", "tier": "core", "severity": "warning",
+             "errorCode": "EE-E202"}]
+        self.report["data"].update(posture="blocked", actionable=checks,
+                                   coreChecks=deepcopy(checks))
+        before, after = self.root / "before.json", self.root / "after.json"
+        before.write_text((json.dumps(self.report) + "\n") * (2 if split else 1))
+        if rebuild:
+            checks[1]["repair"] = "ee index rebuild"
+        after.write_text("" if split else json.dumps(self.report))
+        return self.run_helper("doctor_fixture_assert_store_blocked", "EE-E202",
+                               repair, before, after)
+
+    def test_blocked_store_accepts_two_independent_reports(self):
+        result = self.blocked_store()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_second_before_cannot_replace_missing_after(self):
+        self.assertNotEqual(self.blocked_store(split=True).returncode, 0)
+
+    def test_blocked_store_cannot_recommend_rebuild_after_fix(self):
+        self.assertNotEqual(self.blocked_store(rebuild=True).returncode, 0)
+
+    def manual_store(self, *, mode="manual", exit_code=6):
+        check = {"name": "database", "errorCode": "EE-E103", "tier": "core",
+                 "severity": "error"}
+        self.report["data"].update(posture="blocked", actionable=[check], coreChecks=[check])
+        self.scenario["report"] = json.dumps(self.report)
+        self.scenario["exits"]["--fix"] = exit_code
+        self.scenario["fix_data"].update(
+            actionCount=0, fixerResultCount=0, attemptedFixerCount=0,
+            guidanceOnlyFixerCount=0, fixerResults=[],
+            unresolvedCoreChecks=[dict(check, fixMode=mode, fixFinding=None)])
+        (self.root / "scenario.json").write_text(json.dumps(self.scenario))
+        return self.run_helper("doctor_fixture_assert_report_only",
+                               "fm-state_files-workspace-identity-mismatch",
+                               "database", "EE-E103", "concise", "-")
+
+    def test_manual_store_requires_no_dispatch(self):
+        result = self.manual_store()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_undispatched_check_cannot_claim_auto_repair(self):
+        self.assertNotEqual(self.manual_store(mode="auto_repair").returncode, 0)
+
+    def test_manual_store_cannot_exit_successfully(self):
+        self.assertNotEqual(self.manual_store(exit_code=0).returncode, 0)
 
 
 class UntestedRatchetContract(unittest.TestCase):
