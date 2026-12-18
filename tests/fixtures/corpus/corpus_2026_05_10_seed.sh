@@ -6,15 +6,15 @@
 #   corpus_2026_05_10_seed.sh <workspace-path>
 #
 # Env:
-#   EE_BINARY              path to ee binary (default: target/release/ee)
+#   EE_BINARY              path to ee binary (defaults to the Cargo release directory)
 #   EE_TEST_LOG_PATH       if set, emits J1 events for each ee remember
-#   CORPUS_TOLERATE_REJECT if 1, continues past rejected memories without failing
+#   CORPUS_TOLERATE_REJECT if 1, allows partial rejection of the corpus
 #
 # Exit codes:
-#   0 — all 15 memories seeded successfully
+#   0 — all 15 memories seeded successfully or partial rejection was allowed
 #   1 — usage error
 #   2 — workspace does not exist
-#   3 — at least one memory failed to seed AND CORPUS_TOLERATE_REJECT != 1
+#   3 — invalid fixture, failed isolation, no successes or unexpected rejection
 #
 # Behavior under pre-overhaul binary:
 #   Memories 13 and 15 (cancellation token note, secret-policy rule) fail
@@ -38,15 +38,23 @@ if [ ! -d "$WORKSPACE" ]; then
     exit 2
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-EE_BINARY="${EE_BINARY:-$REPO_ROOT/target/release/ee}"
+SCRIPT_DIR="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || exit 2
+REPO_ROOT="$(CDPATH='' cd "$SCRIPT_DIR/../../.." && pwd)" || exit 2
+# shellcheck source=scripts/lib/ee_binary_resolution.sh
+source "$REPO_ROOT/scripts/lib/ee_binary_resolution.sh" || exit 3
+EE_BINARY="$(ee_resolve_binary release)" || exit 2
 
 if [ ! -x "$EE_BINARY" ]; then
     echo "ee binary not executable at $EE_BINARY" >&2
-    echo "set EE_BINARY or run: cargo build --release" >&2
+    echo "set EE_BINARY to an executable ee binary" >&2
     exit 2
 fi
+
+# The caller chooses the workspace. Inherited CLI overrides must never
+# redirect its writes, even when the loader is invoked without epic_setup.
+seed_root="$(e2e_temp_root)" || exit 3
+scratch="$(mktemp -d "$seed_root/ee-corpus-seed.XXXXXX")" || exit 3
+ee_isolate_data_dirs "$scratch" || exit 3
 
 # Source the J1 logger if available so per-memory events are recorded.
 if [ -f "$REPO_ROOT/scripts/lib/e2e_logger.sh" ]; then
@@ -79,46 +87,47 @@ REJECTED=0
 LINE_NO=0
 
 # Read corpus, one memory per line, invoke ee remember.
-while IFS= read -r line; do
+while IFS= read -r line || [ -n "$line" ]; do
     LINE_NO=$((LINE_NO + 1))
     [ -z "$line" ] && continue
 
-    # Parse the JSONL record via python3 (jq may not be installed).
-    parsed=$(python3 - "$line" <<'PYEOF'
-import json, sys, shlex
+    # Keep JSON strings as data, including embedded newlines and shell
+    # punctuation. A failed decoder cannot produce a complete argument list.
+    fields=()
+    while IFS= read -r -d '' field; do
+        fields+=("$field")
+    done < <(python3 - "$line" <<'PYEOF'
+import json, sys
 record = json.loads(sys.argv[1])
-content = record["content"]
-level = record["level"]
-kind = record["kind"]
-tags = ",".join(record.get("tags", []))
-confidence = str(record.get("confidence", 0.8))
-print(shlex.quote(content))
-print(level)
-print(kind)
-print(tags)
-print(confidence)
+fields = [record["content"], record["level"], record["kind"],
+          ",".join(record.get("tags", [])), str(record.get("confidence", 0.8))]
+if any("\0" in field for field in fields):
+    raise ValueError("NUL in corpus record")
+sys.stdout.buffer.write(("\0".join(fields) + "\0").encode("utf-8"))
 PYEOF
     )
-    content=$(echo "$parsed" | sed -n '1p')
-    level=$(echo "$parsed" | sed -n '2p')
-    kind=$(echo "$parsed" | sed -n '3p')
-    tags=$(echo "$parsed" | sed -n '4p')
-    confidence=$(echo "$parsed" | sed -n '5p')
-
-    cmd=("$EE_BINARY" remember "$(eval echo "$content")" --workspace "$WORKSPACE" \
-        --level "$level" --kind "$kind" --confidence "$confidence" --json)
-    if [ -n "$tags" ]; then
-        cmd+=(--tags "$tags")
+    if [ "${#fields[@]}" -ne 5 ]; then
+        printf 'invalid corpus record at line %d\n' "$LINE_NO" >&2
+        exit 3
+    fi
+    args=(remember --workspace "$WORKSPACE" --level "${fields[1]}" --kind "${fields[2]}" \
+        --confidence "${fields[4]}" --json)
+    if [ -n "${fields[3]}" ]; then
+        args+=(--tags "${fields[3]}")
     fi
 
     # Parse only the documented machine-readable stdout contract. Retain
     # stderr, with per-record boundaries, as an ordinary workspace artifact.
     printf '[seed_line_%d]\n' "$LINE_NO" >>"$STDERR_LOG"
-    body=$("${cmd[@]}" 2>>"$STDERR_LOG")
+    body=$("$EE_BINARY" "${args[@]}" -- "${fields[0]}" 2>>"$STDERR_LOG")
     rc=$?
 
     if [ $rc -eq 0 ]; then
-        success=$(printf '%s' "$body" | python3 -c "import json,sys; print(json.load(sys.stdin).get('success', False))" 2>/dev/null || echo "False")
+        success=$(printf '%s' "$body" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+print(d.get("schema") == "ee.response.v2" and d.get("success") is True and "error" not in d)
+' 2>/dev/null || echo "False")
     else
         success="False"
     fi
@@ -145,6 +154,10 @@ fi
 
 echo "[corpus_seed] seeded=$SEEDED  rejected=$REJECTED  total=$LINE_NO"
 
+if [ "$SEEDED" -eq 0 ]; then
+    echo "[corpus_seed] no memories seeded" >&2
+    exit 3
+fi
 if [ "$REJECTED" -gt 0 ] && [ "${CORPUS_TOLERATE_REJECT:-0}" != "1" ]; then
     echo "[corpus_seed] some memories rejected; pass CORPUS_TOLERATE_REJECT=1 to ignore" >&2
     exit 3

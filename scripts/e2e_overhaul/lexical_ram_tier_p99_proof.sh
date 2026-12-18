@@ -8,6 +8,9 @@
 # warm-startup probe on a workspace whose lexical index is large enough to
 # exercise posting-list IO cost, then emits ee.perf.v1 rows with p50/p95/p99
 # latencies, byte counts, and degraded codes.
+# Set EE_LEXICAL_RAM_TIER_SEED_LOADER to an executable accepting
+# --workspace <dir> --json. It must build a lexical index of at least
+# 10 MiB and emit a single manifest with queries in data.benchQueries.
 #
 # Parent acceptance (bd-21xbi) requires the enabled run to improve p99
 # hot-path latency by >= 30 percent versus the disabled baseline on a
@@ -28,7 +31,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 EXIT_SKIP=78
-EXIT_CLEANUP_FAILURE=79
 SCENARIO="lexical_ram_tier_p99_proof"
 BEAD_ID="bd-21xbi.3"
 MIN_BENCH_RUNS_FOR_P99=200
@@ -213,6 +215,13 @@ if [ "$CORE_COUNT" -lt 64 ]; then
     skip "host has $CORE_COUNT cores; need >= 64"
 fi
 
+# The small reference corpus takes a positional path, emits a text summary
+# and cannot satisfy this workload. Check the loader before creating a store.
+SEED_LOADER="${EE_LEXICAL_RAM_TIER_SEED_LOADER:-}"
+if [ ! -f "$SEED_LOADER" ] || [ ! -x "$SEED_LOADER" ]; then
+    skip "set EE_LEXICAL_RAM_TIER_SEED_LOADER to a corpus loader for a >=10 MiB lexical index"
+fi
+
 EE_BINARY="$(resolve_ee_binary)"
 if [ ! -x "$EE_BINARY" ]; then
     skip "set EE_BINARY to an executable ee binary; this harness never runs cargo"
@@ -238,28 +247,32 @@ emit_event "precondition" "passed" "host class qualifies for lexical RAM-tier pr
 if ! "$EE_BINARY" init --workspace "$WORKSPACE" --json >"$ARTIFACT_DIR/init.json"; then
     fail "setup" "ee init failed"
 fi
+if ! INDEX_ROOT="$(jq -esr '
+    select(length == 1) | .[0] | select(.success == true) |
+    .data.indexDir | select(type == "string" and length > 0)
+' "$ARTIFACT_DIR/init.json")"; then
+    fail "setup" "ee init did not report the workspace index directory"
+fi
 emit_event "setup" "passed" "workspace initialized" \
     "$(jq -cn --arg workspaceHash "$(json_hash "$WORKSPACE")" '{workspaceHash: $workspaceHash}')"
 
-# Seed a fixture corpus large enough to push the lexical index past
-# 10 MiB (parent bead requirement). The exact corpus loader lives
-# downstream; this slice ships the gate shape and corpus seeding stays
-# behind a configurable hook so the bench can replay the same seed
-# across hosts.
-SEED_LOADER="${EE_LEXICAL_RAM_TIER_SEED_LOADER:-${REPO_ROOT}/tests/fixtures/corpus/corpus_2026_05_10_seed.sh}"
-if [ ! -x "$SEED_LOADER" ]; then
-    skip "EE_LEXICAL_RAM_TIER_SEED_LOADER ($SEED_LOADER) is not executable; provide a corpus seeder >= 10MiB lexical index"
-fi
 if ! EE_BINARY="$EE_BINARY" "$SEED_LOADER" --workspace "$WORKSPACE" --json >"$ARTIFACT_DIR/seed.json" 2>>"$ARTIFACT_DIR/seed.stderr.log"; then
     fail "setup" "corpus seeder failed; see $ARTIFACT_DIR/seed.stderr.log"
+fi
+if ! BENCH_QUERIES="$(jq -esc '
+    select(length == 1) | .[0] | select(.success != false and .error == null) |
+    .data.benchQueries | select(type == "array" and all(.[]; type == "string" and test("\\S")))
+' "$ARTIFACT_DIR/seed.json")"; then
+    fail "setup" "expected one corpus seed manifest with a benchmark query array"
+fi
+if [ "$BENCH_QUERIES" = "[]" ]; then
+    skip "corpus seed manifest provided no benchQueries; cannot measure latencies"
 fi
 emit_event "setup" "passed" "corpus seeded" \
     "$(jq -cn --arg seedHash "$(json_hash "$(cat "$ARTIFACT_DIR/seed.json")")" '{seedHash: $seedHash}')"
 
-# Sanity-check the lexical index is large enough to make the
-# optimization meaningful. The exact path is under
-# .ee/indexes/combined/; we check the aggregate directory size.
-INDEX_DIR="$WORKSPACE/.ee/indexes/combined"
+# Measure the directory pinned by pin_lexical_ram_tier_for_search.
+INDEX_DIR="$INDEX_ROOT/lexical"
 if [ -d "$INDEX_DIR" ]; then
     INDEX_BYTES="$(du -sb "$INDEX_DIR" 2>/dev/null | awk '{print $1}')"
 else
@@ -278,11 +291,6 @@ emit_event "precondition" "passed" "lexical index is large enough" \
 # This loop launches one ee process per sample. That is useful for a
 # warm-startup/page-cache probe, but it cannot demonstrate steady-state
 # reuse of an in-process pinned lexical mapping.
-BENCH_QUERIES="$(jq -cr '.data.benchQueries // []' "$ARTIFACT_DIR/seed.json")"
-if [ "$(printf '%s' "$BENCH_QUERIES" | jq 'length')" -eq 0 ]; then
-    skip "corpus seed manifest provided no benchQueries; cannot measure latencies"
-fi
-
 run_bench() {
     local mode="${1:?mode required}"
     local pin_ram_flag="$2"

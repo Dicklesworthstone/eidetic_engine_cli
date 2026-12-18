@@ -650,7 +650,12 @@ seed_corpus() {
         e2e_log_note "seed_corpus_unavailable path=$CORPUS_SEED"
         return 1
     fi
-    CORPUS_TOLERATE_REJECT=1 "$CORPUS_SEED" "$EPIC_WORKSPACE" >/dev/null 2>&1 || true
+    # The loader already tolerates individual rejections. A failed setup
+    # or a wholly rejected corpus cannot support any downstream assertion.
+    if ! CORPUS_TOLERATE_REJECT=1 "$CORPUS_SEED" "$EPIC_WORKSPACE" >/dev/null; then
+        e2e_log_note "seed_corpus_failed"
+        return 1
+    fi
 }
 
 # ---------------------------------------------------------------------------
