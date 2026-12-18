@@ -19,5 +19,7 @@
    before and after `--fix`. The only action records guidance to export
    the authoritative database. Both files must remain byte-identical.
 
-This GUIDANCE-ONLY fixture runs under the [safety harness](../README.md)
+Label: **GUIDANCE-ONLY**
+
+This fixture runs under the [safety harness](../README.md)
 with `EE_DOCTOR_FIXTURE_RUN_EE=1`. It requires `br`, `sqlite3` and jq.
