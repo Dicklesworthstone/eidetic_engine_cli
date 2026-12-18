@@ -2248,6 +2248,8 @@ def _judgment_digest(value: Any) -> str:
 
 def _corpus_witnesses(report: dict[str, Any]) -> tuple[dict, list, dict, dict]:
     """Rejoin the private snapshots without trusting the probe's label sets."""
+    from real_shape_corpus import probe
+
     root = pathlib.Path(report["root"])
     supply = report["grading"]["supply"]
 
@@ -2258,17 +2260,14 @@ def _corpus_witnesses(report: dict[str, Any]) -> tuple[dict, list, dict, dict]:
                           parse_constant=_reject_json_constant)
 
     def rows(name: str, table: str, count: int) -> list:
-        path = root / (name + ".json")
-        envelope = read(path)
-        snapshot = envelope["data"]["report"]
-        if (not _is_strict_int(count) or count <= 0 or envelope.get("success") is not True
-                or snapshot.get("table") != table or snapshot.get("exists") is not True
-                or snapshot.get("error") is not None or len(snapshot["rows"]) != count
-                or any(not _is_strict_int(snapshot[k]) or snapshot[k] != count
-                       for k in ("tableRowCount", "returnedRowCount"))
-                or _sha256_file(path) != supply[name + "_sha256"]):
-            raise ValueError(f"incomplete or changed {table} witness")
-        return [row["values"] for row in snapshot["rows"]]
+        # Hash the bytes actually parsed, even if the file changes during replay.
+        try:
+            envelope, digest = probe.read_observations(root / (name + ".json"))
+            if digest != supply[name + "_sha256"]:
+                raise ValueError(f"changed {table} witness")
+            return probe.inspection_rows(envelope, table, count, root / "ws")
+        except probe.Harness as exc:
+            raise ValueError(f"invalid {table} witness") from exc
 
     corpus = root / "corpus"
     manifest = read(corpus / "manifest.json")

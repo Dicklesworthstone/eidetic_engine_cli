@@ -165,6 +165,14 @@ def allocate_physical_root(prefix="ee-real-corpus-"):
     return root
 
 
+def success_data(payload):
+    """Degraded successes are valid. An error envelope can never also supply evidence."""
+    if (isinstance(payload, dict) and payload.get("success") is True
+            and "error" not in payload and isinstance(payload.get("data"), dict)):
+        return payload["data"]
+    return None
+
+
 def describe_envelope(payload, err):
     """Render an ee failure the way ee actually reports one.
 
@@ -176,6 +184,8 @@ def describe_envelope(payload, err):
     if payload is None:
         parts.append("no JSON on stdout")
     elif isinstance(payload, dict):
+        if payload.get("success") is True and "error" in payload:
+            return "contradictory success and error fields"
         error = payload.get("error")
         if isinstance(error, dict):
             for field in ("code", "message", "repair"):
@@ -394,6 +404,28 @@ def fail_closed_contract_snapshot():
     }
 
 
+def parse_observation(raw, *, command=None):
+    """Reject ambiguous CLI output before reserialization can hide duplicate fields."""
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate observation field")
+        return obj
+
+    def finite(token):
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("nonfinite observation")
+        return value
+
+    try:
+        return json.loads(raw, object_pairs_hook=unique, parse_float=finite, parse_constant=finite)
+    except (ValueError, RecursionError) as exc:
+        if command is not None:
+            raise Harness(f"malformed JSON from ee {command}", "ee_invalid_json") from None
+        raise Harness("invalid measurement JSON") from exc
+
+
 def run_ee(ee, args, env, cwd, timeout=900, *, capture=None, capture_path=None):
     started = time.monotonic()
     try:
@@ -410,12 +442,7 @@ def run_ee(ee, args, env, cwd, timeout=900, *, capture=None, capture_path=None):
                 stream.write(raw)
         capture.update(exit=proc.returncode, seconds=elapsed, bytes=len(raw),
                        sha256=hashlib.sha256(raw).hexdigest())
-    payload = None
-    if proc.stdout.strip():
-        try:
-            payload = json.loads(proc.stdout)
-        except json.JSONDecodeError:
-            raise Harness(f"malformed JSON from ee {args[0]}", "ee_invalid_json") from None
+    payload = parse_observation(proc.stdout, command=args[0]) if proc.stdout.strip() else None
     return proc.returncode, payload, elapsed, proc.stderr
 
 
@@ -556,15 +583,17 @@ def identity_error(message):
     raise Harness(message, code=IDENTITY_ERROR)
 
 
-def inspection_rows(payload, table, count):
-    """Read the public inspection contract, rejecting truncated or failed reads."""
-    if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
+def inspection_rows(payload, table, count, workspace):
+    """Accept only complete reads from the database that owns this corpus."""
+    data = success_data(payload)
+    if data is None or payload.get("schema") != "ee.response.v2" or data.get("command") != "db inspect":
         identity_error(f"missing {table} inspection response")
-    report = payload["data"].get("report", {})
-    if not isinstance(report, dict):
-        identity_error(f"invalid {table} inspection report")
+    report = data.get("report")
+    if (not isinstance(report, dict)
+            or report.get("databasePath") != str(pathlib.Path(workspace) / ".ee" / "ee.db")):
+        identity_error(f"{table} inspection does not identify the corpus database")
     rows = report.get("rows")
-    if (payload.get("success") is not True or report.get("table") != table
+    if (type(count) is not int or count <= 0 or report.get("table") != table
             or report.get("exists") is not True or report.get("error") is not None
             or not isinstance(rows, list) or len(rows) != count
             or type(report.get("tableRowCount")) is not int
@@ -591,7 +620,7 @@ def join_imported_sessions(manifest, corpus, imported, inspected, workspace_id, 
         if path in expected:
             identity_error("duplicate source path in corpus manifest")
         expected[path] = source
-    rows = inspection_rows(inspected, "sessions", len(expected))
+    rows = inspection_rows(inspected, "sessions", len(expected), manifest["workspace"])
     path_by_session = {}
     mapped_paths = set()
     for row in rows:
@@ -607,7 +636,7 @@ def join_imported_sessions(manifest, corpus, imported, inspected, workspace_id, 
             identity_error("missing, duplicate or conflicting persisted CASS session identity")
         path_by_session[sid] = source["path"]
         mapped_paths.add(source_path)
-    sessions_out = (imported or {}).get("data", {}).get("sessions")
+    sessions_out = (success_data(imported) or {}).get("sessions")
     if not isinstance(sessions_out, list) or len(sessions_out) != len(expected):
         identity_error("import response does not cover every corpus session")
     seen = set()
@@ -726,12 +755,13 @@ REPLICATION_INCIDENTS = frozenset({
 SUPPLY_UNKNOWN = "real_corpus_insufficient_evidence"
 
 
-def inspect_supply(payload, workspace_id, path_by_session, record_counts, equivalents, spans):
+def inspect_supply(payload, stored_workspace, path_by_session, record_counts, equivalents, spans):
     """Join the full public inventory before any retrieval, including excluded rows.
 
     This fixture imports one CASS record per line. Missing rows, partial pages
     and ambiguous identities cannot establish that a concept was unavailable.
     """
+    workspace_id = stored_workspace["id"]
     if (type(spans) is not int or spans <= 0 or spans != sum(record_counts.values())
             or not isinstance(workspace_id, str) or not workspace_id
             or any(not re.fullmatch(r"sess_[0-7][0-9A-HJKMNP-TV-Z]{25}", sid)
@@ -740,7 +770,7 @@ def inspect_supply(payload, workspace_id, path_by_session, record_counts, equiva
             or len(path_by_session) != len(record_counts)):
         raise Harness("incomplete CASS source coverage", SUPPLY_UNKNOWN)
     try:
-        rows = inspection_rows(payload, "evidence_spans", spans)
+        rows = inspection_rows(payload, "evidence_spans", spans, stored_workspace["path"])
     except Harness as error:
         raise Harness(str(error), SUPPLY_UNKNOWN) from None
     inventory, seen = {}, set()
@@ -868,6 +898,7 @@ def token_ratio(useful, total):
 def proposal_texts(data, sid):
     rows = data.get("candidates")
     if (data.get("sessionId") != sid or data.get("proposeMode") is not True
+            or data.get("sessionProvenanceUri") != f"cass-session://{sid}" or data.get("dryRun") is not False
             or not isinstance(rows, list) or type(data.get("candidateCount")) is not int
             or len(rows) != data["candidateCount"]):
         raise Harness("incomplete review session candidate inventory")
@@ -875,10 +906,14 @@ def proposal_texts(data, sid):
     for row in rows:
         if (not isinstance(row, dict) or not isinstance(row.get("candidateId"), str)
                 or not row["candidateId"].strip() or row["candidateId"] in seen
+                or type(row.get("persisted")) is not bool
                 or not isinstance(row.get("proposedContent"), str) or not row["proposedContent"].strip()):
             raise Harness("duplicate or malformed review proposal")
         seen.add(row["candidateId"])
         texts.append(row["proposedContent"])
+    # A previously proposed candidate can be returned without a new write.
+    if data.get("durableMutation") is not any(row["persisted"] for row in rows):
+        raise Harness("review mutation differs from persisted candidates")
     return texts
 
 
@@ -947,17 +982,36 @@ def check_pack_receipt(payload, seconds, seen):
     seen.add(ledger)
 
 
+def check_index_receipt(payload, seconds, workspace):
+    """Model checks and hook timings must describe the same local index."""
+    data = payload["data"]
+    root = pathlib.Path(workspace) / ".ee"
+    elapsed = data.get("elapsedMs")
+    if (payload.get("schema") != "ee.response.v2" or data.get("command") != "index_status"
+            or data.get("databasePath") != str(root / "ee.db") or data.get("indexDir") != str(root / "index")
+            or type(elapsed) not in (int, float) or not 0 <= elapsed <= seconds * 1000):
+        raise Harness("index status store or elapsed time differs from measured workload")
+
+
 def check_measurement_receipt(command, payload, seconds, workspace, workspace_id, seen):
     """Apply the same workload checks during collection and private replay."""
     if command[0] == "remember":
         check_write_receipt(payload, workspace, workspace_id, seen)
         return
     # Performance explanations have their own schema, checked in read_profiles.
-    if "--explain-performance" in command[2:]:
+    if command[0] in ("search", "pack") and "--explain-performance" in command[2:]:
         return
     data = payload["data"]
     request = data.get("request")
-    if command[0] == "pack":
+    if command == ["index", "status"]:
+        check_index_receipt(payload, seconds, workspace)
+    elif command[0] == "review":
+        if (payload.get("schema") != "ee.response.v2" or data.get("command") != "review session"
+                or data.get("schema") != "ee.review.session.v2" or data.get("workspacePath") != str(workspace)
+                or data.get("databasePath") != str(pathlib.Path(workspace) / ".ee" / "ee.db")
+                or workspace_id is None or data.get("workspaceId") != workspace_id):
+            raise Harness("review session does not identify the imported corpus workspace")
+    elif command[0] == "pack":
         pack = data.get("pack")
         if (not isinstance(request, dict) or request.get("query") != command[1]
                 or not isinstance(pack, dict) or pack.get("query") != command[1]
@@ -1029,10 +1083,9 @@ def first_pack_path(data):
 
 def model_receipt_advisory(code, payload, workspace):
     """Surface only the status code from this workspace, never arbitrary repair text."""
-    if (code != 0 or not isinstance(payload, dict) or payload.get("schema") != "ee.response.v2"
-            or payload.get("success") is not True or not isinstance(payload.get("data"), dict)):
+    data = success_data(payload)
+    if code != 0 or data is None or payload.get("schema") != "ee.response.v2":
         return None
-    data = payload["data"]
     root = data.get("workspace")
     warnings = payload.get("degraded")
     if (data.get("command") != "status" or not isinstance(root, dict) or root.get("root") != workspace
@@ -1173,22 +1226,14 @@ def measure_hooks(measure, workspace, spans):
 
 
 def read_observations(path):
-    def unique(pairs):
-        obj = dict(pairs)
-        if len(obj) != len(pairs):
-            raise Harness("duplicate observation field")
-        return obj
-
     assert_no_symlink_component(path, "measurement")
     if not path.is_file():
         raise Harness("missing measurement")
     try:
         raw = path.read_bytes()
-        value = json.loads(raw, object_pairs_hook=unique)
-        json.dumps(value, allow_nan=False)
-    except (OSError, ValueError, RecursionError) as exc:
-        raise Harness("unreadable or invalid measurement JSON") from exc
-    return value, hashlib.sha256(raw).hexdigest()
+    except OSError as exc:
+        raise Harness("unreadable measurement JSON") from exc
+    return parse_observation(raw), hashlib.sha256(raw).hexdigest()
 
 
 def retained_measurements(report):
@@ -1201,10 +1246,9 @@ def retained_measurements(report):
     # The argv records the requested workspace. Check where the CLI actually
     # wrote against the imported sessions, including at the two sibling scales.
     inspected, digest = read_observations(root / "sessions.json")
-    sessions = inspection_rows(inspected, "sessions", report["import"]["sessions"])
-    workspace_id = sessions[0].get("workspace_id") if sessions else None
+    sessions = inspection_rows(inspected, "sessions", report["import"]["sessions"], report["workspace"])
+    workspace_id = sessions[0].get("workspace_id")
     if (digest != report["grading"]["supply"]["sessions_sha256"]
-            or inspected["data"]["report"].get("databasePath") != str(root / "ws" / ".ee" / "ee.db")
             or not isinstance(workspace_id, str) or not workspace_id
             or any(row.get("workspace_id") != workspace_id for row in sessions)):
         raise Harness("missing or inconsistent imported workspace")
@@ -1289,8 +1333,8 @@ def cross_scale_cost(report, paths):
 
 def measured_data(command, code, payload, err):
     """A failed observation cannot stand in for zero hits or an abstention."""
-    data = payload.get("data") if isinstance(payload, dict) else None
-    if code or not isinstance(data, dict) or payload.get("success") is not True:
+    data = success_data(payload)
+    if code or data is None:
         raise Harness(f"{command} failed ({code}): {describe_envelope(payload, err)}")
     if command == "ask" and type(data.get("abstained")) is not bool:
         raise Harness("ask lacks an explicit abstention decision")
@@ -1420,9 +1464,8 @@ def rank_quality_at_10(hit_labels, relevant):
 
 def checked_embedding(status, expected):
     """The configured cache directory alone cannot distinguish a hash fallback."""
-    data = status.get("data") if isinstance(status, dict) else None
-    observed = data.get("embedding") if isinstance(data, dict) else None
-    if not isinstance(observed, dict) or status.get("success") is not True:
+    observed = (success_data(status) or {}).get("embedding")
+    if not isinstance(observed, dict):
         raise Harness("index status did not report an embedding", "missing_embedding_identity")
     coverage = observed.get("vector_coverage")
     if not isinstance(coverage, dict):
@@ -1443,10 +1486,10 @@ def recovery_digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def recovery_source_digest(payload, count):
+def recovery_source_digest(payload, count, workspace):
     """Bind the private export to every inspected span, including withheld ones."""
     rows = {}
-    for row in inspection_rows(payload, "evidence_spans", count):
+    for row in inspection_rows(payload, "evidence_spans", count, workspace):
         # The public inspector masks this column by name. Use the decision
         # from the same security metadata already checked by inspect_supply.
         policy = json.loads(row["metadata_json"])
@@ -2156,7 +2199,7 @@ def recovery_observation(phase, rc, body, seconds, *, clock=None, query=None):
     data = body.get("data") if isinstance(body, dict) else None
     status = label(data.get("status")) if isinstance(data, dict) else None
     receipt = {"phase": phase, "exit": rc, "status": status, "seconds": seconds}
-    if not rc and isinstance(data, dict) and body.get("success") is True:
+    if not rc and success_data(body) is not None:
         operation = phase.partition(".")[2].partition(".")[0]
         if operation == "pack":
             request, pack = data.get("request"), data.get("pack")
@@ -2910,8 +2953,8 @@ def main():
             except OSError:
                 raise Harness("cannot identify the candidate executable", SUPPLY_UNKNOWN) from None
         v_code, v_payload, _, _ = run_ee(ee, ["version", "--json"], env, workspace)
-        if v_code == 0 and isinstance(v_payload, dict) and isinstance(v_payload.get("data"), dict):
-            v_data = v_payload["data"]
+        v_data = success_data(v_payload)
+        if v_code == 0 and v_data is not None:
             build = v_data["build"] if isinstance(v_data.get("build"), dict) else {}
             summary["candidate_identity"] = {
                 "version": v_data.get("version"),
@@ -2920,15 +2963,14 @@ def main():
                 "frankenStack": build.get("frankenStack"),
             }
         if args.real_cass:
-            if (v_code or not isinstance(v_payload, dict) or v_payload.get("success") is not True
-                    or not isinstance(summary.get("candidate_identity", {}).get("source"), dict)):
+            if v_code or v_data is None or not isinstance(v_data.get("source"), dict):
                 raise Harness("missing candidate version", SUPPLY_UNKNOWN)
             summary["candidate_identity"]["binary_sha256"] = binary_hash
             summary["grading"]["probe_sha256"] = file_sha256(__file__)
 
         code, payload, elapsed, err = run_ee(ee, ["init", "--workspace", workspace, "--json"], env, workspace)
         event("init", exit=code, seconds=round(elapsed, 3))
-        if code != 0 or not isinstance(payload, dict) or payload.get("success") is not True:
+        if code != 0 or success_data(payload) is None:
             raise Harness(f"ee init failed ({code}): {describe_envelope(payload, err)}")
 
         inventory = source_digest = None
@@ -2948,7 +2990,7 @@ def main():
             with open(os.path.join(out, "import.json"), "w", encoding="utf-8") as stream:
                 json.dump(payload, stream, indent=1)
             event("import", exit=code, seconds=round(elapsed, 3))
-            if code != 0 or not isinstance(payload, dict) or payload.get("success") is not True:
+            if code != 0 or success_data(payload) is None:
                 raise Harness(f"ee import cass failed ({code}): {describe_envelope(payload, err)}")
             inspected = {}
             for table, count in (("workspaces", 1), ("sessions", len(manifest["sessions"]))):
@@ -2959,16 +3001,13 @@ def main():
                     raise Harness(f"session identity inspection failed: "
                                   f"{describe_envelope(inspected[table], inspect_err)}",
                                   code=IDENTITY_ERROR)
-            stored_workspace = inspection_rows(inspected["workspaces"], "workspaces", 1)[0]
+            stored_workspace = inspection_rows(inspected["workspaces"], "workspaces", 1, workspace)[0]
             if (stored_workspace.get("path") != workspace
                     or not isinstance(stored_workspace.get("id"), str) or not stored_workspace["id"]):
                 identity_error("stored workspace identity does not match the isolated corpus workspace")
             workspace_id = stored_workspace["id"]
             path_by_session = join_imported_sessions(
                 manifest, indexed_root, payload, inspected["sessions"], workspace_id, indexed_counts)
-            if inspected["sessions"]["data"]["report"].get("databasePath") != str(
-                    pathlib.Path(workspace) / ".ee" / "ee.db"):
-                identity_error("session inspection used a different database")
             summary["grading"]["session_sources"] = path_by_session
             spans = surface_or_unavailable(payload, "spans_imported", "spansImported",
                                            surface="imported-span count")
@@ -2984,10 +3023,10 @@ def main():
                 event("evidence_inventory", exit=code, seconds=seconds, expected=spans)
                 if code:
                     raise Harness("evidence inspection failed", SUPPLY_UNKNOWN)
-                inventory, supply = inspect_supply(evidence, workspace_id, path_by_session,
+                inventory, supply = inspect_supply(evidence, stored_workspace, path_by_session,
                                                    record_counts, equivalents, spans)
                 if args.compare_recovery:
-                    source_digest = recovery_source_digest(evidence, spans)
+                    source_digest = recovery_source_digest(evidence, spans, workspace)
                 summary["grading"]["supply"] = {
                     "spans": len(inventory), "inventory_sha256": recovery_digest(inventory),
                     "judgments_sha256": RETRIEVAL_DIGEST, "exit": code, "seconds": seconds,
@@ -3010,10 +3049,10 @@ def main():
             if expected is None:
                 return
             summary["embedding"]["expected_fast_model_id"] = expected
-            code, status, _, err = run_ee(
+            code, status, seconds, err = run_ee(
                 ee, ["index", "status", "--workspace", workspace, "--json"], env, workspace)
-            if code != 0:
-                raise Harness(f"index status failed ({code}): {describe_envelope(status, err)}")
+            measured_data("index status", code, status, err)
+            check_index_receipt(status, seconds, workspace)
             summary["embedding"][phase] = checked_embedding(status, expected)
 
         check_model("before_retrieval")
@@ -3411,6 +3450,8 @@ def learn_metrics(measure, manifest, path_by_session, judgments):
     return result
 
 
+REDACTED_TEST_STATUS = "redacted"
+
 ERROR_ENVELOPE_STUB = """#!/usr/bin/env python3
 import json, sys
 sys.stdout.write(json.dumps({"schema": "ee.error.v2", "status": "error", "error": {
@@ -3467,7 +3508,8 @@ def exact_record_self_test(scratch, arm, healthy_metrics):
     ids_by_path = {path: sid for sid, path in session_paths.items()}
 
     def inspection(rows):
-        return {"success": True, "data": {"report": {
+        return {"schema": "ee.response.v2", "success": True, "data": {"command": "db inspect", "report": {
+            "databasePath": "/work/ledger/.ee/ee.db",
             "table": "sessions", "exists": True, "error": None,
             "tableRowCount": len(rows), "returnedRowCount": len(rows),
             "rows": [{"values": row} for row in rows],
@@ -3492,18 +3534,19 @@ def exact_record_self_test(scratch, arm, healthy_metrics):
     def inspect(rows):
         payload = inspection(rows)
         payload["data"]["report"]["table"] = "evidence_spans"
-        return inspect_supply(payload, workspace_id, {sid: "a"}, {"a": 4}, indexed, 4)
+        store = dict(path=manifest["workspace"], id=workspace_id)
+        return inspect_supply(payload, store, {sid: "a"}, {"a": 4}, indexed, 4)
 
     inventory, supply = inspect(spans)
     status = json.dumps({"secretRedactionStatus": "clean"})
-    sample = inspection([dict(id="ev_a", start_line=1, metadata_json=status,
-                              secret_redaction_status="<redacted>")])
-    sample["data"]["report"]["table"] = "evidence_spans"
-    inspected = recovery_source_digest(sample, 1)
     exported = dict(id="ev_a", startLine=1, metadataJson=status, secretRedactionStatus="clean")
-    check_private_export({"ev_a": exported}, inspected)
-    arm("private recovery matches masked source inspection", True)
-    for field, value in (("id", "ev_b"), ("startLine", True), ("secretRedactionStatus", "redacted"),
+    for cell in ("clean", "<redacted>"):
+        sample = inspection([dict(id="ev_a", start_line=1, metadata_json=status, secret_redaction_status=cell)])
+        sample["data"]["report"]["table"] = "evidence_spans"
+        inspected = recovery_source_digest(sample, 1, manifest["workspace"])
+        check_private_export({"ev_a": exported}, inspected)
+        arm(f"private recovery matches source inspection with {cell} status", True)
+    for field, value in (("id", "ev_b"), ("startLine", True), ("secretRedactionStatus", REDACTED_TEST_STATUS),
                          ("metadataJson", None)):
         altered = dict(exported, **{field: value})
         try:
@@ -3572,7 +3615,7 @@ def exact_record_self_test(scratch, arm, healthy_metrics):
     for mode in ("raw", "hash", "session"):
         arm(f"distinct {mode} keys preserve original ranks",
             replay_ranks(hits, mode)["ranks"] == [1, 2, 3, 4, 5])
-    for field, value in (("content_truncated", True), ("secret_redaction_status", "redacted"),
+    for field, value in (("content_truncated", True), ("secret_redaction_status", REDACTED_TEST_STATUS),
                          ("security_policy_epoch", "2"), ("canonical_provenance_revision", "2"),
                          ("pack_eligibility", "denied"), ("role", "assistant"), ("instruction_risk", "high"),
                          ("content", "use v1.0.1"), ("content", "avoid v1.0.0")):
@@ -3672,6 +3715,16 @@ def exact_record_self_test(scratch, arm, healthy_metrics):
         else:
             arm(name, False)
 
+    refuses("contradictory import response", lambda: join_imported_sessions(
+        manifest, corpus, dict(imported, error=None), inspected, workspace_id))
+    refuses("contradictory session inspection", lambda: join_imported_sessions(
+        manifest, corpus, imported, dict(inspected, error={}), workspace_id))
+    refuses("inspection from another store", lambda: inspection_rows(
+        inspected, "sessions", len(rows), "/work/other"))
+    refuses("wrong inspection command", lambda: inspection_rows(
+        dict(inspected, data=dict(inspected["data"], command="status")), "sessions", len(rows), manifest["workspace"]))
+    refuses("boolean inspection population", lambda: inspection_rows(
+        sample, "evidence_spans", True, manifest["workspace"]))
     sample_path = manifest["sessions"][0]["path"]
     indexed_counts = {path: max(1, count - 1) for path, count in counts.items()}
     listing = {"sessions": [{"path": os.path.join(corpus, path), "message_count": count}
@@ -3833,7 +3886,7 @@ def self_test(ee=None, keep=False):
             **original, "searchEligibility": "denied", "packEligibility": "denied",
             "canonicalProvenanceRevision": 0, "securityPolicyEpoch": 0, "canonicalExcerptHash": None,
             "contentHash": "blake3:db61c706cc500ef2926e216c35f4eaa1bf03b4421260ddb20d7bc07958b052dc",
-            "excerpt": "[REDACTED]", "secretRedactionStatus": "redacted",
+            "excerpt": "[REDACTED]", "secretRedactionStatus": REDACTED_TEST_STATUS,
             "redactionClassesJson": '["backup_redaction"]',
         }
         failure = {"error": {"code": "storage", "message":
@@ -3844,6 +3897,7 @@ def self_test(ee=None, keep=False):
                                           "seconds": 58.75, "error_code": "storage",
                                           "pin_age_ms": 35832, "pin_budget_ms": 30000})
         for rc, payload in [(0, None), (0, {"error": {"code": "private/path"}}),
+                            (0, {"success": True, "error": {}, "data": {"status": "success"}}),
                             (3, {"success": True, "data": {"status": ["private text"]}})]:
             receipt, data = recovery_observation("test", rc, payload, 1.2)
             arm("failed command keeps only safe diagnostic fields",
@@ -4229,6 +4283,7 @@ def self_test(ee=None, keep=False):
         for name, bad in (
             ("missing status", None),
             ("error status", dict(status, success=False)),
+            ("contradictory model status", dict(status, error={})),
             ("fallback warning", dict(status, degraded=[{"code": "embed_model_unavailable"}])),
             ("wrong model", dict(status, data={"embedding": dict(observed, fast_model_id="other")})),
             ("hash fallback", dict(status, data={"embedding": dict(observed, mode="deterministic_hash")})),
@@ -4293,6 +4348,16 @@ def self_test(ee=None, keep=False):
             model_env(None) == {})
 
         print("DIAGNOSTIC arms -- ee writes error envelopes to STDOUT, not stderr:")
+        for malformed in ('{"success":false,"success":true}', '{"data":{"count":1,"count":0}}',
+                          '[NaN]', '[Infinity]', '[-Infinity]', '[1e999]'):
+            for command in (None, "search"):
+                label = f"reject ambiguous or nonfinite JSON for {command or 'replay'} {malformed}"
+                try:
+                    parse_observation(malformed, command=command)
+                except Harness as error:
+                    arm(label, error.code == ("ee_invalid_json" if command else None))
+                else:
+                    arm(label, False)
         stub = _write_stub(scratch, "ee-error-stub", ERROR_ENVELOPE_STUB)
         code, payload, _, err = run_ee(stub, ["index", "status"], dict(os.environ), scratch)
         described = describe_envelope(payload, err)
@@ -4423,10 +4488,50 @@ def self_test(ee=None, keep=False):
                                 selectionAudit=dict(budgetUsed=20, budgetLimit=40)))
         arm("token costs, not character lengths, set the useful-content lower bound",
             pack_token_counts(budget, [plain, noisy], 40) == (19, 20))
-        review = dict(sessionId="s", proposeMode=True, candidateCount=1,
-                      candidates=[dict(candidateId="c", proposedContent="Try the local clock")])
+        proposal = dict(candidateId="c", proposedContent="Try the local clock", persisted=True)
+        review = dict(command="review session", schema="ee.review.session.v2", workspaceId="corpus",
+                      workspacePath="ws", databasePath="ws/.ee/ee.db", sessionId="s",
+                      sessionProvenanceUri="cass-session://s", proposeMode=True, dryRun=False,
+                      durableMutation=True, candidateCount=1, candidates=[proposal])
+        index = dict(command="index_status", databasePath="ws/.ee/ee.db", indexDir="ws/.ee/index",
+                     elapsedMs=100.5, health="stale")
+
+        def receipt(command, data, schema="ee.response.v2"):
+            payload = dict(schema=schema, success=True, data=data)
+            check_measurement_receipt(command, payload, 0.101, "ws", "corpus", set())
+            if command[0] == "review":
+                return proposal_texts(data, command[2])
+
+        propose = ["review", "session", "s", "--propose"]
+        status_command = ["index", "status"]
+        receipt(status_command, index)
         arm("a complete proposal inventory contributes its full text",
-            proposal_texts(review, "s") == ["Try the local clock"])
+            receipt(propose, review) == ["Try the local clock"])
+        arm("no proposals cause no write",
+            receipt(propose, dict(review, candidateCount=0, candidates=[], durableMutation=False)) == [])
+        existing = dict(proposal, candidateId="old", persisted=False)
+        arm("repeated proposals need no new write",
+            receipt(propose, dict(review, candidates=[existing], durableMutation=False)) == ["Try the local clock"])
+        arm("one new proposal makes a mixed review a write",
+            len(receipt(propose, dict(review, candidateCount=2, candidates=[existing, proposal]))) == 2)
+        for command, valid_receipt, changes in (
+            (propose, review, dict(command="capture", schema="other", databasePath="other",
+                                   workspacePath="other", workspaceId="other", dryRun=True, proposeMode=False,
+                                   sessionProvenanceUri="cass-session://other", durableMutation=1,
+                                   candidates=[dict(proposal, persisted=1)])),
+            (status_command, index, dict(command="status", databasePath="other", indexDir="other", elapsedMs=102)),
+        ):
+            for field, value in {"envelope": "other", **changes}.items():
+                label = f"reject inconsistent {command[0]} {field}"
+                try:
+                    if field == "envelope":
+                        receipt(command, valid_receipt, value)
+                    else:
+                        receipt(command, dict(valid_receipt, **{field: value}))
+                except Harness:
+                    arm(label, True)
+                else:
+                    arm(label, False)
         scales = [(n, [0.1, 0.2, 9.0]) for n in (1000, 5006, 50003)]
         arm("constant medians yield zero write slope despite outliers", write_cost_slope(scales) == 0)
         arm("linear write cost yields unit slope",
@@ -4530,6 +4635,8 @@ def self_test(ee=None, keep=False):
                 [plain, noisy], 40)),
             ("inflated token budget", lambda: pack_token_counts(budget, [plain], 40)),
             ("foreign review", lambda: proposal_texts(review, "other")),
+            ("unreported review write", lambda: proposal_texts(dict(review, durableMutation=False), "s")),
+            ("spurious review write", lambda: proposal_texts(dict(review, candidates=[existing]), "s")),
             ("truncated proposal population", lambda: proposal_texts(dict(review, candidateCount=2), "s")),
             ("duplicated proposals", lambda: proposal_texts(dict(
                 review, candidateCount=2, candidates=review["candidates"] * 2), "s")),
@@ -4623,6 +4730,7 @@ def self_test(ee=None, keep=False):
             and warning["repair"] not in json.dumps(advice))
         for label, rc, report in (
             ("failed status", 1, status_report),
+            ("contradictory status", 0, dict(status_report, error=None)),
             ("unreadable status", 0, None),
             ("other workspace", 0, dict(status_report, data=dict(status_data, workspace=dict(root="/elsewhere")))),
             ("other command", 0, dict(status_report, data=dict(status_data, command="pack"))),
@@ -4799,6 +4907,8 @@ def self_test(ee=None, keep=False):
             ("no retrieval lane", "search", 0, dict(empty, degraded=[dict(code="search_unavailable")])),
             ("missing search results", "search", 0, {"success": True, "data": {}}),
             ("failed envelope", "search", 0, dict(empty, success=False)),
+            ("contradictory empty search", "search", 0, dict(empty, error=None)),
+            ("contradictory abstention", "ask", 0, dict(success=True, data=dict(abstained=True), error={})),
             ("missing pack items", "pack", 0, {"success": True, "data": {"pack": {}}}),
             ("non-boolean abstention", "ask", 0, {"success": True, "data": {"abstained": "false"}}),
             ("failed ask", "ask", 1, {"success": True, "data": {"abstained": True}}),
@@ -4946,7 +5056,6 @@ def self_test(ee=None, keep=False):
 
         if ee:
             print(f"END-TO-END controls against {ee}:")
-            base = [sys.executable, "-I", __file__, "--ee", ee, "--target-records", "0"]
             # The control runs with downloads off so it is hermetic and offline:
             # a gate must not pull a 489 MB model, and the lexical embedder is a
             # coherent configuration that retrieves. A baseline run measuring the
@@ -4955,19 +5064,24 @@ def self_test(ee=None, keep=False):
             hermetic.pop("EE_PROBE_MODEL_DIR", None)
             if keep:
                 # Retain the two child reports with the self-test evidence.
-                base.append("--keep")
                 hermetic["TMPDIR"] = scratch
-            positive = subprocess.run(base + ["--enforce"], capture_output=True, text=True,
-                                      timeout=7200, env=hermetic)
-            summary = json.loads(positive.stdout or "{}")
+
+            def run_control(mode):
+                options = ["--keep"] if keep else []
+                result = subprocess.run(
+                    [sys.executable, "-I", __file__, "--ee", ee, "--target-records", "0", mode, *options],
+                    capture_output=True, text=True, timeout=7200, env=hermetic)
+                return result.returncode, parse_observation(result.stdout or "{}")
+
+            positive_exit, summary = run_control("--enforce")
             metrics = summary.get("metrics", {})
             recall = (metrics.get("recall_at_5") or {}).get("mean")
             utr = (metrics.get("UTR") or {}).get("value")
             enforced = summary.get("enforced_checks", {})
-            arm(f"POSITIVE CONTROL (--enforce): the probe exits 0 (got {positive.returncode}; "
+            arm(f"POSITIVE CONTROL (--enforce): the probe exits 0 (got {positive_exit}; "
                 f"harness_error={summary.get('harness_error')}; "
                 f"failed_count={enforced.get('failed_count')})",
-                positive.returncode == 0
+                positive_exit == 0
                 and summary.get("mode") == "enforce"
                 and enforced.get("failed_count") == 0)
             arm(f"POSITIVE CONTROL: recall_at_5 mean > 0 (got {recall})",
@@ -4982,11 +5096,9 @@ def self_test(ee=None, keep=False):
                 live_pi.get("failed_count", 0) > 0
                 and any(f["check"] == "real_corpus_pack_relevance_survival"
                         for f in live_pi.get("failures", [])))
-            negative = subprocess.run(base + ["--negative-control"], env=hermetic,
-                                      capture_output=True, text=True, timeout=7200)
-            neg_summary = json.loads(negative.stdout or "{}")
+            negative_exit, neg_summary = run_control("--negative-control")
             arm(f"NEGATIVE CONTROL: an un-imported store exits with the harness code "
-                f"(got {negative.returncode})", negative.returncode == 2)
+                f"(got {negative_exit})", negative_exit == 2)
             arm(f"NEGATIVE CONTROL: it reports a harness error, not recall 0.0: "
                 f"{str(neg_summary.get('harness_error'))[:60]}",
                 "must not be empty" in str(neg_summary.get("harness_error")))
