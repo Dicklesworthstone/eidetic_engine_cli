@@ -267,10 +267,7 @@ fn workspace_generation(
 
 // A missing table is not evidence of an old schema. Replaying surviving
 // rows can silently replace a lost revision or policy with a fresh default.
-fn verified_source_version(
-    source: &DbConnection,
-    tables: &BTreeSet<String>,
-) -> Result<u32, DomainError> {
+fn verified_source_version(source: &DbConnection) -> Result<u32, DomainError> {
     let invalid = || {
         storage_error(
             "Cannot verify the source migration history before shard fan-out.".to_owned(),
@@ -290,31 +287,48 @@ fn verified_source_version(
     {
         return Err(invalid());
     }
+    Ok(version)
+}
+
+fn verify_source_schema(
+    version: u32,
+    observed: &BTreeMap<String, Vec<String>>,
+) -> Result<(), DomainError> {
     // The copy projects common columns across versions. A missing
     // tombstoned_at would therefore turn a forgotten memory back into a
     // live one without changing any count. Derive the expected shape from
     // the compiled prefix, never from SQL in the database under inspection.
-    let reference = DbConnection::open_memory().map_err(|_| invalid())?;
-    reference.ensure_migration_table().map_err(|_| invalid())?;
-    for migration in expected {
-        reference
-            .apply_migration(migration, DETERMINISTIC_MIGRATION_APPLIED_AT)
-            .map_err(|_| invalid())?;
+    let build_error = |error: DbError| {
+        storage_error(
+            format!("Cannot build the reference schema for v{version}: {error}"),
+            None,
+        )
+    };
+    let reference = DbConnection::open_memory().map_err(build_error)?;
+    reference.ensure_migration_table().map_err(build_error)?;
+    for migration in MIGRATIONS.iter().take_while(|m| m.version() <= version) {
+        if super::migration_requires_foreign_key_relaxation(migration) {
+            reference
+                .apply_foreign_key_relaxed_migration(migration, DETERMINISTIC_MIGRATION_APPLIED_AT)
+        } else {
+            reference.apply_migration(migration, DETERMINISTIC_MIGRATION_APPLIED_AT)
+        }
+        .map_err(build_error)?;
     }
-    for table in source_user_tables(&reference)? {
-        if !tables.contains(&table) {
+    let tables = source_user_tables(&reference)?;
+    for table in &tables {
+        let Some(actual) = observed.get(table) else {
             return Err(storage_error(
                 format!("Source schema v{version} requires the missing table {table}."),
                 Some("Preserve the source and review backups before retrying.".to_owned()),
             ));
-        }
-        let columns = table_columns(&reference, &table)?;
-        if copy_scope_for_table(&table, &columns, tables.contains("recorder_links"))
+        };
+        let columns = table_columns(&reference, table)?;
+        if copy_scope_for_table(table, &columns, tables.contains("recorder_links"))
             == CopyScope::Skip
         {
             continue;
         }
-        let actual = table_columns(source, &table)?;
         if columns.is_empty()
             || actual.len() != columns.len()
             || columns.iter().any(|column| !actual.contains(column))
@@ -325,7 +339,7 @@ fn verified_source_version(
             ));
         }
     }
-    Ok(version)
+    Ok(())
 }
 
 // Rebuild the complete inventory before apply. A caller-provided plan can
@@ -401,7 +415,7 @@ fn inventory_migration(
         None
     };
 
-    let mut plan = shard::plan_shard_fanout_migration(ShardFanoutMigrationPlanInput {
+    let plan = shard::plan_shard_fanout_migration(ShardFanoutMigrationPlanInput {
         source_database_path,
         shards_dir_override,
         workspaces,
@@ -410,48 +424,36 @@ fn inventory_migration(
     // The public layout planner does not annotate counts. Accept that exact
     // layout too, but always use freshly measured counts for the copy.
     let matches_layout = requested == Some(&plan);
-    let mut policies = None;
-    let mut revisions = BTreeMap::new();
+    let mut inventory = MigrationInventory {
+        plan,
+        policies: None,
+        revisions: BTreeMap::new(),
+    };
     if let Some(source) = source.as_ref() {
-        if plan.source_database_hash.is_none() {
+        if inventory.plan.source_database_hash.is_none() {
             return Err(storage_error(
                 "Could not compute the shard migration source digest.".to_owned(),
                 Some("Check the source file and retry the migration preview.".to_owned()),
             ));
         }
         let tables = source_user_tables(source)?;
-        let version = verified_source_version(source, &tables)?;
-        // Pre-V071 sources have no revision to preserve. For newer sources
-        // require exactly one stamp per workspace before creating any files.
-        for workspace in &plan.workspaces {
-            let id = &workspace.workspace_id;
-            let generation = tables
-                .contains(GENERATION_TABLE)
-                .then(|| workspace_generation(source, id))
-                .transpose()?;
-            revisions.insert(
-                id.clone(),
-                WorkspaceRevisions {
-                    generation,
-                    needs_supersession_backfill: version
-                        < super::V125_SUPERSESSION_REDERIVE.version(),
-                },
-            );
+        let version = verified_source_version(source)?;
+        let mut observed = BTreeMap::new();
+        for table in &tables {
+            observed.insert(table.clone(), table_columns(source, table)?);
         }
-        verify_source_audit(source)?;
-        if tables.contains(POLICY_TABLE) {
-            policies = Some(source.list_curation_ttl_policies().map_err(|error| {
-                storage_error(format!("Cannot inventory curation policies: {error}"), None)
-            })?);
-        }
-        annotate_workspace_row_counts(source, &tables, &mut plan)?;
-        // Older sources can predate the native pack tables. Every target
-        // uses the current schema and must pass the same check before commit.
-        if version == super::latest_schema_version() {
-            check_migration_references(source, "source")?;
-        }
+        // Read everything under one fence. Even an in-memory migration
+        // needs a second write owner, which cannot nest inside this one.
+        // Diagnose missing schema before reporting dependent query errors.
+        let rows = inventory_source_rows(source, &tables, version, &mut inventory);
         // Apply checks the rollback image under the preservation lock.
-        if requested.is_none() && shard::inspect_rollback_image(&plan).is_err() {
+        let rollback_conflict =
+            requested.is_none() && shard::inspect_rollback_image(&inventory.plan).is_err();
+        drop(plan_guard);
+        verify_source_schema(version, &observed)?;
+        rows?;
+        if rollback_conflict {
+            let plan = &mut inventory.plan;
             plan.blockers.push(shard::ShardFanoutDegradation::new(
                 "shard_fanout_rollback_conflict",
                 "high",
@@ -460,13 +462,10 @@ fn inventory_migration(
             ));
             // A later source write can invalidate both the rollback digest and
             // old catalog receipts. Preserve the actionable plan-level blocker.
-            return Ok(MigrationInventory {
-                plan,
-                policies,
-                revisions,
-            });
+            return Ok(inventory);
         }
     } else {
+        let plan = &mut inventory.plan;
         plan.blockers.push(shard::ShardFanoutDegradation::new(
             "shard_fanout_source_missing",
             "high",
@@ -474,25 +473,16 @@ fn inventory_migration(
             "Check the workspace and database path before retrying the dry run.",
         ));
     }
-    drop(plan_guard);
     if let Some(requested) = requested {
-        if !plan.blockers.is_empty() || (!matches_layout && requested != &plan) {
+        let plan = &inventory.plan;
+        if !plan.blockers.is_empty() || (!matches_layout && requested != plan) {
             return Err(storage_error(
                 "Shard migration plan does not match the current source inventory.".to_owned(),
                 Some("Regenerate the migration preview before applying it.".to_owned()),
             ));
         }
-        return Ok(MigrationInventory {
-            plan,
-            policies,
-            revisions,
-        });
+        return Ok(inventory);
     }
-    let mut inventory = MigrationInventory {
-        plan,
-        policies,
-        revisions,
-    };
     for (index, blocker) in inspect_destinations(&inventory)?.blockers {
         let plan = &mut inventory.plan;
         plan.workspaces[index].blockers.push(blocker.clone());
@@ -502,6 +492,43 @@ fn inventory_migration(
     }
 
     Ok(inventory)
+}
+
+fn inventory_source_rows(
+    source: &DbConnection,
+    tables: &BTreeSet<String>,
+    version: u32,
+    inventory: &mut MigrationInventory,
+) -> Result<(), DomainError> {
+    // Pre-V071 sources have no revision to preserve. For newer sources
+    // require exactly one stamp per workspace before creating any files.
+    for workspace in &inventory.plan.workspaces {
+        let id = &workspace.workspace_id;
+        let generation = tables
+            .contains(GENERATION_TABLE)
+            .then(|| workspace_generation(source, id))
+            .transpose()?;
+        inventory.revisions.insert(
+            id.clone(),
+            WorkspaceRevisions {
+                generation,
+                needs_supersession_backfill: version < super::V125_SUPERSESSION_REDERIVE.version(),
+            },
+        );
+    }
+    verify_source_audit(source)?;
+    if tables.contains(POLICY_TABLE) {
+        inventory.policies = Some(source.list_curation_ttl_policies().map_err(|error| {
+            storage_error(format!("Cannot inventory curation policies: {error}"), None)
+        })?);
+    }
+    annotate_workspace_row_counts(source, tables, &mut inventory.plan)?;
+    // Older sources can predate the native pack tables. Every target
+    // uses the current schema and must pass the same check before commit.
+    if version == super::latest_schema_version() {
+        check_migration_references(source, "source")?;
+    }
+    Ok(())
 }
 
 /// Apply the shard fan-out migration described by `plan`.
