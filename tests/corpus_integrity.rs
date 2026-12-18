@@ -273,7 +273,20 @@ if [ "${FAKE_EE_MODE:-success}" = "failure" ]; then
     printf '%s\n' '{"schema":"ee.error.v2","error":{"code":"fake_rejection","message":"intentional rejection"}}'
     exit 5
 fi
-printf '%s\n' '{"schema":"ee.response.v2","success":true,"data":{}}'
+python3 -BI - "$@" <<'PY'
+import hashlib, json, os, sys
+args = sys.argv[1:]
+workspace = args[args.index("--workspace") + 1]
+mode = os.environ.get("FAKE_EE_MODE")
+content = "same" if mode == "duplicate" else args[-1]
+memory = "mem_" + hashlib.sha256(content.encode()).hexdigest()[:26]
+data = dict(command=args[0], persisted=True, dry_run=mode == "dry-run",
+            memory_id=memory, memoryId=memory,
+            database_path=os.path.join(workspace, ".ee", "ee.db"))
+if mode == "foreign":
+    data["database_path"] = os.path.join(workspace, "other.db")
+print(json.dumps(dict(schema="ee.response.v2", success=True, data=data)))
+PY
 "#,
     )
     .map_err(|error| format!("write fake ee: {error}"))?;
@@ -291,6 +304,7 @@ printf '%s\n' '{"schema":"ee.response.v2","success":true,"data":{}}'
     let success_output = Command::new(&seed_script)
         .arg(&success_workspace)
         .env("EE_BINARY", &fake_ee)
+        .env("FAKE_EE_MODE", "success")
         .env(
             "EE_TEST_LOG_PATH",
             tempdir.path().join("success-events.jsonl"),
@@ -353,6 +367,33 @@ printf '%s\n' '{"schema":"ee.response.v2","success":true,"data":{}}'
         .map_err(|error| format!("read failure event log: {error}"))?;
     if failure_event_log.matches("code=fake_rejection").count() != 15 {
         return Err("failure fixture did not retain all 15 rejection codes".to_string());
+    }
+
+    // Partial policy rejection is tolerated by the epic drivers. A successful
+    // process without a matching write receipt must still stop the driver.
+    for mode in ["dry-run", "foreign", "duplicate"] {
+        let workspace = tempdir.path().join(mode);
+        std::fs::create_dir(&workspace).map_err(|error| error.to_string())?;
+        let log = workspace.join("corpus_seed.stderr.log");
+        std::os::unix::fs::symlink(&failure_events, &log).map_err(|error| error.to_string())?;
+        let output = Command::new(&seed_script)
+            .arg(&workspace)
+            .env("EE_BINARY", &fake_ee)
+            .env("FAKE_EE_MODE", mode)
+            .env("CORPUS_TOLERATE_REJECT", "1")
+            .env_remove("EE_TEST_LOG_PATH")
+            .output()
+            .map_err(|error| error.to_string())?;
+        if output.status.code() != Some(3)
+            || !String::from_utf8_lossy(&output.stderr).contains("invalid remember receipt")
+        {
+            return Err(format!("expected rejection of {mode} receipt: {output:?}"));
+        }
+        if std::fs::read_to_string(&failure_events).map_err(|error| error.to_string())?
+            != failure_event_log
+        {
+            return Err("seed diagnostics followed a workspace symlink".to_owned());
+        }
     }
 
     Ok(())

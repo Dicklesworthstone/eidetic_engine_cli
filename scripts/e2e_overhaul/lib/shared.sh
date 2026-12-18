@@ -642,19 +642,20 @@ _epic_teardown() {
     return "$code"
 }
 
-# Seed the 2026-05-10 reference corpus into $EPIC_WORKSPACE. Returns 0 even
-# when individual memories were rejected by pre-overhaul detectors, because
-# many per-epic scripts intentionally exercise the partial-rejection state.
+# Individual rejections are allowed. As with init, stop the epic on setup
+# failure because epic_setup disables errexit before handing control back.
 seed_corpus() {
-    if [ ! -x "$CORPUS_SEED" ]; then
+    if [ ! -f "$CORPUS_SEED" ] || [ ! -x "$CORPUS_SEED" ]; then
         e2e_log_note "seed_corpus_unavailable path=$CORPUS_SEED"
-        return 1
+        echo "j3: corpus loader unavailable at $CORPUS_SEED" >&2
+        exit 3
     fi
     # The loader already tolerates individual rejections. A failed setup
     # or a wholly rejected corpus cannot support any downstream assertion.
     if ! CORPUS_TOLERATE_REJECT=1 "$CORPUS_SEED" "$EPIC_WORKSPACE" >/dev/null; then
         e2e_log_note "seed_corpus_failed"
-        return 1
+        echo "j3: corpus setup failed for $EPIC_WORKSPACE" >&2
+        exit 3
     fi
 }
 

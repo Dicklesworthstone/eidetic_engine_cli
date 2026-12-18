@@ -283,11 +283,28 @@ if (report["phase"] != "workspace_create_failed" or meta.parent != manifest.pare
         or result["tmpRoot"] != str(root) or result["timedOut"] is not True):
     sys.exit("setup timeout lost its diagnostic files")
 PY
+    # Standalone calls after epic_setup run with errexit disabled. The
+    # final exit would turn an ignored seed failure into a passing epic.
+    EPIC_WORKSPACE="$WORK"
+    for loader in "$WORK/missing-loader" /usr/bin/false /usr/bin/true; do
+        (
+            set +e
+            CORPUS_SEED="$loader"
+            seed_corpus
+            exit 0
+        ) 2>>"$WORK/seed.err"
+        rc=$?
+        if [ "$loader" = /usr/bin/true ]; then
+            [ "$rc" = 0 ] || exit 1
+        else
+            [ "$rc" = 3 ] || exit 1
+        fi
+    done
 )
 if [ "$?" = 0 ]; then
-    printf '  ok    overhaul setup confines workspace and timeout diagnostics\n'
+    printf '  ok    overhaul setup confines diagnostics and stops on corpus failure\n'
 else
-    printf '  FAIL  overhaul setup isolation or timeout diagnostics\n'
+    printf '  FAIL  overhaul setup isolation, timeout or corpus handling\n'
     FAILURES=$((FAILURES + 1))
 fi
 

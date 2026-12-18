@@ -42,6 +42,7 @@ SCRIPT_DIR="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || exit 2
 REPO_ROOT="$(CDPATH='' cd "$SCRIPT_DIR/../../.." && pwd)" || exit 2
 # shellcheck source=scripts/lib/ee_binary_resolution.sh
 source "$REPO_ROOT/scripts/lib/ee_binary_resolution.sh" || exit 3
+WORKSPACE="$(ee_storage_root "$WORKSPACE")" || exit 3
 EE_BINARY="$(ee_resolve_binary release)" || exit 2
 
 if [ ! -x "$EE_BINARY" ]; then
@@ -77,14 +78,23 @@ fi
 # or degraded-capability notes on stderr; combining the streams makes valid
 # success envelopes look like parse failures.
 STDERR_LOG="$WORKSPACE/corpus_seed.stderr.log"
-if ! : >"$STDERR_LOG"; then
+# A repeat must not truncate an earlier diagnostic or follow a planted link.
+if [ -e "$STDERR_LOG" ] || [ -L "$STDERR_LOG" ]; then
+    STDERR_LOG="$scratch/corpus_seed.stderr.log"
+    printf 'corpus seed diagnostics: %s\n' "$STDERR_LOG" >&2
+fi
+set -C
+if ! exec 3>"$STDERR_LOG"; then
     echo "cannot create corpus seed stderr log: $STDERR_LOG" >&2
     exit 2
 fi
+set +C
 
 SEEDED=0
 REJECTED=0
 LINE_NO=0
+# The empty sentinel also permits expansion under Bash 3.2 with nounset.
+MEMORY_IDS=("")
 
 # Read corpus, one memory per line, invoke ee remember.
 while IFS= read -r line || [ -n "$line" ]; do
@@ -118,21 +128,30 @@ PYEOF
 
     # Parse only the documented machine-readable stdout contract. Retain
     # stderr, with per-record boundaries, as an ordinary workspace artifact.
-    printf '[seed_line_%d]\n' "$LINE_NO" >>"$STDERR_LOG"
-    body=$("$EE_BINARY" "${args[@]}" -- "${fields[0]}" 2>>"$STDERR_LOG")
+    printf '[seed_line_%d]\n' "$LINE_NO" >&3 || exit 3
+    body=$("$EE_BINARY" "${args[@]}" -- "${fields[0]}" 2>&3)
     rc=$?
 
-    if [ $rc -eq 0 ]; then
-        success=$(printf '%s' "$body" | python3 -c '
+    if [ "$rc" -eq 0 ]; then
+        # Tolerating policy rejections must never hide a dry run or a
+        # successful write to the wrong store.
+        if ! memory_id=$(printf '%s' "$body" | python3 -BI -c '
 import json, sys
 d = json.load(sys.stdin)
-print(d.get("schema") == "ee.response.v2" and d.get("success") is True and "error" not in d)
-' 2>/dev/null || echo "False")
-    else
-        success="False"
-    fi
-
-    if [ "$success" = "True" ]; then
+data = d["data"]
+memory = data.get("memory_id")
+if (d.get("schema") != "ee.response.v2" or d.get("success") is not True or "error" in d
+        or data.get("command") != "remember" or data.get("persisted") is not True
+        or data.get("dry_run") is not False or data.get("database_path") != sys.argv[1]
+        or not isinstance(memory, str) or not memory.startswith("mem_") or len(memory) != 30
+        or memory != data.get("memoryId") or memory in sys.argv[2:]):
+    sys.exit(1)
+print(memory)
+' "$WORKSPACE/.ee/ee.db" "${MEMORY_IDS[@]}" 2>&3); then
+            printf 'invalid remember receipt at line %d (see %s)\n' "$LINE_NO" "$STDERR_LOG" >&2
+            exit 3
+        fi
+        MEMORY_IDS+=("$memory_id")
         SEEDED=$((SEEDED + 1))
         [ "$LOGGING" = "1" ] && e2e_log_assert_eq "True" "True" "seed_line_${LINE_NO}_ok"
     else
