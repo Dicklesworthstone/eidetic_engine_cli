@@ -2308,8 +2308,7 @@ def _corpus_witnesses(report: dict[str, Any]) -> tuple[dict, list, dict, dict]:
     for row in rows("evidence", "evidence_spans", spans):
         sid, eid = row["session_id"], row["id"]
         path, start, end = sources[sid], row["start_line"], row["end_line"]
-        policy = json.loads(row["metadata_json"], object_pairs_hook=_unique_json_object,
-                            parse_constant=_reject_json_constant)
+        policy = probe.strict_json(row["metadata_json"])
         if (row["workspace_id"] != sessions[0]["workspace_id"] or eid in by_id
                 or not re.fullmatch(r"ev_[0-7][0-9A-HJKMNP-TV-Z]{25}", eid)
                 or not _is_strict_int(start) or not _is_strict_int(end)
@@ -2317,7 +2316,7 @@ def _corpus_witnesses(report: dict[str, Any]) -> tuple[dict, list, dict, dict]:
                 or row["producer_kind"] != "cass_import"
                 or not re.fullmatch(r"blake3:[0-9a-f]{64}", row["content_hash"])
                 or row["canonical_excerpt_hash"] != row["content_hash"]
-                or any(not _is_strict_int(row[k]) or row[k] <= 0
+                or any(not _is_strict_int(row[k]) or not 0 < row[k] < 2**32
                        for k in ("canonical_provenance_revision", "security_policy_epoch"))
                 or any(row[k] not in ("admitted", "quarantined", "denied")
                        for k in ("search_eligibility", "pack_eligibility"))):
@@ -2618,7 +2617,10 @@ def verify_measurements(report: dict, observations: dict, bindings: dict | None 
         if not packed or 20 * credited < 19 * packed:
             raise ValueError("insufficient useful pack tokens")
         same(metrics["UTR"], probe.token_ratio(credited, packed), "useful-token ratio")
-        learning = probe.learn_metrics(measure, manifest, sources, judgments)
+        # A proposal score still needs the inspected evidence when the policy
+        # did not already request concept coverage.
+        review_bindings = bindings if bindings is not None else _corpus_witnesses(report)[3]
+        learning = probe.learn_metrics(measure, manifest, sources, judgments, review_bindings)
         if not learning["PAP"].get("proposals") or any("status" in row for row in learning["detail"]):
             raise ValueError("incomplete judged proposal population")
         same(report["learn"], learning, "judged arcs")
