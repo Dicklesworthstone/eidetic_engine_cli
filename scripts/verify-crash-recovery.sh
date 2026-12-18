@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # scripts/verify-crash-recovery.sh — Phase 5 crash-mid-fix test.
 #
-# Simulates SIGKILL mid-fix: spawn `ee doctor --fix`, kill it after a
-# short delay, then re-run `ee doctor --fix`. Asserts the second run
+# Interrupt a running `ee doctor --fix` after its initial state is durable,
+# then re-run `ee doctor --fix`. Asserts the second run
 # either:
 #   * completes with a successful fix summary (exit 0)
 #   * reports a conflicting doctor lock at startup (exit 2)
@@ -65,14 +65,55 @@ store_digest() {
         -exec shasum -a 256 -- {} + | LC_ALL=C sort | shasum -a 256
 }
 
-# Spawn a doctor --fix, SIGKILL it shortly after start.
-"$EE_BIN" doctor --workspace "$target" --fix --json > "$work/run1.json" 2> "$work/run1.stderr" &
-victim=$!
-# Race window: 100ms is short enough that the doctor may or may not have
-# reached the chokepoint; both outcomes are valid.
-sleep 0.1
-kill -9 "$victim" 2>/dev/null || true
-wait "$victim" 2>/dev/null || true
+# Startup can take longer than the entire repair. Observe this child's
+# private run directory, then check both its wait status and the state left
+# on disk. A completed first run cannot establish crash recovery.
+interrupted=0
+if python3 -BI - "$EE_BIN" "$target" "$work" <<'PY'
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+binary, workspace, work = sys.argv[1:]
+runs = os.path.join(workspace, ".doctor", "runs")
+with open(work + "/run1.json", "xb") as out, open(work + "/run1.stderr", "xb") as err:
+    victim = subprocess.Popen(
+        [binary, "doctor", "--workspace", workspace, "--fix", "--json"],
+        stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while victim.poll() is None and time.monotonic() < deadline:
+            if not os.path.isdir(runs):
+                time.sleep(0.00005)
+                continue
+            for name in os.listdir(runs):
+                state = os.path.join(runs, name, "state.json")
+                if not os.path.isfile(state):
+                    continue
+                victim.kill()
+                if victim.wait() != -signal.SIGKILL:
+                    sys.exit(1)
+                receipt = json.loads(Path(state).read_bytes())
+                if (receipt.get("schema") != "ee.doctor.run_state.v2"
+                        or receipt.get("run_id") != name or receipt.get("status") != "running"
+                        or receipt.get("dry_run") is not False or receipt.get("finished_at") is not None):
+                    sys.exit(1)
+                print("verify-crash-recovery: interrupted running doctor", file=sys.stderr)
+                sys.exit(0)
+    finally:
+        if victim.poll() is None:
+            victim.kill()
+        victim.wait()
+sys.exit(1)
+PY
+then
+    interrupted=1
+fi
 
 # Now retry, digesting the store around it.
 store_digest "$target" > "$work/store-before-retry.sha256"
@@ -126,6 +167,10 @@ if ! jq -es --argjson rc "$rc" '
 fi
 if [ "$rc" -ne 0 ] && ! cmp -s "$work/store-before-retry.sha256" "$work/store-after-retry.sha256"; then
     echo "verify-crash-recovery: FAIL — retry exit=$rc changed store bytes" >&2
+    exit 1
+fi
+if [ "$interrupted" -ne 1 ]; then
+    echo "verify-crash-recovery: FAIL — no interrupted running doctor (see $work/run1.stderr)" >&2
     exit 1
 fi
 echo "verify-crash-recovery: PASS (retry exit=$rc)" >&2

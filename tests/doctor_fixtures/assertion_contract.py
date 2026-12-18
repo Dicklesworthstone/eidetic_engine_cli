@@ -62,7 +62,8 @@ def doctor_double():
             moved = workspace / ".doctor/moved-write.lock"
             moved.parent.mkdir(parents=True, exist_ok=True)
             os.replace(workspace / ".ee/ee.write.lock", moved)
-        data = {"schema": "ee.doctor.fix_summary.v1", "actionCount": 1}
+        data = {"schema": "ee.doctor.fix_summary.v1", "actionCount": 1,
+                "status": scenario.get("fix_status", "completed_ok")}
         if not scenario.get("missing_run_id"):
             data["runId"] = "assertion-control"
     elif phase in ("--only", "report"):
@@ -152,7 +153,7 @@ class AssertionContract(unittest.TestCase):
         self.assertEqual((self.workspace / ".ee/config.toml").read_bytes(), CORRUPT)
         calls = [json.loads(row)["phase"] for row in
                  (self.root / "calls.jsonl").read_text().splitlines()]
-        self.assertEqual(calls, ["--fix", "--only", "--undo"])
+        self.assertEqual(calls, ["--fix", "report", "--undo"])
 
     def test_unhealthy_report_is_rejected(self):
         self.report["data"].update(posture="blocked", healthy=False)
@@ -194,7 +195,7 @@ class AssertionContract(unittest.TestCase):
 
     def test_added_filename_is_rejected(self):
         self.scenario["extra_file"] = True
-        self.assert_outcome(True)
+        self.assert_outcome(True, "undo contents")
 
     def test_audit_and_capture_noise_is_excluded(self):
         self.scenario["excluded_noise"] = True
@@ -241,7 +242,7 @@ class AssertionContract(unittest.TestCase):
         self.assertEqual(self.assert_outcome(True).returncode, 9)
 
     def test_nonzero_report_exit_is_rejected(self):
-        self.scenario["exits"] = {"--only": 7}
+        self.scenario["exits"] = {"report": 7}
         self.assertEqual(self.assert_outcome(True).returncode, 7)
 
     def test_nonzero_undo_exit_is_rejected(self):
@@ -250,7 +251,11 @@ class AssertionContract(unittest.TestCase):
 
     def test_missing_run_id_is_rejected(self):
         self.scenario["missing_run_id"] = True
-        self.assert_outcome(True, "could not extract runId")
+        self.assert_outcome(True, "missing completed fix receipt")
+
+    def test_partial_fix_cannot_claim_a_successful_repair(self):
+        self.scenario["fix_status"] = "completed_partial"
+        self.assert_outcome(True, "missing completed fix receipt")
 
 
 GUIDANCE_FM = "fm-search_indexes-index_missing"
@@ -294,20 +299,20 @@ class GuidanceOnlyContract(unittest.TestCase):
                         EE_DOCTOR_FIXTURE_RUN_EE="1", EE_DOCTOR_FIXTURE_BINARY=str(double),
                         DOCTOR_ASSERTION_SCENARIO=str(self.root / "scenario.json"),
                         DOCTOR_ASSERTION_CALLS=str(self.root / "calls.jsonl"))
-        marker = self.run_bash('doctor_fixture_corrupt "$2" P1 search_indexes')
+        marker = self.run_helper("doctor_fixture_corrupt", "P1", "search_indexes")
         self.assertEqual(marker.returncode, 0, marker.stderr)
 
-    def run_bash(self, body):
-        command = ["bash", "-c", 'set -euo pipefail; source "$1"; ' + body, "guidance-control",
-                   str(HERE / "lib.sh"), GUIDANCE_FM, "search_index_missing",
-                   "search_index", "EE-E300", ".ee/index"]
-        return subprocess.run(command, env=self.env, capture_output=True, text=True,
-                              timeout=30, shell=False, check=False)
+    def run_helper(self, helper, *args):
+        return subprocess.run(
+            ["bash", "-c", 'set -euo pipefail; source "$1"; shift; "$@"',
+             "guidance-control", str(HERE / "lib.sh"), helper, GUIDANCE_FM, *args],
+            env=self.env, capture_output=True, text=True, timeout=30, shell=False, check=False)
 
     def assert_outcome(self, rejected, message=None):
         self.scenario.setdefault("report", json.dumps(self.report))
         (self.root / "scenario.json").write_text(json.dumps(self.scenario))
-        result = self.run_bash('doctor_fixture_assert_guidance_only "$2" "$3" "$4" "$5" "$6"')
+        result = self.run_helper("doctor_fixture_assert_guidance_only", "search_index_missing",
+                                 "search_index", "EE-E300", ".ee/index")
         (self.root / "assert.receipt.json").write_text(json.dumps({
             "exit": result.returncode, "stdout": result.stdout,
             "stderr": result.stderr}, indent=2) + "\n")
@@ -472,6 +477,9 @@ CRASH_HARNESS = HERE.parent.parent / "scripts" / "verify-crash-recovery.sh"
 GUIDANCE_ONLY_FIX = {
     "schema": "ee.response.v2", "success": True, "degraded": [],
     "data": {"schema": "ee.doctor.fix_summary.v1", "status": "completed_partial",
+             "runId": "retry-control", "unresolvedCoreCheckCount": 2,
+             "fixerResultCount": 1, "attemptedFixerCount": 1, "guidanceOnlyFixerCount": 1,
+             "failedFixerCount": 0, "skippedFixerCount": 0,
              "unresolvedCoreChecks": [
                  {"name": "database", "severity": "error", "errorCode": "EE-E200",
                   "fixMode": "auto_guidance", "fixFinding": "database_missing"},
@@ -496,27 +504,31 @@ class CrashRecoveryContract(unittest.TestCase):
         self.double = self.root / "ee-double"
         self.double.write_text(
             "#!/usr/bin/env bash\n"
+            'if [ "$1" = "--version" ]; then echo "ee test-double"; exit 0; fi\n'
             'ws=""; prev=""; for a in "$@"; do [ "$prev" = "--workspace" ] && ws="$a"; prev="$a"; done\n'
-            'n=$(( $(cat "$DOUBLE_COUNT" 2>/dev/null || echo 0) + 1 )); printf \'%s\' "$n" > "$DOUBLE_COUNT"\n'
-            # Write only during the RETRY, which the harness brackets with
-            # store digests. Keying on the harness's own before-retry digest,
-            # not on a call count, keeps this deterministic: the first run is
-            # SIGKILLed 0.1 s after start and, on a loaded host, dies before
-            # it can count itself (measured 2026-09-24: calls=1, so a
-            # count-keyed write never happened and the control passed).
+            # Publish the first run atomically, then stay alive for SIGKILL.
+            # Only the retry may write into the store under test.
             'set -- "$TMPDIR"/ee-doctor-crash-work.*/store-before-retry.sha256\n'
-            'if [ -f "$1" ] && [ -n "${DOUBLE_WRITE:-}" ]; then printf x > "$ws/.ee/$DOUBLE_WRITE"; fi\n'
+            'if [ ! -f "$1" ]; then\n'
+            '  [ "$DOUBLE_START" = "yes" ] || exit 0\n'
+            '  dir="$ws/.doctor/runs/first"\n'
+            '  mkdir -p "$dir" || exit 1\n'
+            '  printf \'%s\\n\' \'{"schema":"ee.doctor.run_state.v2","run_id":"first",'
+            '"status":"running","dry_run":false}\' > "$dir/pending" || exit 1\n'
+            '  mv "$dir/pending" "$dir/state.json" || exit 1\n'
+            '  exec sleep 15\n'
+            'fi\n'
+            'if [ -n "${DOUBLE_WRITE:-}" ]; then printf x > "$ws/.ee/$DOUBLE_WRITE"; fi\n'
             'cat "$DOUBLE_BODY"\n'
             'exit "$DOUBLE_EXIT"\n')
         self.double.chmod(0o700)
 
-    def run_harness(self, body, exit_code, write=None):
+    def run_harness(self, body, exit_code, write=None, start=True):
         (self.root / "body.json").write_text(body if isinstance(body, str) else json.dumps(body))
         env = dict(os.environ, EE_DOCTOR_FIXTURE_BINARY=str(self.double),
                    DOUBLE_BODY=str(self.root / "body.json"), DOUBLE_EXIT=str(exit_code),
-                   DOUBLE_COUNT=str(self.root / "calls"), TMPDIR=str(self.root))
-        if write:
-            env["DOUBLE_WRITE"] = write
+                   DOUBLE_START="yes" if start else "no", DOUBLE_WRITE=write or "",
+                   TMPDIR=str(self.root), EE_E2E_TMPDIR=str(self.root))
         result = subprocess.run(["bash", str(CRASH_HARNESS)], env=env, capture_output=True,
                                 text=True, timeout=60, shell=False, check=False)
         (self.root / "harness.receipt.json").write_text(json.dumps({
@@ -534,33 +546,71 @@ class CrashRecoveryContract(unittest.TestCase):
     def test_guidance_only_exit_6_passes(self):
         result = self.run_harness(GUIDANCE_ONLY_FIX, 6)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("PASS (retry exit=6, guidance-only", result.stderr)
+        self.assertIn("interrupted running doctor", result.stderr)
+        self.assertIn("PASS (retry exit=6)", result.stderr)
+
+    def test_retry_without_an_interruption_is_not_crash_recovery(self):
+        result = self.run_harness(GUIDANCE_ONLY_FIX, 6, start=False)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("no interrupted running doctor", result.stderr)
+
+    def assert_rejected_retry(self, body, exit_code=6):
+        result = self.run_harness(body, exit_code)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("interrupted running doctor", result.stderr)
+        self.assertIn(f"unexpected retry result (exit={exit_code},", result.stderr)
 
     def test_non_guidance_unresolved_entry_fails(self):
         checks = json.loads(json.dumps(GUIDANCE_ONLY_FIX["data"]["unresolvedCoreChecks"]))
         checks[1]["fixMode"] = "auto_repair"
-        result = self.run_harness(self.fix_with(unresolvedCoreChecks=checks), 6)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("outside the admissible guidance-only state", result.stderr)
+        self.assert_rejected_retry(self.fix_with(unresolvedCoreChecks=checks))
 
     def test_error_envelope_with_exit_6_fails(self):
         body = {"schema": "ee.error.v2",
                 "error": {"code": "doctor_runtime_io", "message": "build doctor index repair"}}
-        result = self.run_harness(body, 6)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("outside the admissible guidance-only state", result.stderr)
+        self.assert_rejected_retry(body)
 
     def test_non_guidance_fixer_receipt_fails(self):
         receipts = [{"findingCode": "search_index_missing", "operation": "run_index_rebuild",
                      "outcome": "applied"}]
-        result = self.run_harness(self.fix_with(fixerResults=receipts), 6)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("outside the admissible guidance-only state", result.stderr)
+        self.assert_rejected_retry(self.fix_with(fixerResults=receipts, guidanceOnlyFixerCount=0))
 
     def test_empty_unresolved_set_with_exit_6_fails(self):
-        result = self.run_harness(self.fix_with(unresolvedCoreChecks=[]), 6)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("outside the admissible guidance-only state", result.stderr)
+        self.assert_rejected_retry(self.fix_with(unresolvedCoreChecks=[], unresolvedCoreCheckCount=0))
+
+    def test_unrelated_guidance_cannot_cover_a_finding(self):
+        self.assert_rejected_retry(self.fix_with(fixerResults=[
+            {"findingCode": "unrelated", "operation": "manual", "outcome": "guidance_recorded"}]))
+
+    def test_wrong_attempt_count_is_rejected(self):
+        self.assert_rejected_retry(self.fix_with(attemptedFixerCount=0))
+
+    def test_missing_retry_id_is_rejected(self):
+        self.assert_rejected_retry(self.fix_with(runId=""))
+
+    def test_conflicting_start_lock_is_an_expected_refusal(self):
+        body = {"schema": "ee.error.v2", "error": {
+            "code": "doctor_concurrency_lost", "details": {"phase": "start"}}}
+        result = self.run_harness(body, 2)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("PASS (retry exit=2)", result.stderr)
+
+    def test_lock_loss_after_start_is_rejected(self):
+        self.assert_rejected_retry({"schema": "ee.error.v2", "error": {
+            "code": "doctor_concurrency_lost", "details": {"phase": "finish"}}}, 2)
+
+    def test_configuration_error_is_not_a_lock_conflict(self):
+        self.assert_rejected_retry({"schema": "ee.error.v2", "error": {
+            "code": "doctor_blast_radius_env_invalid", "details": {"phase": "start"}}}, 2)
+
+    def test_unsafe_run_root_is_an_expected_refusal(self):
+        body = {"schema": "ee.error.v2", "error": {"code": "doctor_run_root_symlink_refused"}}
+        result = self.run_harness(body, 7)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("PASS (retry exit=7)", result.stderr)
+
+    def test_unrelated_policy_denial_fails(self):
+        self.assert_rejected_retry({"schema": "ee.error.v2", "error": {"code": "policy"}}, 7)
 
     def test_store_byte_change_with_exit_6_fails(self):
         result = self.run_harness(GUIDANCE_ONLY_FIX, 6, write="ee.db")
@@ -568,17 +618,18 @@ class CrashRecoveryContract(unittest.TestCase):
         self.assertIn("changed store bytes", result.stderr)
 
     def test_completed_retry_still_passes(self):
-        body = {"schema": "ee.response.v2", "success": True,
-                "data": {"schema": "ee.doctor.fix_summary.v1", "status": "completed_ok"}}
+        body = self.fix_with(status="completed_ok", unresolvedCoreChecks=[],
+                             unresolvedCoreCheckCount=0, guidanceOnlyFixerCount=0,
+                             fixerResults=[{"findingCode": "search_index_stale",
+                                            "operation": "run_index_rebuild",
+                                            "outcome": "idempotent_noop"}])
         result = self.run_harness(body, 0)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("PASS (retry exit=0)", result.stderr)
 
     def test_runtime_io_crash_still_fails(self):
         body = {"schema": "ee.error.v2", "error": {"code": "doctor_runtime_io"}}
-        result = self.run_harness(body, 3)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("unexpected exit=3", result.stderr)
+        self.assert_rejected_retry(body, 3)
 
 
 class ConditionContract(unittest.TestCase):
