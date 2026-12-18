@@ -196,7 +196,14 @@ The plan sets `retrieval_affinity_cursor` and
 row numbers, so a future consumer must rebuild both from the shard's pack
 and audit history. The source retains its original weights and cursors.
 
-If the source has `workspace_generations`, each workspace must have a
+Both preview and apply check the source before creating a copy. The
+migration history must start at V001, contain no gaps and match the known
+migrations. The source must have its workspace, agent, memory, tag and audit
+tables. V021 and later also require `curation_ttl_policies`. V071 and later
+require `workspace_generations`. If a required table is missing, preserve
+the database and check the history against a backup.
+
+Whenever `workspace_generations` is present, each workspace must have a
 revision row. The copy preserves both the counter and its timestamp.
 Replaying the surviving rows alone would lose the increments from earlier
 edits. A repeat checks the revision even when the row counts match. If an
