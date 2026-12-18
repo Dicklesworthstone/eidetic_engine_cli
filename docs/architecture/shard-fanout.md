@@ -198,10 +198,18 @@ and audit history. The source retains its original weights and cursors.
 
 Both preview and apply check the source before creating a copy. The
 migration history must start at V001, contain no gaps and match the known
-migrations. The source must have its workspace, agent, memory, tag and audit
-tables. V021 and later also require `curation_ttl_policies`. V071 and later
-require `workspace_generations`. If a required table is missing, preserve
-the database and check the history against a backup.
+migrations. The copier builds the recorded schema in memory and checks for
+missing tables and mismatched column names on tables it copies. Otherwise
+a missing `tombstoned_at` column could make a forgotten memory appear live
+without changing the row count. V137 and later also require the session
+exclusion table. Each exclusion must belong to exactly one workspace.
+If a check fails, preserve the source and compare its schema with a backup.
+
+For sources before V125 the copier reapplies the revision backfill after
+loading the data. It checks for a newer member of the same revision chain
+before treating an end date as a supersession. The current revision can
+keep its own expiry. A repeat refuses an older copy that still presents a
+superseded predecessor as current.
 
 Whenever `workspace_generations` is present, each workspace must have a
 revision row. The copy preserves both the counter and its timestamp.
