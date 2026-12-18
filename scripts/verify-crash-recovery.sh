@@ -83,12 +83,17 @@ if ! jq -es --argjson rc "$rc" '
     def summary:
         .schema == "ee.response.v2" and .success == true and (has("error") | not) and
         .data.schema == "ee.doctor.fix_summary.v1" and
+        (.data.runId | type == "string" and length > 0) and
         (.data.unresolvedCoreChecks | type == "array") and
         .data.unresolvedCoreCheckCount == (.data.unresolvedCoreChecks | length) and
         (.data.fixerResults | type == "array") and
         .data.fixerResultCount == (.data.fixerResults | length) and
+        .data.attemptedFixerCount == .data.fixerResultCount and
         .data.failedFixerCount == 0 and .data.skippedFixerCount == 0 and
-        all(.data.fixerResults[]; .outcome == "applied" or .outcome == "guidance_recorded");
+        .data.guidanceOnlyFixerCount ==
+            ([.data.fixerResults[] | select(.outcome == "guidance_recorded")] | length) and
+        all(.data.fixerResults[];
+            .outcome == "applied" or .outcome == "idempotent_noop" or .outcome == "guidance_recorded");
     def refusal:
         .schema == "ee.error.v2" and .success != true and (has("data") | not);
     length == 1 and (.[0] |
@@ -102,7 +107,8 @@ if ! jq -es --argjson rc "$rc" '
             .data.guidanceOnlyFixerCount == .data.fixerResultCount and
             all($receipts[]; .outcome == "guidance_recorded") and
             all(.data.unresolvedCoreChecks[] | select(.fixMode == "auto_guidance") | .fixFinding;
-                . as $finding | any($receipts[]; .findingCode == $finding))
+                type == "string" and length > 0 and
+                (. as $finding | any($receipts[]; .findingCode == $finding)))
         elif $rc == 2 then
             refusal and .error.code == "doctor_concurrency_lost" and
             .error.details.phase == "start"
