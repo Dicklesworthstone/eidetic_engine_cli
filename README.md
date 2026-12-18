@@ -3050,8 +3050,14 @@ ee backup inspect bk_01HQ4… --json
 ee backup restore bk_01HQ4… --side-path ~/ee-restored/
 ```
 
-Backups preserve identifiers by default; pass `--redaction standard` for a
-shareable backup, which re-mints ids on restore.
+Backups preserve identifiers by default. With `--redaction standard`,
+restore assigns new identifiers. Review the archive before sharing it.
+
+**Keep backups containing `derived/shards/*.db` private.** With shard fan-out
+enabled, version 0.20.1 could include raw database copies when you passed
+`--include-derived`, even with `--redaction paranoid`. Retain the original
+privately and create a fresh backup from the source workspace without
+`--include-derived`. See [shard backup and restore](docs/architecture/shard-fanout.md#backup-and-restore).
 
 The portable record stream currently preserves the workspace, memories, tags,
 memory links, attempt-family lineage, and audit rows. It does **not** yet claim

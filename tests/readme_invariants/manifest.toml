@@ -179,7 +179,7 @@ verify = { type = "test", path = "tests/cancellation_graph.rs" }
 [[invariant]]
 id = "rfm-003-concurrent-writer-performance-row"
 readme_section = "Performance"
-readme_line_anchor = 3342
+readme_line_anchor = 3348
 sentence_hash = "blake3:b9bdf07e2ed0c10b141a3f35a7530f674158aa9f04a4ad00d8b9fad997277b62"
 classification = "quantitative"
 verify = { type = "test", path = "tests/readme_perf_sync.rs" }
@@ -187,7 +187,7 @@ verify = { type = "test", path = "tests/readme_perf_sync.rs" }
 [[invariant]]
 id = "rfm-004-no-silent-memory-rewrite-faq"
 readme_section = "FAQ"
-readme_line_anchor = 3892
+readme_line_anchor = 3898
 sentence_hash = "blake3:935a24556f4d3cffd019528aae7efa59e2c4dba3abd93112a8f0e8f8e85ec4b2"
 classification = "promise"
 verify = { type = "test", path = "tests/contracts/audit_event_coverage.rs" }
@@ -327,7 +327,7 @@ verify = { type = "test", path = "tests/bayesian_trust_class_transitions_unit.rs
 [[invariant]]
 id = "rfm-021-migration-atomicity"
 readme_section = "Troubleshooting"
-readme_line_anchor = 3483
+readme_line_anchor = 3489
 sentence_hash = "blake3:d2dc20f433b4ffa3639fb7ace57d4fc947841a76bef53ca8b7c03c2d4f2d6efe"
 classification = "promise"
 verify = { type = "test", path = "tests/e2e_migration_boundary.rs" }
@@ -335,7 +335,7 @@ verify = { type = "test", path = "tests/e2e_migration_boundary.rs" }
 [[invariant]]
 id = "rfm-022-tokio-forbidden-ci-audit"
 readme_section = "FAQ"
-readme_line_anchor = 3824
+readme_line_anchor = 3830
 sentence_hash = "blake3:2e498161dfcffd18f603f9839f366494f4bd887bf162d2cd6b74d9bbed78a371"
 classification = "constraint"
 verify = { type = "test", path = "tests/forbidden_deps.rs" }
@@ -343,7 +343,7 @@ verify = { type = "test", path = "tests/forbidden_deps.rs" }
 [[invariant]]
 id = "rfm-023-indexes-derived-from-db"
 readme_section = "FAQ"
-readme_line_anchor = 3850
+readme_line_anchor = 3856
 sentence_hash = "blake3:d57134fa7080b09c3954a8ff2e9055da2d5e70472f26c8bde42805d6164fbb9c"
 classification = "promise"
 verify = { type = "test", path = "tests/snapshot_index_recovery_e2e.rs" }
@@ -404,7 +404,7 @@ verify = { type = "test", path = "tests/harness_hook_install_audit.rs" }
 [[invariant]]
 id = "rfm-030-restore-never-replaces-existing-store"
 readme_section = "Backup & Restore"
-readme_line_anchor = 3198
+readme_line_anchor = 3204
 sentence_hash = "blake3:be1b159840a5834e0d875000389fdbfd8a7d5b769ffa6fd982e86b96ed36aff6"
 classification = "invariant"
 verify = { type = "test", path = "tests/e2e_backup_restore_roundtrip.rs" }
@@ -412,7 +412,7 @@ verify = { type = "test", path = "tests/e2e_backup_restore_roundtrip.rs" }
 [[invariant]]
 id = "rfm-031-cass-binary-path-validation"
 readme_section = "CASS Integration"
-readme_line_anchor = 3465
+readme_line_anchor = 3471
 sentence_hash = "blake3:f9bcb3cf3d3d2214558cdaa706c7d0dbf96a6c162ab155bafafaf6bbe96aab18"
 classification = "invariant"
 verify = { type = "test", path = "tests/contracts/cass_robot.rs" }

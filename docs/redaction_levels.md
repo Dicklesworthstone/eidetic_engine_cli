@@ -86,7 +86,7 @@ Notes on the matrix:
 | Surface           | Default level | Rationale                                                       | Override status                 |
 |-------------------|---------------|-----------------------------------------------------------------|---------------------------------|
 | `ee export`       | `standard`    | Round-trip safe; preserves shape for re-import.                  | current `--redaction <level>`   |
-| `ee backup create`| `minimal`     | Recovery point; preserves identifiers (bd-cjt23). `standard` makes a shareable backup whose ids are re-minted on restore. | current `--redaction <level>`   |
+| `ee backup create`| `minimal`     | Preserves identifiers by default (bd-cjt23). With `standard`, restore assigns new identifiers. | current `--redaction <level>`   |
 | `ee handoff create`| `standard`   | Handoff capsules are redaction-safe artifacts.                 | current `--redaction <level>`   |
 | `ee context --json`| `minimal`    | Agent-facing; minimal interference with retrieval intent.        | current `--redaction <level>`   |
 | `ee support bundle`| `paranoid`   | Third-party-facing; max safety for bug-report uploads.           | current `--redaction <level>`   |
@@ -123,6 +123,11 @@ redaction-level override is currently registered; adding one must update
 both `src/config/env_registry.rs` and `docs/env_vars.md` in the same change.
 
 ### CLI examples
+
+Keep any backup containing `derived/shards/*.db` private. In version 0.20.1,
+`--include-derived` could copy raw shard databases at every redaction level.
+[Recreate the backup](architecture/shard-fanout.md#backup-and-restore) from
+the source workspace without that option before sharing.
 
 Use explicit levels when the artifact will cross an agent or workspace
 boundary, or when a verifier needs to prove that a surface honors the canonical
