@@ -111,6 +111,7 @@ const AUDIT_HISTORY_SCHEMA: &str = "ee.backup.audit_history.v1";
 const WORKSPACE_METADATA_SCHEMA: &str = "ee.backup.workspace.v1";
 const MANIFEST_AUTH_FAMILY: &str = "ee.backup.manifest";
 const MAX_DERIVED_ASSET_BYTES: u64 = 250 * 1024 * 1024;
+const PRIVATE_COMPANION_SKIPPED: &str = "backup_private_companion_skipped";
 const RECOVERY_KEYS_FILE: &str = "store-auth.recovery.json";
 const CASS_SESSION_RESTORE_METADATA_SCHEMA_V1: &str = "ee.backup.restored_cass_session_metadata.v1";
 const BACKUP_STAGING_PREFIX: &str = ".ee-backup-";
@@ -2628,7 +2629,8 @@ pub fn create_backup(options: &BackupCreateOptions) -> Result<BackupCreateReport
                     options.redaction_level,
                     &mut degraded,
                 ));
-            } else if options.include_graph_cache {
+            }
+            if options.include_graph_cache {
                 payloads.extend(collect_graph_cache_payloads(
                     &connection,
                     workspace_id,
@@ -3663,6 +3665,15 @@ fn verify_backup_manifest(
             }
         }
 
+        if !can_restore_file_companion(backup_path, inspect, derived) {
+            issues.push(
+                BackupVerificationIssue::warning(
+                    PRIVATE_COMPANION_SKIPPED,
+                    "keep this archive private. Restore will skip a raw index or lab file that cannot be restored safely",
+                )
+                .with_path(derived.path.clone()),
+            );
+        }
         if derived.kind == "wal_holds" {
             inspect_wal_holds_for_orphans(&path, &derived.path, &mut issues);
         }
@@ -3839,6 +3850,22 @@ fn restore_backup_to_side_path_with_recovery_hooks(
     // inventory checks above establish which artifact is being restored; a
     // dry run must not erase its evidence-loss or peer-repair requirements.
     let mut restore_degraded = restore_manifest_degradations(&manifest_bytes);
+    let skipped_files: BTreeSet<_> = verify
+        .issues
+        .iter()
+        .filter(|issue| issue.code == PRIVATE_COMPANION_SKIPPED)
+        .filter_map(|issue| issue.path.as_deref())
+        .collect();
+    if !skipped_files.is_empty() {
+        restore_degraded.push(BackupDegradation::warning(
+            PRIVATE_COMPANION_SKIPPED,
+            format!(
+                "{} optional raw index or lab files excluded from restore",
+                skipped_files.len()
+            ),
+            "keep the source archive private and inspect ee backup verify for excluded files",
+        ));
+    }
     // Admit and freeze the primary projection before any destination work,
     // including previews of legacy archives with no provenance carrier.
     // Reuse preparation when its source key window is unchanged; rotation
@@ -4006,6 +4033,7 @@ fn restore_backup_to_side_path_with_recovery_hooks(
         &restore_artifact_dir,
         &staging_workspace,
         &inspect,
+        &skipped_files,
     )?;
     // Bind expected learned state before any recovery writer runs. The family
     // restore paths still authenticate every chunk; these fingerprints prove
@@ -4676,14 +4704,57 @@ fn verify_restored_records(
     Ok(())
 }
 
+// Older writers copied raw files even in redacted archives, including
+// episodes from a shared home directory. Preserve recovery of the durable
+// records without installing those files into the destination workspace.
+fn can_restore_file_companion(
+    backup_path: &Path,
+    inspect: &BackupInspectReport,
+    asset: &BackupDerivedAssetReport,
+) -> bool {
+    let private = inspect.redaction_level.as_deref() == Some("none");
+    if asset.path.starts_with("derived/lab/episode_files/") {
+        let Some(name) = asset
+            .path
+            .strip_prefix("derived/lab/episode_files/workspace/")
+        else {
+            return false;
+        };
+        if !private || asset.kind != "lab_episode" {
+            return false;
+        }
+        let Ok(bytes) = read_manifest_bound_backup_asset(
+            backup_path,
+            &asset.path,
+            asset.hash.as_deref(),
+            asset.byte_size,
+            super::lab::MAX_LAB_FILE_BYTES,
+        ) else {
+            return false;
+        };
+        return super::lab::verified_frozen_episode_id(name, &bytes)
+            .is_some_and(|id| Some(&id) == asset.episode_id_if_lab.as_ref());
+    }
+    if asset.path.starts_with("derived/index/") || asset.kind == "index_manifest" {
+        return private
+            && asset.kind == "index_manifest"
+            && asset.path.starts_with("derived/index/");
+    }
+    true
+}
+
 fn copy_derived_artifacts_to_restore(
     backup_path: &Path,
     restore_artifact_dir: &Path,
     side_path: &Path,
     inspect: &BackupInspectReport,
+    skipped_files: &BTreeSet<&str>,
 ) -> Result<Vec<BackupRestoredDerivedAssetReport>, DomainError> {
     let mut restored = Vec::new();
     for derived in &inspect.derived {
+        if skipped_files.contains(derived.path.as_str()) {
+            continue;
+        }
         if derived
             .path
             .rsplit('/')
@@ -6759,13 +6830,25 @@ fn collect_derived_payloads(
     degraded: &mut Vec<BackupDegradation>,
 ) -> Vec<BackupDerivedPayload> {
     let mut payloads = Vec::new();
-    collect_index_manifest_payloads(
-        workspace_path,
-        Path::new(connection.path()),
-        captured_at,
-        degraded,
-        &mut payloads,
-    );
+    // An explicit database may be a campaign or another workspace's store.
+    // Only take filesystem companions from the selected store, never HOME.
+    if let Some(store) = crate::config::workspace::standard_store_dir(Path::new(connection.path()))
+    {
+        collect_index_manifest_payloads(store, captured_at, redaction, degraded, &mut payloads);
+        collect_lab_episode_file_dir(
+            &store.join("lab").join("episodes"),
+            redaction,
+            captured_at,
+            degraded,
+            &mut payloads,
+        );
+    } else {
+        degraded.push(BackupDegradation::warning(
+            "derived_store_unavailable",
+            "skipped index and lab files because the selected database has no dedicated store directory",
+            "preserve any separate index or lab files privately",
+        ));
+    }
     collect_shard_fanout_payloads(
         workspace_path,
         workspace_id,
@@ -6774,14 +6857,6 @@ fn collect_derived_payloads(
         degraded,
         &mut payloads,
     );
-    collect_graph_snapshot_payloads(
-        connection,
-        workspace_id,
-        captured_at,
-        degraded,
-        &mut payloads,
-    );
-    collect_lab_episode_file_payloads(workspace_path, captured_at, degraded, &mut payloads);
     collect_wal_holds_payload(connection, captured_at, degraded, &mut payloads);
     payloads
 }
@@ -6804,19 +6879,13 @@ fn collect_graph_cache_payloads(
 }
 
 fn collect_index_manifest_payloads(
-    workspace_path: &Path,
-    database_path: &Path,
+    store_dir: &Path,
     captured_at: &str,
+    redaction: RedactionLevel,
     degraded: &mut Vec<BackupDegradation>,
     payloads: &mut Vec<BackupDerivedPayload>,
 ) {
-    let index_dir = crate::config::workspace::resolve_store_index_dir(
-        workspace_path,
-        Some(database_path),
-        None,
-    );
-    let store_dir = crate::config::workspace::standard_store_dir(database_path)
-        .map_or_else(|| workspace_path.join(WORKSPACE_MARKER), Path::to_path_buf);
+    let index_dir = store_dir.join("index");
     let candidates = [
         index_dir.join("ee.index_manifest.json"),
         index_dir.join("meta.json"),
@@ -6827,7 +6896,18 @@ fn collect_index_manifest_payloads(
     ];
     let mut included = false;
     for candidate in candidates {
-        let Some(bytes) = read_index_manifest_candidate(&candidate, degraded) else {
+        let Some(metadata) = index_manifest_metadata(&candidate, degraded) else {
+            continue;
+        };
+        if redaction != RedactionLevel::None {
+            degraded.push(BackupDegradation::warning(
+                "index_manifest_private",
+                "omitted raw index metadata from the redacted backup",
+                "rebuild the index in the restored workspace",
+            ));
+            return;
+        }
+        let Some(bytes) = read_index_manifest_candidate(&candidate, metadata, degraded) else {
             continue;
         };
         let name = candidate
@@ -6853,10 +6933,10 @@ fn collect_index_manifest_payloads(
     }
 }
 
-fn read_index_manifest_candidate(
+fn index_manifest_metadata(
     candidate: &Path,
     degraded: &mut Vec<BackupDegradation>,
-) -> Option<Vec<u8>> {
+) -> Option<fs::Metadata> {
     match first_existing_symlink_component(candidate) {
         Ok(Some(symlink_path)) => {
             degraded.push(BackupDegradation::warning(
@@ -6903,10 +6983,14 @@ fn read_index_manifest_candidate(
             return None;
         }
     };
-    if !metadata.file_type().is_file() {
-        return None;
-    }
+    metadata.is_file().then_some(metadata)
+}
 
+fn read_index_manifest_candidate(
+    candidate: &Path,
+    metadata: fs::Metadata,
+    degraded: &mut Vec<BackupDegradation>,
+) -> Option<Vec<u8>> {
     const MAX_INDEX_MANIFEST_BYTES: u64 = 1024 * 1024;
     if metadata.len() > MAX_INDEX_MANIFEST_BYTES {
         degraded.push(BackupDegradation::warning(
@@ -6922,7 +7006,7 @@ fn read_index_manifest_candidate(
         return None;
     }
 
-    match fs::read(candidate) {
+    match read_bounded_backup_asset(candidate, MAX_INDEX_MANIFEST_BYTES) {
         Ok(bytes) => Some(bytes),
         Err(error) => {
             degraded.push(BackupDegradation::warning(
@@ -13323,31 +13407,9 @@ fn required_backup_rows_unreadable(
     )
 }
 
-fn collect_lab_episode_file_payloads(
-    workspace_path: &Path,
-    captured_at: &str,
-    degraded: &mut Vec<BackupDegradation>,
-    payloads: &mut Vec<BackupDerivedPayload>,
-) {
-    collect_lab_episode_file_dir(
-        &workspace_path
-            .join(WORKSPACE_MARKER)
-            .join("lab")
-            .join("episodes"),
-        "workspace",
-        captured_at,
-        degraded,
-        payloads,
-    );
-    let Some(episode_dir) = home_lab_episode_dir() else {
-        return;
-    };
-    collect_lab_episode_file_dir(&episode_dir, "home", captured_at, degraded, payloads);
-}
-
 fn collect_lab_episode_file_dir(
     episode_dir: &Path,
-    source_label: &str,
+    redaction: RedactionLevel,
     captured_at: &str,
     degraded: &mut Vec<BackupDegradation>,
     payloads: &mut Vec<BackupDerivedPayload>,
@@ -13373,12 +13435,20 @@ fn collect_lab_episode_file_dir(
                     "lab episode directory '{}' could not be inspected: {error}",
                     episode_dir.display()
                 ),
-                "inspect ~/.local/share/ee/lab/episodes permissions and retry backup create --include-derived",
+                "inspect the selected store's lab/episodes permissions",
             ));
             return;
         }
     }
     if !episode_dir.exists() {
+        return;
+    }
+    if redaction != RedactionLevel::None {
+        degraded.push(BackupDegradation::warning(
+            "lab_episode_files_private",
+            "omitted frozen lab files from the redacted backup because replay requires the original inputs",
+            "keep a separate private backup with --include-derived --redaction none for replay",
+        ));
         return;
     }
     let entries = match fs::read_dir(episode_dir) {
@@ -13390,20 +13460,34 @@ fn collect_lab_episode_file_dir(
                     "lab episode directory '{}' could not be read: {error}",
                     episode_dir.display()
                 ),
-                "inspect ~/.local/share/ee/lab/episodes permissions and retry backup create --include-derived",
+                "inspect the selected store's lab/episodes permissions",
             ));
             return;
         }
     };
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
+    let mut paths = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => paths.push(entry.path()),
+            Err(error) => degraded.push(BackupDegradation::warning(
+                "lab_episodes_unreadable",
+                format!("could not enumerate a frozen lab episode: {error}"),
+                "inspect the selected store's lab/episodes permissions",
+            )),
+        }
+    }
+    paths.sort();
+    for path in paths {
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) => {
                 degraded.push(BackupDegradation::warning(
                     "lab_episodes_unreadable",
-                    format!("lab episode file '{}' could not be inspected: {error}", path.display()),
-                    "inspect ~/.local/share/ee/lab/episodes permissions and retry backup create --include-derived",
+                    format!(
+                        "lab episode file '{}' could not be inspected: {error}",
+                        path.display()
+                    ),
+                    "inspect the selected store's lab/episodes permissions",
                 ));
                 continue;
             }
@@ -13414,90 +13498,41 @@ fn collect_lab_episode_file_dir(
         let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if is_appledouble_file_name(file_name) {
+        if is_appledouble_file_name(file_name) || !file_name.ends_with(".json") {
             continue;
         }
-        let safe_name = safe_file_stem(file_name);
-        match read_lab_episode_source_file(&path) {
-            Ok(bytes) => payloads.push(derived_payload(
-                format!("derived/lab/episode_files/{source_label}/{safe_name}"),
-                "lab_episode",
-                captured_at,
-                Some(safe_file_stem(
-                    path.file_stem()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or(file_name),
-                )),
-                bytes,
-            )),
+        match read_bounded_backup_asset(&path, super::lab::MAX_LAB_FILE_BYTES) {
+            Ok(bytes) => {
+                let Some(id) = super::lab::verified_frozen_episode_id(file_name, &bytes) else {
+                    degraded.push(BackupDegradation::warning(
+                        "lab_episodes_unreadable",
+                        "skipped a lab file with invalid capture data, file name or episode hash",
+                        "check the selected workspace with ee lab replay before retrying backup",
+                    ));
+                    continue;
+                };
+                payloads.push(derived_payload(
+                    format!("derived/lab/episode_files/workspace/{file_name}"),
+                    "lab_episode",
+                    captured_at,
+                    Some(id),
+                    bytes,
+                ));
+            }
             Err(error) => degraded.push(BackupDegradation::warning(
                 "lab_episodes_unreadable",
-                format!("lab episode file '{}' could not be read: {error}", path.display()),
-                "inspect ~/.local/share/ee/lab/episodes permissions and retry backup create --include-derived",
+                format!(
+                    "lab episode file '{}' could not be read: {error}",
+                    path.display()
+                ),
+                "inspect the selected store's lab/episodes permissions",
             )),
         };
     }
 }
 
-/// Hard upper bound on the byte length of a lab-episode source file read
-/// by `read_lab_episode_source_file` during `backup create
-/// --include-derived`. Matches the parallel cap that `src/core/lab.rs`
-/// (5491131c) uses for `read_lab_file_to_string_no_follow`, so the
-/// backup-side and lab-side readers share a single ceiling and a file
-/// rejected by one is also rejected by the other.
-///
-/// 16 MiB is generous: realistic lab episode files are tens of KB to a
-/// few MB, and the cap leaves headroom for captures with thousands of
-/// evidence ids while bounding worst-case allocation. A peer agent that
-/// pre-stages a multi-GiB file under `~/.local/share/ee/lab/episodes/`
-/// (the shared lab episode store) would otherwise OOM every `backup
-/// create --include-derived` invocation that scans the directory.
-const LAB_EPISODE_SOURCE_FILE_MAX_BYTES: u64 = 16 * 1024 * 1024;
-
-fn read_lab_episode_source_file(path: &Path) -> io::Result<Vec<u8>> {
-    // Bounded read: cap at `LAB_EPISODE_SOURCE_FILE_MAX_BYTES + 1` so
-    // the post-read size check distinguishes "exactly at cap" (accepted)
-    // from "above cap" (rejected) without a separate stat call on the
-    // read path. The caller (line 3853) only checks
-    // `metadata.file_type().is_file()` before reaching this read — NO
-    // size guard — so an unbounded `read_to_end` on a multi-GiB
-    // peer-planted lab episode would force a matching `Vec<u8>` pre-size
-    // and OOM the backup hot path. The error path is already mapped to
-    // a per-file `lab_episodes_unreadable` degraded entry at the caller,
-    // so an over-cap file gracefully degrades to a warning instead of
-    // crashing the whole backup. Same defensive pattern as the parallel
-    // cap at `src/core/lab.rs::read_lab_file_to_string_no_follow`
-    // (5491131c), `src/cache/pack_l2.rs::read_cache_entry_file`
-    // (8ba93c0e), and the round-2 cap pass on workspace metadata.
-    let file = open_backup_artifact_for_read(path)?;
-    let mut bytes = Vec::new();
-    file.take(LAB_EPISODE_SOURCE_FILE_MAX_BYTES.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > LAB_EPISODE_SOURCE_FILE_MAX_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "refusing to read lab episode source `{}`: exceeded the {LAB_EPISODE_SOURCE_FILE_MAX_BYTES}-byte cap",
-                path.display(),
-            ),
-        ));
-    }
-    Ok(bytes)
-}
-
 fn is_appledouble_file_name(file_name: &str) -> bool {
     file_name.starts_with("._")
-}
-
-fn home_lab_episode_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| {
-        PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("ee")
-            .join("lab")
-            .join("episodes")
-    })
 }
 
 fn collect_wal_holds_payload(
@@ -19126,17 +19161,31 @@ mod tests {
                 }
             }
 
-            let created = create_backup(&BackupCreateOptions {
+            let capture = crate::core::lab::capture_episode(&crate::core::lab::CaptureOptions {
+                workspace: workspace.clone(),
+                task_input: Some("workspace frozen input".to_owned()),
+                ..Default::default()
+            })
+            .map_err(|e| e.message())?;
+            let selected = BackupCreateOptions {
                 workspace_path: workspace.clone(),
                 database_path: Some(database),
                 output_dir: Some(tempdir.path().join("backups")),
                 label: Some("selected-index".to_owned()),
-                redaction_level: RedactionLevel::Standard,
+                redaction_level: RedactionLevel::None,
                 include_derived: true,
                 include_graph_cache: false,
                 dry_run: false,
-            })
-            .map_err(|error| error.message())?;
+            };
+            let created = create_backup(&selected).map_err(|e| e.message())?;
+            assert_eq!(
+                created
+                    .derived
+                    .iter()
+                    .any(|asset| asset.episode_id_if_lab.as_ref() == Some(&capture.episode_id)),
+                store_dir == WORKSPACE_MARKER,
+                "a different selected store must not inherit the default lab directory"
+            );
             let index_manifests: Vec<_> = created
                 .derived
                 .iter()
@@ -19154,6 +19203,28 @@ mod tests {
             })
             .map_err(|error| error.message())?;
             assert_eq!(verified.status.as_str(), "verified");
+            let redacted = create_backup(&BackupCreateOptions {
+                redaction_level: RedactionLevel::Standard,
+                ..selected
+            })
+            .map_err(|e| e.message())?;
+            assert!(redacted.derived.iter().all(|asset| {
+                asset.kind != "index_manifest"
+                    && !asset.path.starts_with("derived/lab/episode_files/")
+            }));
+            assert!(
+                redacted
+                    .degraded
+                    .iter()
+                    .any(|d| d.code == "index_manifest_private")
+            );
+            assert_eq!(
+                redacted
+                    .degraded
+                    .iter()
+                    .any(|d| d.code == "lab_episode_files_private"),
+                store_dir == WORKSPACE_MARKER
+            );
             if store_dir != WORKSPACE_MARKER {
                 for relative in manifests {
                     let bytes = fs::read(workspace.join(WORKSPACE_MARKER).join(relative))
@@ -19162,6 +19233,158 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn restore_skips_unscoped_lab_and_index_files_without_losing_records() -> TestResult {
+        let (tempdir, workspace, database) = fixture().map_err(|e| e.message())?;
+        let created = create_backup(&BackupCreateOptions {
+            workspace_path: workspace.clone(),
+            database_path: Some(database),
+            output_dir: None,
+            label: None,
+            redaction_level: RedactionLevel::Standard,
+            include_derived: true,
+            include_graph_cache: false,
+            dry_run: false,
+        })
+        .map_err(|e| e.message())?;
+        let backup = Path::new(&created.backup_path);
+        let (_, mut manifest) = read_backup_manifest(backup).map_err(|e| e.message())?;
+        let keys = StoreAuthRoot::open(workspace_keys_dir(&workspace)).map_err(|e| e.message())?;
+        // Older writers included both directories and restored them to one
+        // destination. Authenticate the original inventory, including collisions.
+        let extra = [
+            (
+                "derived/lab/episode_files/home/collision.json",
+                "lab_episode",
+            ),
+            (
+                "derived/lab/episode_files/workspace/collision.json",
+                "lab_episode",
+            ),
+            ("derived/index/meta.json", "index_manifest"),
+        ];
+        let assets = manifest["derived"].as_array_mut().ok_or("missing assets")?;
+        for (name, kind) in extra {
+            let payload = derived_payload(
+                name,
+                kind,
+                "2026-05-21T00:00:00Z",
+                (kind == "lab_episode").then(|| "collision".to_owned()),
+                b"private companion".to_vec(),
+            );
+            write_new_relative_file(backup, name, &payload.bytes).map_err(|e| e.message())?;
+            assets.push(payload.report.manifest_json());
+        }
+        authenticate_backup_manifest(&mut manifest, &keys).map_err(|e| e.message())?;
+        fs::write(
+            &created.manifest_path,
+            json_payload_bytes(&manifest).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let verify = BackupVerifyOptions {
+            workspace_path: workspace.clone(),
+            backup_path: backup.to_path_buf(),
+        };
+        let verified = verify_backup(&verify).map_err(|e| e.message())?;
+        assert_eq!(verified.status, "degraded");
+        for (name, _) in extra {
+            assert!(verified.issues.iter().any(|issue| {
+                issue.code == PRIVATE_COMPANION_SKIPPED && issue.path.as_deref() == Some(name)
+            }));
+        }
+        let side_path = tempdir.path().join("recovered");
+        for dry_run in [true, false] {
+            let report = restore_backup_to_side_path(&BackupRestoreOptions {
+                workspace_path: workspace.clone(),
+                backup_path: backup.to_path_buf(),
+                side_path: side_path.clone(),
+                restore_graph_cache: false,
+                dry_run,
+            })
+            .map_err(|e| e.message())?;
+            assert!(
+                report
+                    .degraded
+                    .iter()
+                    .any(|d| d.code == PRIVATE_COMPANION_SKIPPED)
+            );
+            if dry_run {
+                assert!(!side_path.exists());
+                continue;
+            }
+            assert_eq!(report.imported_memory_count, 1);
+            assert!(!side_path.join(".ee/lab/episodes/collision.json").exists());
+            for (name, _) in extra {
+                assert!(!Path::new(&report.restore_artifact_dir).join(name).exists());
+                assert!(
+                    report
+                        .restored_derived
+                        .iter()
+                        .all(|asset| asset.path != name)
+                );
+            }
+        }
+        // Exclusion must not exempt the file from integrity verification.
+        fs::write(backup.join("derived/index/meta.json"), b"changed").map_err(|e| e.to_string())?;
+        assert_eq!(
+            verify_backup(&verify).map_err(|e| e.message())?.status,
+            "failed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn collect_lab_episode_file_dir_checks_name_hash_and_redaction() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let capture = crate::core::lab::capture_episode(&crate::core::lab::CaptureOptions {
+            workspace: temp.path().to_path_buf(),
+            task_input: Some("frozen backup input".to_owned()),
+            ..Default::default()
+        })
+        .map_err(|e| e.message())?;
+        let dir = temp.path().join(".ee/lab/episodes");
+        let name = format!("{}.json", capture.episode_id);
+        let bytes = fs::read(dir.join(&name)).map_err(|e| e.to_string())?;
+        write_new_relative_file(&dir, "wrong.json", &bytes).map_err(|e| e.message())?;
+        write_new_relative_file(&dir, "notes.txt", b"unrelated").map_err(|e| e.message())?;
+        write_new_relative_file(&dir, "invalid.json", b"{}").map_err(|e| e.message())?;
+        let collect = |level| {
+            let mut payloads = Vec::new();
+            let mut degraded = Vec::new();
+            collect_lab_episode_file_dir(
+                &dir,
+                level,
+                "2026-05-21T00:00:00Z",
+                &mut degraded,
+                &mut payloads,
+            );
+            (payloads, degraded)
+        };
+        let (payloads, degraded) = collect(RedactionLevel::None);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads.first().ok_or("missing capture")?.bytes, bytes);
+        assert_eq!(degraded.len(), 2);
+        for level in [
+            RedactionLevel::Minimal,
+            RedactionLevel::Standard,
+            RedactionLevel::Strict,
+            RedactionLevel::Paranoid,
+            RedactionLevel::Full,
+        ] {
+            let (payloads, degraded) = collect(level);
+            assert!(payloads.is_empty());
+            assert_eq!(
+                degraded.first().ok_or("missing warning")?.code,
+                "lab_episode_files_private"
+            );
+        }
+        let mut changed: JsonValue = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        changed["task_input"] = json!("changed after capture");
+        fs::write(dir.join(name), changed.to_string()).map_err(|e| e.to_string())?;
+        assert!(collect(RedactionLevel::None).0.is_empty());
         Ok(())
     }
 
@@ -19304,7 +19527,7 @@ mod tests {
         drop(connection);
 
         let out = workspace.join("backups");
-        let created = create_backup(&BackupCreateOptions {
+        let options = BackupCreateOptions {
             workspace_path: workspace.clone(),
             database_path: Some(database),
             output_dir: Some(out),
@@ -19313,8 +19536,21 @@ mod tests {
             include_derived: false,
             include_graph_cache: true,
             dry_run: false,
+        };
+        let created = create_backup(&options).map_err(|e| e.message())?;
+        let without_graph = create_backup(&BackupCreateOptions {
+            include_derived: true,
+            include_graph_cache: false,
+            ..options
         })
         .map_err(|error| error.message())?;
+        assert!(without_graph.derived.iter().any(|a| a.kind == "wal_holds"));
+        assert!(
+            without_graph
+                .derived
+                .iter()
+                .all(|a| !a.kind.starts_with("graph_"))
+        );
 
         ensure(
             created
@@ -20095,6 +20331,7 @@ mod tests {
             &restore_artifact_dir,
             &side_path,
             &inspect,
+            &BTreeSet::new(),
         );
 
         match result {
@@ -31049,16 +31286,13 @@ mod tests {
         source_connection
             .close()
             .map_err(|error| error.to_string())?;
-        let episode_dir = workspace
-            .join(WORKSPACE_MARKER)
-            .join("lab")
-            .join("episodes");
-        fs::create_dir_all(&episode_dir).map_err(|error| error.to_string())?;
-        fs::write(
-            episode_dir.join("ep_restore.json"),
-            b"{\"schema\":\"ee.lab.frozen_episode.v1\",\"episode_id\":\"ep_restore\"}\n",
-        )
-        .map_err(|error| error.to_string())?;
+        let capture = crate::core::lab::capture_episode(&crate::core::lab::CaptureOptions {
+            workspace: workspace.clone(),
+            task_input: Some("replay this private backup".to_owned()),
+            ..Default::default()
+        })
+        .map_err(|e| e.message())?;
+        ensure(capture.stored, "source capture must be on disk")?;
 
         let out = workspace
             .canonicalize()
@@ -31242,11 +31476,25 @@ mod tests {
                 .join(WORKSPACE_MARKER)
                 .join("lab")
                 .join("episodes")
-                .join("ep_restore.json")
+                .join(format!("{}.json", capture.episode_id))
                 .is_file(),
             include_derived,
             "frozen lab cache file follows the optional cache flag",
         )?;
+        if include_derived {
+            let replay = crate::core::lab::replay_episode(&crate::core::lab::ReplayOptions {
+                workspace: side_path.clone(),
+                episode_id: capture.episode_id,
+                verify_hash: true,
+                record_trace: false,
+                ..Default::default()
+            })
+            .map_err(|e| e.message())?;
+            ensure(
+                replay.frozen_inputs && replay.episode_hash_verified,
+                "a restored frozen capture must actually replay",
+            )?;
+        }
 
         let restored_connection =
             DbConnection::open_file(Path::new(&restored.restored_database_path))
@@ -31738,7 +31986,7 @@ mod tests {
         let mut payloads = Vec::new();
         collect_lab_episode_file_dir(
             &episode_dir,
-            "workspace",
+            RedactionLevel::None,
             "2026-05-25T00:00:00Z",
             &mut degraded,
             &mut payloads,
@@ -31771,7 +32019,7 @@ mod tests {
         let mut payloads = Vec::new();
         collect_lab_episode_file_dir(
             &linked_episode_dir,
-            "workspace",
+            RedactionLevel::None,
             "2026-05-25T00:00:00Z",
             &mut degraded,
             &mut payloads,

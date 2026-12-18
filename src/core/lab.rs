@@ -6966,7 +6966,17 @@ fn read_frozen_episode(
 /// of evidence ids while still bounding worst-case allocation. Mirrors
 /// the handoff-capsule cap in `src/core/handoff.rs` (6d8d00e5) and the
 /// repro pack-artifact cap in `src/core/repro.rs` (b771869b).
-const MAX_LAB_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const MAX_LAB_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Check the exact capture bytes that backup will preserve or restore.
+pub(super) fn verified_frozen_episode_id(file_name: &str, bytes: &[u8]) -> Option<String> {
+    let artifact: FrozenEpisodeArtifact = serde_json::from_slice(bytes).ok()?;
+    (artifact.schema == FROZEN_EPISODE_SCHEMA_V1
+        && !artifact.episode_id.is_empty()
+        && safe_episode_file_name(&artifact.episode_id) == file_name
+        && artifact.episode_hash == frozen_episode_artifact_hash(&artifact))
+    .then_some(artifact.episode_id)
+}
 
 fn read_lab_file_to_string_no_follow(path: &Path) -> std::io::Result<String> {
     // Cap the read at `MAX_LAB_FILE_BYTES + 1` so a peer agent that
