@@ -30,6 +30,8 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=scripts/lib/ee_binary_resolution.sh
 # shellcheck disable=SC1091
 source "$REPO_ROOT/scripts/lib/ee_binary_resolution.sh"
+# shellcheck source=tests/doctor_fixtures/lib.sh
+source "$REPO_ROOT/tests/doctor_fixtures/lib.sh"
 TMPDIR="$(e2e_temp_root)" || exit 3
 export TMPDIR
 EE_BIN="$(ee_resolve_fixture_binary verify-crash-recovery)"
@@ -108,6 +110,7 @@ with open(work + "/run1.json", "xb") as out, open(work + "/run1.stderr", "xb") a
                         or receipt.get("run_id") != name or receipt.get("status") != "running"
                         or receipt.get("dry_run") is not False or receipt.get("finished_at") is not None):
                     sys.exit(1)
+                Path(work, "interrupted-id").write_text(name, encoding="utf-8")
                 print("verify-crash-recovery: interrupted running doctor", file=sys.stderr)
                 sys.exit(0)
     finally:
@@ -128,30 +131,21 @@ store_digest "$target" > "$work/store-after-retry.sha256"
 
 # Configuration failures share exit 2 with a lost lock. Only count a
 # refusal that identifies the expected failure at the doctor boundary.
-if ! jq -es --argjson rc "$rc" '
-    def summary:
-        .schema == "ee.response.v2" and .success == true and (has("error") | not) and
-        .data.schema == "ee.doctor.fix_summary.v1" and
-        (.data.runId | type == "string" and length > 0) and
-        (.data.unresolvedCoreChecks | type == "array") and
-        .data.unresolvedCoreCheckCount == (.data.unresolvedCoreChecks | length) and
-        (.data.fixerResults | type == "array") and
-        .data.fixerResultCount == (.data.fixerResults | length) and
-        .data.attemptedFixerCount == .data.fixerResultCount and
-        .data.failedFixerCount == 0 and .data.skippedFixerCount == 0 and
-        .data.guidanceOnlyFixerCount ==
-            ([.data.fixerResults[] | select(.outcome == "guidance_recorded")] | length) and
-        all(.data.fixerResults[];
-            .outcome == "applied" or .outcome == "idempotent_noop" or .outcome == "guidance_recorded");
+interrupted_id=""
+if [ "$interrupted" -eq 1 ]; then interrupted_id="$(cat "$work/interrupted-id")"; fi
+if { [ "$rc" -eq 0 ] || [ "$rc" -eq 6 ]; } && ! doctor_fixture_fix_receipt "$work/run2.json" "$rc"; then
+    echo "verify-crash-recovery: FAIL — unexpected retry result (exit=$rc, see $work/run2.json)" >&2
+    exit 1
+fi
+if ! jq -es --argjson rc "$rc" --arg prior "$interrupted_id" '
     def refusal:
         .schema == "ee.error.v2" and .success != true and (has("data") | not);
     length == 1 and (.[0] |
         if $rc == 0 then
-            summary and .data.status == "completed_ok" and .data.unresolvedCoreCheckCount == 0
+            .data.runId != $prior
         elif $rc == 6 then
             .data.fixerResults as $receipts |
-            summary and .data.status == "completed_partial" and
-            .data.unresolvedCoreCheckCount > 0 and
+            .data.runId != $prior and
             all(.data.unresolvedCoreChecks[]; .fixMode == "auto_guidance" or .fixMode == "manual") and
             .data.guidanceOnlyFixerCount == .data.fixerResultCount and
             all($receipts[]; .outcome == "guidance_recorded") and

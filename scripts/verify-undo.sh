@@ -27,7 +27,6 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-FIXTURE_ROOT="${EE_DOCTOR_FIXTURE_ROOT:-${TMPDIR:-/tmp}/ee-doctor-fixtures}"
 FIXTURES_SRC="${EE_DOCTOR_FIXTURES_SRC:-$REPO_ROOT/tests/doctor_fixtures}"
 MANIFEST="$FIXTURES_SRC/manifest.json"
 # bd-z6g1s: prefer the binary this checkout BUILT over whatever `ee` is on
@@ -54,10 +53,8 @@ if [ ! -f "$MANIFEST" ]; then
     exit 64
 fi
 # shellcheck source=tests/doctor_fixtures/lib.sh
-. "$FIXTURES_SRC/lib.sh"
-
-runtime_root="$(mktemp -d "${TMPDIR:-/tmp}/ee-undo-home.XXXXXX")"
-mkdir -p "$FIXTURE_ROOT"
+. "$REPO_ROOT/tests/doctor_fixtures/lib.sh"
+doctor_fixture_start_suite "$FIXTURES_SRC"
 COVERAGE_PASS=0
 COVERAGE_FAIL=0
 GAP_REPRODUCED=0
@@ -88,8 +85,8 @@ for fm_dir in "$FIXTURES_SRC"/fm-*; do
     esac
 
     target="$FIXTURE_ROOT/$fm_id"
-    ee_isolate_data_dirs "$runtime_root/$fm_id" || exit 3
-    mkdir -p "$target"
+    ee_isolate_data_dirs "$RUNTIME_ROOT/$fm_id" || exit 3
+    mkdir "$target" || exit 3
     # A corrupt.sh failure is a SKIP, and any SKIP fails the run: a missing
     # fixture must not look like a pass.
     #

@@ -5,8 +5,8 @@
 # damaged store that --fix would act on), builds the fixture, holds the exact
 # persistent doctor lock with the platform `flock` primitive, then launches
 # `ee doctor --fix` against the same workspace. Asserts the CLI refuses with
-# its typed concurrency error (doctor_concurrency_lost, phase start, nonzero
-# exit) and that the refused run changed no workspace byte. A fixture whose
+# its typed concurrency error (doctor_concurrency_lost, phase start, exit 2)
+# and that the refused run changed no workspace byte. A fixture whose
 # damage is outside the store's bytes runs its --fix through its condition.sh;
 # a condition that could not be applied fails the fixture, never passes it.
 #
@@ -19,7 +19,6 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-FIXTURE_ROOT="${EE_DOCTOR_FIXTURE_ROOT:-${TMPDIR:-/tmp}/ee-doctor-fixtures-conc}"
 FIXTURES_SRC="${EE_DOCTOR_FIXTURES_SRC:-$REPO_ROOT/tests/doctor_fixtures}"
 MANIFEST="$FIXTURES_SRC/manifest.json"
 # bd-z6g1s: prefer the binary this checkout BUILT over whatever `ee` is on
@@ -50,9 +49,8 @@ if [ ! -f "$MANIFEST" ]; then
     exit 64
 fi
 # shellcheck source=tests/doctor_fixtures/lib.sh
-. "$FIXTURES_SRC/lib.sh"
-runtime_root="$(mktemp -d "${TMPDIR:-/tmp}/ee-concurrency-home.XXXXXX")"
-mkdir -p "$FIXTURE_ROOT"
+. "$REPO_ROOT/tests/doctor_fixtures/lib.sh"
+doctor_fixture_start_suite "$FIXTURES_SRC"
 
 holder_pid=""
 # shellcheck disable=SC2329  # invoked indirectly by the EXIT trap and per fixture
@@ -74,13 +72,13 @@ for fm_dir in "$FIXTURES_SRC"/fm-*; do
     fm_id="$(basename "$fm_dir")"
     [ "$(doctor_fixture_bucket "$fm_id" "$MANIFEST")" = coverage ] || continue
     target="$FIXTURE_ROOT/$fm_id"
-    ee_isolate_data_dirs "$runtime_root/$fm_id" || exit 3
-    mkdir -p "$target"
+    ee_isolate_data_dirs "$RUNTIME_ROOT/$fm_id" || exit 3
+    mkdir "$target" || exit 3
     if ! EE_DOCTOR_FIXTURE_TARGET="$target" EE_DOCTOR_FIXTURE_BINARY="$EE_BIN" \
-        "$fm_dir/corrupt.sh" >/dev/null 2>&1; then
+        "$fm_dir/corrupt.sh" >"$RUNTIME_ROOT/$fm_id/setup.log" 2>&1; then
         FAIL=$((FAIL + 1))
         FAILED_FMS="$FAILED_FMS $fm_id(corrupt.sh)"
-        echo "verify-concurrency[$fm_id]: corrupt.sh failed" >&2
+        echo "verify-concurrency[$fm_id]: corrupt.sh failed, see $RUNTIME_ROOT/$fm_id/setup.log" >&2
         continue
     fi
 
@@ -122,31 +120,29 @@ for fm_dir in "$FIXTURES_SRC"/fm-*; do
     doctor_fixture_content_digest "$target" > "$work/conc-before.sha256"
     # A fixture whose damage lives outside the store's bytes runs under its
     # condition.sh (bd-2oh15 ruling t2250 R2); a run without it is not a pass.
-    set +e
+    rc=0
     doctor_fixture_under_condition "$fm_dir" "$target" \
-        "$EE_BIN" doctor --workspace "$target" --fix --json > "$work/conc-run.json" 2>&1
-    rc=$?
-    set -e
+        "$EE_BIN" doctor --workspace "$target" --fix --json > "$work/conc-run.json" 2> "$work/conc-run.err" || rc=$?
     doctor_fixture_content_digest "$target" > "$work/conc-after.sha256"
+    holder_alive=0
+    if kill -0 "$holder_pid" 2>/dev/null; then holder_alive=1; fi
     stop_holder
     if [ "$rc" -eq "$DOCTOR_FIXTURE_CONDITION_NOT_APPLIED" ]; then
         FAIL=$((FAIL + 1))
         FAILED_FMS="$FAILED_FMS $fm_id(condition_not_applied)"
-        echo "verify-concurrency[$fm_id]: condition not applied; not a pass: $(grep -m1 'condition:' "$work/conc-run.json" || true)" >&2
+        echo "verify-concurrency[$fm_id]: condition not applied; not a pass: $(grep -m1 'condition:' "$work/conc-run.err" || true)" >&2
         continue
     fi
     EXERCISED=$((EXERCISED + 1))
 
-    # The machine contract is authoritative; the nonzero exit is independently
-    # required so shell callers cannot mistake the refusal for success.
-    schema=$(jq -r '.schema // ""' "$work/conc-run.json" 2>/dev/null || echo "")
-    code=$(jq -r '.error.code // ""' "$work/conc-run.json" 2>/dev/null || echo "")
-    phase=$(jq -r '.error.details.phase // ""' "$work/conc-run.json" 2>/dev/null || echo "")
-    if [ "$rc" -eq 0 ] || [ "$schema" != "ee.error.v2" ] ||
-       [ "$code" != "doctor_concurrency_lost" ] || [ "$phase" != "start" ]; then
+    if [ "$holder_alive" -ne 1 ] || [ "$rc" -ne 2 ] || ! jq -es '
+        length == 1 and (.[0] |
+            .schema == "ee.error.v2" and .success != true and (has("data") | not) and
+            .error.code == "doctor_concurrency_lost" and .error.details.phase == "start")
+    ' "$work/conc-run.json" >/dev/null; then
         FAIL=$((FAIL + 1))
         FAILED_FMS="$FAILED_FMS $fm_id(refusal)"
-        echo "verify-concurrency[$fm_id]: expected a nonzero typed lock refusal; rc=$rc schema=$schema code=$code phase=$phase" >&2
+        echo "verify-concurrency[$fm_id]: expected a typed lock refusal at start, exit 2; rc=$rc holder_alive=$holder_alive see $work" >&2
         continue
     fi
     if ! cmp -s "$work/conc-before.sha256" "$work/conc-after.sha256"; then

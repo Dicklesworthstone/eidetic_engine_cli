@@ -8,8 +8,7 @@
 #   detect(state) == detect(state)
 #
 # Run `ee doctor --workspace <fixture> --json` twice with no mutations
-# between, diff the report.checks[] arrays. Any difference is a bug
-# (non-deterministic detector).
+# between. Compare canonical reports and verify the store after each read.
 #
 # Fixtures are bucketed by manifest label like verify-undo.sh (bd-2oh15
 # rulings): COVERAGE and GAP fixtures run; UNTESTED (UNCLASSIFIED,
@@ -34,7 +33,6 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck disable=SC1091
 source "$REPO_ROOT/scripts/lib/ee_binary_resolution.sh"
 EE_BIN="$(ee_resolve_fixture_binary verify-metamorphic)"
-FIXTURE_ROOT="${EE_DOCTOR_FIXTURE_ROOT:-${TMPDIR:-/tmp}/ee-doctor-fixtures-metamorphic}"
 FIXTURES_SRC="${EE_DOCTOR_FIXTURES_SRC:-$REPO_ROOT/tests/doctor_fixtures}"
 MANIFEST="$FIXTURES_SRC/manifest.json"
 
@@ -52,10 +50,8 @@ if [ ! -f "$MANIFEST" ]; then
     exit 64
 fi
 # shellcheck source=tests/doctor_fixtures/lib.sh
-. "$FIXTURES_SRC/lib.sh"
-
-runtime_root="$(mktemp -d "${TMPDIR:-/tmp}/ee-metamorphic-home.XXXXXX")"
-mkdir -p "$FIXTURE_ROOT"
+. "$REPO_ROOT/tests/doctor_fixtures/lib.sh"
+doctor_fixture_start_suite "$FIXTURES_SRC"
 PASS=0
 FAIL=0
 SKIP=0
@@ -69,12 +65,21 @@ NOT_APPLIED_FMS=""
 normalize_doctor_json() {
     local input="$1"
     local output="$2"
-    jq 'walk(if type == "object" then with_entries(select(.key | test("^(committed_at|started_at|finished_at|ts|now|generatedAt|durationMs|elapsedMs)$") | not)) else . end)' "$input" >"$output"
-}
-
-hash_file() {
-    local input="$1"
-    shasum -a 256 "$input" | awk '{print $1}'
+    # A blocked workspace is valid evidence. A failed command or an empty
+    # check population cannot establish detector repeatability.
+    jq -esS '
+        select(length == 1) | .[0] |
+        select(.schema == "ee.response.v2" and .success == true and (has("error") | not) and
+               .data.command == "doctor" and (.data.healthy | type == "boolean") and
+               (.data.posture | IN("ok", "degraded_recoverable", "blocked")) and
+               (.data.actionable | type == "array") and
+               (.data.coreChecks | type == "array" and length > 0 and
+                   all(.[]; .tier == "core" and (.name | type == "string" and length > 0) and
+                       (.severity | IN("ok", "warning", "error"))))) |
+        walk(if type == "object" then
+            del(.committed_at, .started_at, .finished_at, .ts, .now, .generatedAt, .durationMs, .elapsedMs)
+        else . end)
+    ' "$input" >"$output"
 }
 
 shopt -s nullglob
@@ -97,53 +102,54 @@ for fm_dir in "$FIXTURES_SRC"/fm-*; do
             ;;
     esac
     target="$FIXTURE_ROOT/$fm_id"
-    ee_isolate_data_dirs "$runtime_root/$fm_id" || exit 3
-    mkdir -p "$target"
+    work="$RUNTIME_ROOT/$fm_id"
+    ee_isolate_data_dirs "$work" || exit 3
+    mkdir "$target" || exit 3
     # Round-6 self-review: don't silently swallow corrupt.sh failures —
     # count as SKIP and exit non-zero if any fixture was skipped, so
     # missing-fixture regressions can't masquerade as PASS.
     if ! EE_DOCTOR_FIXTURE_TARGET="$target" EE_DOCTOR_FIXTURE_BINARY="$EE_BIN" \
-        "$fm_dir/corrupt.sh" >/dev/null 2>&1; then
+        "$fm_dir/corrupt.sh" >"$work/setup.log" 2>&1; then
         SKIP=$((SKIP + 1))
         SKIPPED_FMS="$SKIPPED_FMS $fm_id"
-        echo "verify-metamorphic[$fm_id]: corrupt.sh failed; counted as SKIP" >&2
+        echo "verify-metamorphic[$fm_id]: corrupt.sh failed; counted as SKIP, see $work/setup.log" >&2
         continue
     fi
 
-    # Two read-only diagnose runs. Normalize timestamps (ee.doctor.action.v1
-    # would have timestamps if present; the read-only doctor envelope may
-    # too) by stripping any keys named `committed_at`, `started_at`,
-    # `finished_at`, `ts`, `now`.
+    # Keep all diagnostic captures outside the workspace under observation.
+    doctor_fixture_content_digest "$target" > "$work/before.sha256"
     rc1=0
     doctor_fixture_under_condition "$fm_dir" "$target" \
-        "$EE_BIN" doctor --workspace "$target" --json > "$target/.diag1.json" 2> "$target/.diag1.err" || rc1=$?
+        "$EE_BIN" doctor --workspace "$target" --json > "$work/diag1.json" 2> "$work/diag1.err" || rc1=$?
+    doctor_fixture_content_digest "$target" > "$work/after1.sha256"
     rc2=0
     doctor_fixture_under_condition "$fm_dir" "$target" \
-        "$EE_BIN" doctor --workspace "$target" --json > "$target/.diag2.json" 2> "$target/.diag2.err" || rc2=$?
+        "$EE_BIN" doctor --workspace "$target" --json > "$work/diag2.json" 2> "$work/diag2.err" || rc2=$?
+    doctor_fixture_content_digest "$target" > "$work/after2.sha256"
     if [ "$rc1" -eq "$DOCTOR_FIXTURE_CONDITION_NOT_APPLIED" ] || [ "$rc2" -eq "$DOCTOR_FIXTURE_CONDITION_NOT_APPLIED" ]; then
         NOT_APPLIED=$((NOT_APPLIED + 1))
         NOT_APPLIED_FMS="$NOT_APPLIED_FMS $fm_id"
-        echo "verify-metamorphic[$fm_id]: condition not applied; not a pass: $(cat "$target/.diag1.err" "$target/.diag2.err" | grep -m1 'condition:' || true)" >&2
+        echo "verify-metamorphic[$fm_id]: condition not applied; not a pass: $(grep -h -m1 'condition:' "$work/diag1.err" "$work/diag2.err" || true)" >&2
         continue
     fi
 
-    if ! normalize_doctor_json "$target/.diag1.json" "$target/.diag1.normalized.json" 2>/dev/null; then
+    if [ "$rc1" -ne 0 ] || [ "$rc2" -ne 0 ] ||
+       ! normalize_doctor_json "$work/diag1.json" "$work/diag1.normalized.json" ||
+       ! normalize_doctor_json "$work/diag2.json" "$work/diag2.normalized.json"; then
         FAIL=$((FAIL + 1))
         FAILED_FMS="$FAILED_FMS $fm_id"
-        echo "verify-metamorphic[$fm_id]: first diagnose output was not valid JSON" >&2
+        echo "verify-metamorphic[$fm_id]: expected two doctor reports with exit 0, got exits $rc1 and $rc2, see $work" >&2
         continue
     fi
-    if ! normalize_doctor_json "$target/.diag2.json" "$target/.diag2.normalized.json" 2>/dev/null; then
+    if ! cmp -s "$work/before.sha256" "$work/after1.sha256" ||
+       ! cmp -s "$work/before.sha256" "$work/after2.sha256"; then
         FAIL=$((FAIL + 1))
         FAILED_FMS="$FAILED_FMS $fm_id"
-        echo "verify-metamorphic[$fm_id]: second diagnose output was not valid JSON" >&2
+        echo "verify-metamorphic[$fm_id]: diagnosis changed workspace bytes, see $work" >&2
         continue
     fi
 
-    h1=$(hash_file "$target/.diag1.normalized.json")
-    h2=$(hash_file "$target/.diag2.normalized.json")
-
-    if [ -n "$h1" ] && [ "$h1" = "$h2" ]; then
+    if cmp -s "$work/diag1.normalized.json" "$work/diag2.normalized.json"; then
         PASS=$((PASS + 1))
         if [ -f "$fm_dir/condition.sh" ]; then
             CONDITIONED=$((CONDITIONED + 1))
@@ -152,7 +158,7 @@ for fm_dir in "$FIXTURES_SRC"/fm-*; do
         FAIL=$((FAIL + 1))
         FAILED_FMS="$FAILED_FMS $fm_id"
         echo "verify-metamorphic[$fm_id]: diagnose output non-deterministic" >&2
-        diff <(jq -S . "$target/.diag1.normalized.json") <(jq -S . "$target/.diag2.normalized.json") 2>&1 | head -30 >&2 || true
+        diff "$work/diag1.normalized.json" "$work/diag2.normalized.json" 2>&1 | head -30 >&2 || true
     fi
 done
 shopt -u nullglob

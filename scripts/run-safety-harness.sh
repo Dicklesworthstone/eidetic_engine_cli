@@ -57,7 +57,7 @@ export EE_DOCTOR_FIXTURE_BINARY
 # produced the verdicts even when they all pass.
 printf 'safety harness: ee_binary=%s\n' "$EE_DOCTOR_FIXTURE_BINARY" >&2
 
-FIXTURE_DIR="${EE_SAFETY_HARNESS_FIXTURE_DIR:-$REPO_ROOT/tests/doctor_fixtures}"
+FIXTURE_DIR="${EE_SAFETY_HARNESS_FIXTURE_DIR:-${EE_DOCTOR_FIXTURES_SRC:-$REPO_ROOT/tests/doctor_fixtures}}"
 EVENT_LOG="${EE_SAFETY_HARNESS_EVENT_LOG:-}"
 STRICT="${EE_SAFETY_HARNESS_STRICT:-0}"
 
@@ -90,11 +90,13 @@ STRICT="${EE_SAFETY_HARNESS_STRICT:-0}"
 # measured 2812s, so budget the honest run in hours. That tradeoff is bd-5l8yh's
 # and bd-2di61's to settle; it is not a reason to leave four checks unable to
 # run.
+umask 077
+TMPDIR="$(e2e_temp_root)" || exit 3
+export TMPDIR
 if [ -n "${EE_DOCTOR_FIXTURE_ROOT:-}" ]; then
-    SAFETY_FIXTURE_ROOT_BASE="$EE_DOCTOR_FIXTURE_ROOT"
+    SAFETY_FIXTURE_ROOT_BASE="$(ee_storage_root "$EE_DOCTOR_FIXTURE_ROOT")" || exit 3
 else
-    mkdir -p "${TMPDIR:-/tmp}" 2>/dev/null || true
-    SAFETY_FIXTURE_ROOT_BASE="$(mktemp -d "${TMPDIR:-/tmp}/ee-doctor-fixtures.XXXXXX")"
+    SAFETY_FIXTURE_ROOT_BASE="$(mktemp -d "$TMPDIR/ee-doctor-fixtures.XXXXXX")"
 fi
 
 SUB_HARNESSES=(
@@ -202,9 +204,9 @@ if [ ! -d "$FIXTURE_DIR" ]; then
     abort_if_strict "safety_harness_fixtures_unavailable" \
         "$FIXTURE_DIR does not exist (bd-2oh15 owns the per-FM fixture suite)"
 fi
-if [ -z "$(ls -A "$FIXTURE_DIR" 2>/dev/null || true)" ]; then
+if [ ! -s "$FIXTURE_DIR/manifest.json" ]; then
     abort_if_strict "safety_harness_fixtures_unavailable" \
-        "$FIXTURE_DIR is empty (bd-2oh15 owns the per-FM fixture suite)"
+        "$FIXTURE_DIR has no populated fixture manifest"
 fi
 
 # Sub-harness gate. Each sub-script must exist; missing scripts are an
@@ -227,12 +229,14 @@ for sub in "${SUB_HARNESSES[@]}"; do
     phase="${sub%.sh}"
     emit_event "safety_harness_sub" "$phase" "running" "0" "" ""
     # Per-sub-harness root (bd-aqepm); see SAFETY_FIXTURE_ROOT_BASE above.
-    if ! EE_DOCTOR_FIXTURE_ROOT="$SAFETY_FIXTURE_ROOT_BASE/$phase" "$SCRIPT_DIR/$sub"; then
+    if EE_DOCTOR_FIXTURES_SRC="$FIXTURE_DIR" EE_DOCTOR_FIXTURE_ROOT="$SAFETY_FIXTURE_ROOT_BASE/$phase" "$SCRIPT_DIR/$sub"; then
+        emit_event "safety_harness_sub" "$phase" "passed" "0" "" ""
+    else
+        failure_rc=$?
         FAILED_HARNESS="$sub"
-        emit_event "safety_harness_sub" "$phase" "failed" "1" "safety_harness_sub_failed" ""
+        emit_event "safety_harness_sub" "$phase" "failed" "$failure_rc" "safety_harness_sub_failed" ""
         break
     fi
-    emit_event "safety_harness_sub" "$phase" "passed" "0" "" ""
 done
 
 if [ -n "$FAILED_HARNESS" ]; then

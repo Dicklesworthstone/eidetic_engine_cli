@@ -7,36 +7,70 @@ surface. Each fixture has:
 - `corrupt.sh` to build an isolated corrupt workspace state.
 - `assert.sh` to validate the fixture state and, when explicitly enabled, run the public doctor flow.
 
-The scripts are intentionally conservative. They retain all temporary data for
-audit, avoid deletion, avoid Git mutation, and never run Cargo. The Rust
-contract test `tests/doctor_fixtures_contract.rs` validates the triplets, the
+The shell drivers retain their evidence under the chosen temporary root.
+The reservation fixture creates a disposable Git repository inside its
+workspace. The Rust contract test `tests/doctor_fixtures_contract.rs` validates the triplets, the
 labels and the repair specs against `docs/doctor/` (see
 [`docs/doctor/README.md`](../../docs/doctor/README.md) for the labels, the spec
 fields and the scored population in `docs/doctor/failure_mode_scores.jsonl`).
 
-To run the shell fixtures manually:
+Run an individual fixture with a native binary in a fresh, isolated workspace.
 
 ```bash
-export EE_DOCTOR_FIXTURE_TARGET="$(mktemp -d)"
-export EE_DOCTOR_FIXTURE_BINARY=/path/to/ee
-export EE_DOCTOR_FIXTURE_RUN_EE=1
-fixture=tests/doctor_fixtures/fm-state_files-sqlite-wal-shm-sidecar-drift
-"$fixture/corrupt.sh" && "$fixture/assert.sh"
+(
+  set -euo pipefail
+  umask 077
+  source scripts/lib/e2e_tmproot.sh
+  TMPDIR="$(e2e_temp_root)"
+  export TMPDIR
+  scratch="$(mktemp -d "$TMPDIR/doctor-example.XXXXXX")"
+  ee_isolate_data_dirs "$scratch/runtime"
+  export EE_DOCTOR_FIXTURE_TARGET="$scratch/workspace"
+  export EE_DOCTOR_FIXTURE_BINARY=/path/to/ee
+  export EE_DOCTOR_FIXTURE_RUN_EE=1
+  fixture=tests/doctor_fixtures/fm-state_files-sqlite-wal-shm-sidecar-drift
+  "$fixture/corrupt.sh" && "$fixture/assert.sh"
+)
 ```
 
 The WAL example requires the real binary and checks that Doctor preserves
 disputed state. A guidance-only result has no repair to undo. The safety
 harness sets the same flag and binary for `scripts/verify-undo.sh`.
 
+`run_all.sh` runs the undo suite with `EE_DOCTOR_FIXTURE_RUN_EE=1`.
+Each counting script checks the manifest against the fixture directories
+before setup. Standalone invocations get a fresh workspace root. An explicit
+`EE_DOCTOR_FIXTURE_ROOT` must have room for new per-fixture directories.
+The safety wrapper uses a separate child directory for each phase and
+passes its selected `EE_SAFETY_HARNESS_FIXTURE_DIR` to the scripts.
+
+Run all five phases against the binary built from a committed source export
+with the focused integration test. The test checks strict mode, the phase
+events and the parent home directory. It runs separately from the fast
+wiring checks because it creates real stores for each phase.
+
+```bash
+scripts/rch_verify.sh --pinned-franken-stack --treeish HEAD -- \
+  cargo test --locked --test integration_a_d \
+  doctor_safety_harness_wiring::strict_doctor_safety_harness -- --ignored --exact
+```
+
 The shared helper requires one successful doctor response with `posture: ok`,
 `healthy: true`, a nonempty `coreChecks` array containing only `ok` checks, and
 no actionable checks. A successful process exit alone is insufficient.
-Undo compares a digest of regular-file paths **and their contents** against
-the baseline captured by `corrupt.sh`; it retains the existing audit/capture
-exclusions in `lib.sh`. It does not check permissions, symlinks, or empty
+Undo must identify the repaired run and account for all its actions without
+skips or errors. It also compares a digest of regular-file paths **and their
+contents** against the baseline captured by `corrupt.sh`. The digest uses the
+audit and capture exclusions in `lib.sh`. It does not check permissions, symlinks, or empty
 directories. Baselines made by the old filename-only helper must be recaptured.
 
-Run the assertion-helper regression controls with:
+Repeat diagnosis requires two successful reports with nonempty core checks
+and unchanged workspace bytes after each read. Repeat repair checks distinct
+run IDs, matching exit codes (0 for complete, 6 for partial), stable guidance
+and zero further repairs. The contention check requires a live lock holder
+and a single `doctor_concurrency_lost` refusal at startup with exit 2.
+
+Run the assertion-helper regression controls directly.
 
 ```bash
 python3 tests/doctor_fixtures/assertion_contract.py

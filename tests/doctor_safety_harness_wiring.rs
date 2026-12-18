@@ -1,14 +1,5 @@
-//! bd-21joy: structural contract that wires scripts/run-safety-harness.sh
-//! into scripts/verify.sh as Stage 8.5.
-//!
-//! Pins the bead's acceptance items without needing the bd-2oh15
-//! per-FM fixture suite to exist yet: this contract proves the gate
-//! and the wrapper are present and would invoke the documented sub-
-//! harnesses (verify-undo, verify-idempotence, verify-crash-recovery,
-//! verify-concurrency, verify-metamorphic) the moment they land under
-//! scripts/. While bd-2oh15 fixtures are absent, the wrapper emits a
-//! stable `safety_harness_fixtures_unavailable` degraded event and
-//! exits 0 — that advisory posture is also covered here.
+//! Stage 8.5 wiring and an explicit full run with the binary from this build.
+//! The latter runs separately because each phase initializes real stores.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -29,6 +20,66 @@ const SUB_HARNESSES: &[&str] = &[
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "full doctor safety suite with real stores on a pinned RCH export"]
+fn strict_doctor_safety_harness() -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path().canonicalize()?;
+    let home = root.join("parent");
+    fs::create_dir(&home)?;
+    let events = root.join("events.jsonl");
+    let output = std::process::Command::new("bash")
+        .arg(repo_root().join(HARNESS_PATH))
+        .current_dir(&root)
+        .env_clear()
+        .envs(crate::isolated_ee::driver_environment())
+        .env("HOME", &home)
+        .env("TMPDIR", &root)
+        .env("EE_E2E_TMPDIR", &root)
+        .env("EE_DATABASE_PATH", home.join("live.db"))
+        .env("EE_DOCTOR_FIXTURE_BINARY", env!("CARGO_BIN_EXE_ee"))
+        .env("EE_SAFETY_HARNESS_STRICT", "1")
+        .env("EE_SAFETY_HARNESS_EVENT_LOG", &events)
+        // The wrapper must run the suite it announces to the operator.
+        .env("EE_DOCTOR_FIXTURES_SRC", root.join("unselected"))
+        .env(
+            "EE_SAFETY_HARNESS_FIXTURE_DIR",
+            repo_root().join("tests/doctor_fixtures"),
+        )
+        .output()?;
+    assert!(
+        output.status.success(),
+        "doctor safety harness exited {}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(fs::read_dir(&home)?.next().is_none());
+    let mut passed = Vec::new();
+    for line in fs::read_to_string(events)?.lines() {
+        let event: serde_json::Value = serde_json::from_str(line)?;
+        assert_eq!(event["schema"], "ee.test_event.v1");
+        assert_eq!(event["exitCode"], 0);
+        match event["status"].as_str() {
+            Some("passed") => {
+                let phase = event["fields"]["phase"].as_str().ok_or("missing phase")?;
+                passed.push(phase.to_owned());
+            }
+            Some("running") => {}
+            _ => return Err(format!("unexpected doctor safety event: {event}").into()),
+        }
+    }
+    let mut expected = vec!["setup", "assertion-contract"];
+    expected.extend(
+        SUB_HARNESSES
+            .iter()
+            .map(|name| name.trim_end_matches(".sh")),
+    );
+    expected.push("summary");
+    assert_eq!(passed, expected);
+    Ok(())
 }
 
 fn ensure(condition: bool, message: impl Into<String>) -> TestResult {

@@ -5,6 +5,7 @@ Run directly or through scripts/run-safety-harness.sh. All workspaces and comman
 receipts are retained; EE_DOCTOR_ASSERTION_TEST_ROOT selects their parent.
 """
 
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -63,7 +64,12 @@ def doctor_double():
             moved.parent.mkdir(parents=True, exist_ok=True)
             os.replace(workspace / ".ee/ee.write.lock", moved)
         data = {"schema": "ee.doctor.fix_summary.v1", "actionCount": 1,
-                "status": scenario.get("fix_status", "completed_ok")}
+                "status": scenario.get("fix_status", "completed_ok"),
+                "fixerDispatchPending": False, "unresolvedCoreCheckCount": 0,
+                "unresolvedCoreChecks": [], "fixerResultCount": 1, "attemptedFixerCount": 1,
+                "failedFixerCount": 0, "skippedFixerCount": 0, "guidanceOnlyFixerCount": 0,
+                "fixerResults": [{"findingCode": "config_malformed",
+                                  "outcome": "applied", "actionSequence": 1}]}
         if not scenario.get("missing_run_id"):
             data["runId"] = "assertion-control"
     elif phase in ("--only", "report"):
@@ -73,7 +79,9 @@ def doctor_double():
         if not scenario.get("wrong_bytes"):
             (workspace / ".ee/config.toml").write_bytes(CORRUPT)
         data = {"schema": "ee.doctor.undo_summary.v1", "runId": "assertion-control",
-                "status": "undone", "actionsUndone": 1, "firstError": None}
+                "status": "undone", "actionsUndone": 1, "actionsSkipped": 0,
+                "firstError": None, "firstErrorCode": None}
+        data.update(scenario.get("undo_changes", {}))
     print(json.dumps({"schema": "ee.response.v2", "success": True,
                       "data": data, "degraded": []}))
     return 0
@@ -250,6 +258,18 @@ class AssertionContract(unittest.TestCase):
         self.scenario["exits"] = {"--undo": 5}
         self.assertEqual(self.assert_outcome(True).returncode, 5)
 
+    def test_undo_receipt_for_another_run_is_rejected(self):
+        self.scenario["undo_changes"] = {"runId": "other"}
+        self.assert_outcome(True, "undo receipt")
+
+    def test_undo_skipping_a_recorded_action_is_rejected(self):
+        self.scenario["undo_changes"] = {"actionsUndone": 0, "actionsSkipped": 1}
+        self.assert_outcome(True, "undo receipt")
+
+    def test_error_beside_healthy_report_is_rejected(self):
+        self.report["error"] = {"code": "doctor_runtime_io"}
+        self.assert_outcome(True, "post-fix health")
+
     def test_missing_run_id_is_rejected(self):
         self.scenario["missing_run_id"] = True
         self.assert_outcome(True, "missing completed fix receipt")
@@ -278,6 +298,8 @@ class GuidanceOnlyContract(unittest.TestCase):
             "fix_data": {
                 "schema": "ee.doctor.fix_summary.v1", "runId": "guidance-control",
                 "status": "completed_partial", "fixerDispatchPending": True,
+                "actionCount": 1, "fixerResultCount": 1, "attemptedFixerCount": 1,
+                "failedFixerCount": 0, "skippedFixerCount": 0,
                 "unresolvedCoreCheckCount": 1,
                 "unresolvedCoreChecks": [{"name": "search_index", "errorCode": "EE-E300"}],
                 "guidanceOnlyFixerCount": 1,
@@ -426,7 +448,7 @@ class UntestedRatchetContract(unittest.TestCase):
         directory per fixture (the ratchet counts directories by label)."""
         src = self.root / "src"
         src.mkdir()
-        manifest = json.loads(json.dumps(self.manifest))
+        manifest = deepcopy(self.manifest)
         old, new = relabel
         victim = next(f for f in manifest["fixtures"] if f["label"] == old)
         victim["label"] = new
@@ -479,6 +501,7 @@ GUIDANCE_ONLY_FIX = {
     "schema": "ee.response.v2", "success": True, "degraded": [],
     "data": {"schema": "ee.doctor.fix_summary.v1", "status": "completed_partial",
              "runId": "retry-control", "unresolvedCoreCheckCount": 2,
+             "actionCount": 1, "fixerDispatchPending": True,
              "fixerResultCount": 1, "attemptedFixerCount": 1, "guidanceOnlyFixerCount": 1,
              "failedFixerCount": 0, "skippedFixerCount": 0,
              "unresolvedCoreChecks": [
@@ -487,7 +510,164 @@ GUIDANCE_ONLY_FIX = {
                  {"name": "search_index", "severity": "error", "errorCode": "EE-E300",
                   "fixMode": "manual", "fixFinding": None}],
              "fixerResults": [{"findingCode": "database_missing", "operation": "manual",
-                               "outcome": "guidance_recorded"}]}}
+                               "outcome": "guidance_recorded", "actionSequence": 1}]}}
+
+
+class CountingHarnessContract(unittest.TestCase):
+    """Run the actual counting scripts with independent stdout, exit and write controls."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="counting-",
+                                         dir=os.environ.get("EE_DOCTOR_ASSERTION_TEST_ROOT")))
+        self.src = self.root / "source"
+        self.src.mkdir()
+        fixtures = json.loads((HERE / "manifest.json").read_text())["fixtures"]
+        self.entries = [row for row in fixtures
+                        if row["label"] in ("UNCLASSIFIED", "UNRESOLVED", "OUT-OF-SCOPE")]
+        self.entries.append({"id": FM, "label": "REPAIR"})
+        for row in self.entries:
+            (self.src / row["id"]).mkdir()
+        corrupt = self.src / FM / "corrupt.sh"
+        corrupt.write_text('#!/usr/bin/env bash\nmkdir "$EE_DOCTOR_FIXTURE_TARGET/.ee"\n')
+        corrupt.chmod(0o700)
+        self.double = self.root / "ee-double"
+        self.double.write_text(
+            '#!/usr/bin/env bash\nset -eu\n'
+            'if [ "$1" = "--version" ]; then echo "ee test-double"; exit 0; fi\n'
+            '[ "$1" = doctor ] && [ "$2" = --workspace ] || exit 64\n'
+            'run=1; if [ -f "$CONTROL/called" ]; then run=2; fi\n'
+            'echo "$HOME $TMPDIR" >> "$CONTROL/called"\n'
+            'if [ -f "$CONTROL/write-$run" ]; then echo changed >> "$3/.ee/ee.db-wal"; fi\n'
+            'echo "diagnostic on stderr" >&2\n'
+            'cat "$CONTROL/out-$run"\nexit "$(cat "$CONTROL/exit-$run")"\n')
+        self.double.chmod(0o700)
+        self.report = {"schema": "ee.response.v2", "success": True,
+                       "data": {"command": "doctor", "posture": "ok", "healthy": True,
+                                "actionable": [], "coreChecks": [
+                                    {"name": "database", "tier": "core", "severity": "ok"}]}}
+        self.first = GUIDANCE_ONLY_FIX
+        self.second = deepcopy(self.first)
+        self.second["data"]["runId"] = "different-run"
+        self.chosen = self.root / "chosen"
+        self.inherited = self.root / "inherited"
+        self.chosen.mkdir()
+        self.inherited.mkdir()
+
+    def check_script(self, script, runs, *, passes=False, write=None, target=None, setup_error=False):
+        (self.src / "manifest.json").write_text(json.dumps({"fixtures": self.entries}))
+        for index, (body, rc) in enumerate(runs, 1):
+            (self.root / f"out-{index}").write_text(
+                body if isinstance(body, str) else json.dumps(body))
+            (self.root / f"exit-{index}").write_text(str(rc))
+        if write:
+            (self.root / f"write-{write}").touch()
+        env = dict(os.environ, CONTROL=str(self.root), EE_DOCTOR_FIXTURE_BINARY=str(self.double),
+                   EE_DOCTOR_FIXTURES_SRC=str(self.src), EE_DOCTOR_FIXTURE_ROOT=str(target or ""),
+                   EE_E2E_TMPDIR=str(self.chosen), TMPDIR=str(self.inherited))
+        result = subprocess.run(["bash", str(CRASH_HARNESS.with_name(f"verify-{script}.sh"))],
+                                env=env, capture_output=True, text=True, timeout=30, check=False)
+        (self.root / "stderr").write_text(result.stderr)
+        self.assertEqual(result.returncode == 0, passes, f"{self.root}\n{result.stderr}")
+        self.assertEqual(list(self.inherited.iterdir()), [])
+        if setup_error:
+            self.assertFalse((self.root / "called").exists(), result.stderr)
+            return
+        calls = (self.root / "called").read_text().splitlines()
+        self.assertEqual(len(calls), len(runs), result.stderr)
+        self.assertTrue(all(line.startswith(str(self.chosen) + "/") and
+                            line.endswith(" " + str(self.chosen)) for line in calls), calls)
+
+    def test_key_order_has_no_effect(self):
+        self.check_script("metamorphic", [(self.report, 0), (json.dumps(self.report, sort_keys=True), 0)],
+                          passes=True)
+
+    def test_empty_output_cannot_pass(self):
+        self.check_script("metamorphic", [("", 0)] * 2)
+
+    def test_identical_failures_cannot_pass(self):
+        self.check_script("metamorphic", [(self.report, 9)] * 2)
+
+    def test_identical_error_reports_cannot_pass(self):
+        self.check_script("metamorphic", [({"schema": "ee.error.v2"}, 0)] * 2)
+
+    def test_empty_core_checks_cannot_pass(self):
+        self.report["data"]["coreChecks"] = []
+        self.check_script("metamorphic", [(self.report, 0)] * 2)
+
+    def test_changed_finding_cannot_pass(self):
+        before = json.dumps(self.report)
+        self.report["data"]["coreChecks"][0]["message"] = "different"
+        self.check_script("metamorphic", [(before, 0), (self.report, 0)])
+
+    def test_multiple_documents_cannot_pass(self):
+        self.check_script("metamorphic", [("{}\n" + json.dumps(self.report), 0)] * 2)
+
+    def test_first_diagnosis_cannot_change_the_store(self):
+        self.check_script("metamorphic", [(self.report, 0)] * 2, write=1)
+
+    def test_second_diagnosis_cannot_change_the_store(self):
+        self.check_script("metamorphic", [(self.report, 0)] * 2, write=2)
+
+    def test_guidance_only_repeat(self):
+        self.check_script("idempotence", [(self.first, 6), (self.second, 6)], passes=True)
+
+    def test_first_failed_fix_cannot_pass(self):
+        self.check_script("idempotence", [(self.first, 9), (self.second, 6)])
+
+    def test_exit_zero_for_pending_repair_cannot_pass(self):
+        self.check_script("idempotence", [(self.first, 6), (self.second, 0)])
+
+    def test_same_run_twice_cannot_pass(self):
+        self.check_script("idempotence", [(self.first, 6)] * 2)
+
+    def test_missing_action_count_cannot_pass(self):
+        self.second["data"].pop("actionCount")
+        self.check_script("idempotence", [(self.first, 6), (self.second, 6)])
+
+    def test_changed_guidance_cannot_pass(self):
+        self.second["data"]["fixerResults"][0]["findingCode"] = "different"
+        self.check_script("idempotence", [(self.first, 6), (self.second, 6)])
+
+    def test_applied_batch_then_zero_action_repeat(self):
+        complete = dict(self.first["data"], status="completed_ok", unresolvedCoreChecks=[],
+                        fixerDispatchPending=False, unresolvedCoreCheckCount=0, guidanceOnlyFixerCount=0)
+        first = dict(self.first, data=dict(complete, actionCount=16, fixerResults=[
+            {"findingCode": "search_index_stale", "outcome": "applied", "actionSequence": 16}]))
+        second = dict(self.first, data=dict(complete, runId="second", actionCount=0, fixerResults=[],
+                                            attemptedFixerCount=0, fixerResultCount=0))
+        self.check_script("idempotence", [(first, 0), (second, 0)], passes=True)
+
+    def test_lock_refusal_allows_separate_stderr(self):
+        refusal = {"schema": "ee.error.v2", "error": {
+            "code": "doctor_concurrency_lost", "details": {"phase": "start"}}}
+        self.check_script("concurrency", [(refusal, 2)], passes=True)
+
+    def test_lock_refusal_with_wrong_exit_cannot_pass(self):
+        refusal = {"schema": "ee.error.v2", "error": {
+            "code": "doctor_concurrency_lost", "details": {"phase": "start"}}}
+        self.check_script("concurrency", [(refusal, 9)])
+
+    def test_second_fix_cannot_change_store(self):
+        self.check_script("idempotence", [(self.first, 6), (self.second, 6)], write=2)
+
+    def test_missing_manifest_directory_prevents_work(self):
+        self.entries.append({"id": "fm-missing", "label": "REPAIR"})
+        self.check_script("metamorphic", [(self.report, 0)] * 2, setup_error=True)
+
+    def test_duplicate_manifest_id_prevents_work(self):
+        self.entries.append(self.entries[-1])
+        self.check_script("idempotence", [(self.first, 6), (self.second, 6)], setup_error=True)
+
+    def test_occupied_target_is_untouched(self):
+        target = self.root / "occupied"
+        (target / FM).mkdir(parents=True)
+        self.check_script("metamorphic", [(self.report, 0)] * 2, target=target, setup_error=True)
+        self.assertEqual(list((target / FM).iterdir()), [])
+
+    def test_linked_ancestor_is_refused(self):
+        link = self.root / "alias"
+        link.symlink_to(self.inherited)
+        self.check_script("metamorphic", [(self.report, 0)] * 2, target=link / "target", setup_error=True)
 
 
 class CrashRecoveryContract(unittest.TestCase):
@@ -548,7 +728,7 @@ class CrashRecoveryContract(unittest.TestCase):
         return result
 
     def fix_with(self, **changes):
-        body = json.loads(json.dumps(GUIDANCE_ONLY_FIX))
+        body = deepcopy(GUIDANCE_ONLY_FIX)
         body["data"].update(changes)
         return body
 
@@ -570,7 +750,7 @@ class CrashRecoveryContract(unittest.TestCase):
         self.assertIn(f"unexpected retry result (exit={exit_code},", result.stderr)
 
     def test_non_guidance_unresolved_entry_fails(self):
-        checks = json.loads(json.dumps(GUIDANCE_ONLY_FIX["data"]["unresolvedCoreChecks"]))
+        checks = deepcopy(GUIDANCE_ONLY_FIX["data"]["unresolvedCoreChecks"])
         checks[1]["fixMode"] = "auto_repair"
         self.assert_rejected_retry(self.fix_with(unresolvedCoreChecks=checks))
 
@@ -581,7 +761,7 @@ class CrashRecoveryContract(unittest.TestCase):
 
     def test_non_guidance_fixer_receipt_fails(self):
         receipts = [{"findingCode": "search_index_missing", "operation": "run_index_rebuild",
-                     "outcome": "applied"}]
+                     "outcome": "applied", "actionSequence": 1}]
         self.assert_rejected_retry(self.fix_with(fixerResults=receipts, guidanceOnlyFixerCount=0))
 
     def test_empty_unresolved_set_with_exit_6_fails(self):
@@ -589,13 +769,20 @@ class CrashRecoveryContract(unittest.TestCase):
 
     def test_unrelated_guidance_cannot_cover_a_finding(self):
         self.assert_rejected_retry(self.fix_with(fixerResults=[
-            {"findingCode": "unrelated", "operation": "manual", "outcome": "guidance_recorded"}]))
+            {"findingCode": "unrelated", "operation": "manual",
+             "outcome": "guidance_recorded", "actionSequence": 1}]))
 
     def test_wrong_attempt_count_is_rejected(self):
         self.assert_rejected_retry(self.fix_with(attemptedFixerCount=0))
 
     def test_missing_retry_id_is_rejected(self):
         self.assert_rejected_retry(self.fix_with(runId=""))
+
+    def test_interrupted_receipt_cannot_prove_a_retry(self):
+        self.assert_rejected_retry(self.fix_with(runId="first"))
+
+    def test_inconsistent_retry_counts_are_rejected(self):
+        self.assert_rejected_retry(self.fix_with(actionCount=0))
 
     def test_conflicting_start_lock_is_an_expected_refusal(self):
         body = {"schema": "ee.error.v2", "error": {
@@ -628,6 +815,7 @@ class CrashRecoveryContract(unittest.TestCase):
 
     def test_completed_retry_still_passes(self):
         body = self.fix_with(status="completed_ok", unresolvedCoreChecks=[],
+                             actionCount=0, fixerDispatchPending=False,
                              unresolvedCoreCheckCount=0, guidanceOnlyFixerCount=0,
                              fixerResults=[{"findingCode": "search_index_stale",
                                             "operation": "run_index_rebuild",

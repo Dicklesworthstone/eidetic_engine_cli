@@ -31,7 +31,6 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-FIXTURE_ROOT="${EE_DOCTOR_FIXTURE_ROOT:-${TMPDIR:-/tmp}/ee-doctor-fixtures-idem}"
 FIXTURES_SRC="${EE_DOCTOR_FIXTURES_SRC:-$REPO_ROOT/tests/doctor_fixtures}"
 MANIFEST="$FIXTURES_SRC/manifest.json"
 # bd-z6g1s: prefer the binary this checkout BUILT over whatever `ee` is on
@@ -58,10 +57,8 @@ if [ ! -f "$MANIFEST" ]; then
     exit 64
 fi
 # shellcheck source=tests/doctor_fixtures/lib.sh
-. "$FIXTURES_SRC/lib.sh"
-
-runtime_root="$(mktemp -d "${TMPDIR:-/tmp}/ee-idempotence-home.XXXXXX")"
-mkdir -p "$FIXTURE_ROOT"
+. "$REPO_ROOT/tests/doctor_fixtures/lib.sh"
+doctor_fixture_start_suite "$FIXTURES_SRC"
 PASS=0
 FAIL=0
 SKIP=0
@@ -73,7 +70,7 @@ SKIPPED_FMS=""
 NOT_APPLIED_FMS=""
 
 guidance_set() {
-    jq -r '[.data.fixerResults[]? | select(.outcome == "guidance_recorded") | .findingCode] | unique | join(",")' "$1"
+    jq -c '[.data.fixerResults[] | select(.outcome == "guidance_recorded") | .findingCode] | sort' "$1"
 }
 
 shopt -s nullglob
@@ -96,16 +93,16 @@ for fm_dir in "$FIXTURES_SRC"/fm-*; do
             ;;
     esac
     target="$FIXTURE_ROOT/$fm_id"
-    ee_isolate_data_dirs "$runtime_root/$fm_id" || exit 3
-    mkdir -p "$target"
+    ee_isolate_data_dirs "$RUNTIME_ROOT/$fm_id" || exit 3
+    mkdir "$target" || exit 3
 
     # Don't silently swallow corrupt.sh failures: count as SKIP and exit
     # non-zero if any fixture was skipped.
     if ! EE_DOCTOR_FIXTURE_TARGET="$target" EE_DOCTOR_FIXTURE_BINARY="$EE_BIN" \
-        "$fm_dir/corrupt.sh" >/dev/null 2>&1; then
+        "$fm_dir/corrupt.sh" >"$RUNTIME_ROOT/$fm_id/setup.log" 2>&1; then
         SKIP=$((SKIP + 1))
         SKIPPED_FMS="$SKIPPED_FMS $fm_id"
-        echo "verify-idempotence[$fm_id]: corrupt.sh failed; counted as SKIP" >&2
+        echo "verify-idempotence[$fm_id]: corrupt.sh failed; counted as SKIP, see $RUNTIME_ROOT/$fm_id/setup.log" >&2
         continue
     fi
 
@@ -129,16 +126,12 @@ for fm_dir in "$FIXTURES_SRC"/fm-*; do
         continue
     fi
 
-    # Both runs MUST emit a successful ee.response.v2 envelope with typed
-    # ee.doctor.fix_summary.v1 data. If the CLI rejected the invocation, it
-    # would emit ee.error.v2.
-    fix1_contract=$(jq -r '[.schema // "", (.success // false | tostring), .data.schema // ""] | join("|")' "$work/idem-fix1.json" 2>/dev/null)
-    fix2_contract=$(jq -r '[.schema // "", (.success // false | tostring), .data.schema // ""] | join("|")' "$work/idem-fix2.json" 2>/dev/null)
-    expected_contract="ee.response.v2|true|ee.doctor.fix_summary.v1"
-    if [ "$fix1_contract" != "$expected_contract" ] || [ "$fix2_contract" != "$expected_contract" ]; then
+    if ! doctor_fixture_fix_receipt "$work/idem-fix1.json" "$rc1" ||
+       ! doctor_fixture_fix_receipt "$work/idem-fix2.json" "$rc2" ||
+       ! jq -es '.[0].data.runId != .[1].data.runId' "$work/idem-fix1.json" "$work/idem-fix2.json" >/dev/null; then
         FAIL=$((FAIL + 1))
-        FAILED_FMS="$FAILED_FMS $fm_id(contract_drift:$fix1_contract,$fix2_contract)"
-        echo "verify-idempotence[$fm_id]: expected $expected_contract, got run1=$fix1_contract run2=$fix2_contract" >&2
+        FAILED_FMS="$FAILED_FMS $fm_id(contract_drift)"
+        echo "verify-idempotence[$fm_id]: expected distinct fix receipts matching exits $rc1 and $rc2, see $work" >&2
         continue
     fi
 
@@ -150,11 +143,11 @@ for fm_dir in "$FIXTURES_SRC"/fm-*; do
         continue
     fi
     # (b) zero non-guidance actions on the second run.
-    non_guidance=$(jq -r '((.data.actionCount // 0) - (.data.guidanceOnlyFixerCount // 0)) | tostring' "$work/idem-fix2.json" 2>/dev/null || echo "")
-    if [ "$non_guidance" != "0" ]; then
+    if ! jq -e '.data | .actionCount == .guidanceOnlyFixerCount and
+        all(.fixerResults[]; .outcome != "applied")' "$work/idem-fix2.json" >/dev/null; then
         FAIL=$((FAIL + 1))
-        FAILED_FMS="$FAILED_FMS $fm_id(non_guidance=$non_guidance)"
-        echo "verify-idempotence[$fm_id]: expected 0 non-guidance actions on the second run, got '$non_guidance'" >&2
+        FAILED_FMS="$FAILED_FMS $fm_id(non_guidance)"
+        echo "verify-idempotence[$fm_id]: expected 0 non-guidance actions on the second run, see $work" >&2
         continue
     fi
     # (c) the same guidance set as the first run.
@@ -163,7 +156,7 @@ for fm_dir in "$FIXTURES_SRC"/fm-*; do
     if [ "$guidance1" != "$guidance2" ]; then
         FAIL=$((FAIL + 1))
         FAILED_FMS="$FAILED_FMS $fm_id(guidance:[$guidance1]->[$guidance2])"
-        echo "verify-idempotence[$fm_id]: guidance changed on the repeat run: [$guidance1] -> [$guidance2]" >&2
+        echo "verify-idempotence[$fm_id]: guidance changed on the repeat run: $guidance1 -> $guidance2" >&2
         continue
     fi
     PASS=$((PASS + 1))

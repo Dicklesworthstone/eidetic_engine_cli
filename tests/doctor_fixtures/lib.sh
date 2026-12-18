@@ -1,6 +1,43 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# The counting scripts source ee_binary_resolution.sh first. Use its checked
+# temp root for both child processes and retained evidence. Never reuse a
+# per-fixture workspace, even when a caller supplies the parent directory.
+doctor_fixture_start_suite() {
+    local src="${1:?fixture source required}" path
+    # Conditions can change PATH or cwd. Resolve the selected executable
+    # before that happens, including for any witness run by condition.sh.
+    EE_BIN="$(command -v "$EE_BIN")" || return 3
+    if [[ "$EE_BIN" != /* ]]; then EE_BIN="$PWD/$EE_BIN"; fi
+    export EE_DOCTOR_FIXTURE_BINARY="$EE_BIN"
+    local -a ids=()
+    for path in "$src"/fm-*; do
+        [ -d "$path" ] || { printf 'Expected a fixture directory at %s\n' "$path" >&2; return 1; }
+        ids+=("${path##*/}")
+    done
+    # Iterating only the disk would silently drop missing fixtures. Comparing
+    # sorted arrays also rejects duplicate ids and unlisted directories.
+    if ! jq -es --args '
+        length == 1 and (.[0].fixtures |
+            type == "array" and length > 0 and
+            (map(.id) | sort) == ($ARGS.positional | sort) and
+            all(.[]; (.id | test("^fm-[A-Za-z0-9_.-]+$")) and
+                (.label | IN("REPAIR", "GUIDANCE-ONLY", "NOT-DETECTED", "PINNED-DEFECT",
+                             "UNCLASSIFIED", "UNRESOLVED", "OUT-OF-SCOPE"))))
+    ' "${ids[@]}" < "$src/manifest.json" >/dev/null; then
+        printf 'Invalid fixture manifest or directory mismatch under %s\n' "$src" >&2
+        return 1
+    fi
+    umask 077
+    TMPDIR="$(e2e_temp_root)" || return 3
+    export TMPDIR
+    RUNTIME_ROOT="$(mktemp -d "$TMPDIR/ee-doctor-suite.XXXXXX")" || return 3
+    FIXTURE_ROOT="$(ee_storage_root "${EE_DOCTOR_FIXTURE_ROOT:-$RUNTIME_ROOT/fixtures}")" || return 3
+    mkdir -p "$FIXTURE_ROOT" || return 3
+    printf 'doctor fixtures: workspace root=%s runtime=%s\n' "$FIXTURE_ROOT" "$RUNTIME_ROOT" >&2
+}
+
 doctor_fixture_target() {
     if [ -n "${EE_DOCTOR_FIXTURE_TARGET:-}" ]; then
         printf '%s\n' "$EE_DOCTOR_FIXTURE_TARGET"
@@ -246,6 +283,39 @@ doctor_fixture_corrupt() {
     printf 'corrupt fixture prepared: %s\n' "$fm_id" >&2
 }
 
+# Match doctor_fix_success_json. A single applied fixer can publish many
+# actions, so its last action sequence, not the fixer count, bounds the log.
+doctor_fixture_fix_receipt() {
+    local receipt="${1:?fix receipt required}" rc="${2:?exit code required}"
+    jq -es --argjson rc "$rc" '
+        length == 1 and (.[0] |
+            .schema == "ee.response.v2" and .success == true and (has("error") | not) and
+            (.data |
+                .schema == "ee.doctor.fix_summary.v1" and
+                (.runId | type == "string" and test("^[^[:space:]/]+$")) and
+                (.unresolvedCoreChecks | type == "array") and
+                .unresolvedCoreCheckCount == (.unresolvedCoreChecks | length) and
+                (($rc == 0 and .status == "completed_ok" and .fixerDispatchPending == false
+                    and .unresolvedCoreCheckCount == 0) or
+                 ($rc == 6 and .status == "completed_partial" and .fixerDispatchPending == true
+                    and .unresolvedCoreCheckCount > 0)) and
+                (.fixerResults | type == "array") and
+                .fixerResultCount == (.fixerResults | length) and
+                .attemptedFixerCount == .fixerResultCount and
+                .failedFixerCount == 0 and .skippedFixerCount == 0 and
+                .guidanceOnlyFixerCount ==
+                    ([.fixerResults[] | select(.outcome == "guidance_recorded")] | length) and
+                all(.fixerResults[];
+                    (.findingCode | type == "string" and length > 0) and
+                    (if .outcome == "idempotent_noop" then .actionSequence == null
+                     else (.outcome == "applied" or .outcome == "guidance_recorded") and
+                         (.actionSequence | type == "number" and . > 0 and floor == .)
+                     end)) and
+                ([.fixerResults[].actionSequence | select(. != null)] as $seq |
+                    $seq == ($seq | unique) and .actionCount == ($seq[-1] // 0))))
+    ' "$receipt" >/dev/null
+}
+
 doctor_fixture_assert_health_report() {
     local fm_id="${1:?fm id required}"
     local report="${2:?report required}"
@@ -255,7 +325,7 @@ doctor_fixture_assert_health_report() {
     # as well as non-ok health, even when the process exits successfully.
     if ! jq -es '
         length == 1 and (.[0] |
-            .schema == "ee.response.v2" and .success == true and
+            .schema == "ee.response.v2" and .success == true and (has("error") | not) and
             .data.command == "doctor" and .data.posture == "ok" and
             .data.healthy == true and
             (.data.coreChecks | type == "array" and length > 0 and
@@ -296,17 +366,11 @@ doctor_fixture_assert_guidance_only() {
         if [ "$fix_exit" -eq 0 ]; then return 1; fi
         return "$fix_exit"
     fi
-    if ! jq -es --arg code "$finding_code" --arg check "$check_name" --arg error "$error_code" '
-        length == 1 and (.[0] |
-            .schema == "ee.response.v2" and .success == true and
-            .data.status == "completed_partial" and .data.fixerDispatchPending == true and
-            (.data.unresolvedCoreCheckCount | type == "number" and . >= 1) and
-            (.data.unresolvedCoreChecks | type == "array" and
-                any(.[]; .name == $check and .errorCode == $error)) and
-            (.data.guidanceOnlyFixerCount | type == "number" and . >= 1) and
-            (.data.fixerResults | type == "array") and
-            any(.data.fixerResults[]; .findingCode == $code and .outcome == "guidance_recorded") and
-            all(.data.fixerResults[]; .findingCode != $code or .outcome == "guidance_recorded"))
+    if ! doctor_fixture_fix_receipt "$target/.fixture_baseline/doctor-fix.json" "$fix_exit" ||
+       ! jq -e --arg code "$finding_code" --arg check "$check_name" --arg error "$error_code" '
+        any(.data.unresolvedCoreChecks[]; .name == $check and .errorCode == $error) and
+        any(.data.fixerResults[]; .findingCode == $code and .outcome == "guidance_recorded") and
+        all(.data.fixerResults[]; .findingCode != $code or .outcome == "guidance_recorded")
     ' "$target/.fixture_baseline/doctor-fix.json" >/dev/null; then
         printf 'fixture assert: %s fix did not record %s as guidance_recorded; see %s\n' \
             "$fm_id" "$finding_code" "$target/.fixture_baseline/doctor-fix.json" >&2
@@ -315,8 +379,8 @@ doctor_fixture_assert_guidance_only() {
     "$ee_bin" doctor --workspace "$target" --json > "$target/.fixture_baseline/doctor-after.json"
     if ! jq -es --arg check "$check_name" --arg error "$error_code" '
         length == 1 and (.[0] |
-            .schema == "ee.response.v2" and .success == true and
-            .data.healthy == false and
+            .schema == "ee.response.v2" and .success == true and (has("error") | not) and
+            .data.command == "doctor" and .data.healthy == false and
             any(.data.actionable[]; .name == $check and .errorCode == $error))
     ' "$target/.fixture_baseline/doctor-after.json" >/dev/null; then
         printf 'fixture assert: %s after guidance, doctor no longer reports %s %s; a real repair happened or the report is unreadable; see %s\n' \
@@ -348,17 +412,23 @@ doctor_fixture_assert() {
         "$ee_bin" doctor --workspace "$target" --fix --json > "$target/.fixture_baseline/doctor-fix.json"
         "$ee_bin" doctor --workspace "$target" --json > "$target/.fixture_baseline/doctor-after.json"
         doctor_fixture_assert_health_report "$fm_id" "$target/.fixture_baseline/doctor-after.json"
-        local run_id
-        if ! run_id="$(jq -esr '
-            select(length == 1) | .[0] |
-            select(.schema == "ee.response.v2" and .success == true and (has("error") | not) and
-                   .data.schema == "ee.doctor.fix_summary.v1" and .data.status == "completed_ok") |
-            .data.runId | select(type == "string" and length > 0)
-        ' "$target/.fixture_baseline/doctor-fix.json")"; then
+        local run_id fix="$target/.fixture_baseline/doctor-fix.json"
+        if ! doctor_fixture_fix_receipt "$fix" 0 ||
+           ! run_id="$(jq -er 'select(any(.data.fixerResults[]; .outcome == "applied")) | .data.runId' "$fix")"; then
             printf 'fixture assert: missing completed fix receipt for %s\n' "$fm_id" >&2
             return 1
         fi
         "$ee_bin" doctor --workspace "$target" --undo "$run_id" --json > "$target/.fixture_baseline/doctor-undo.json"
+        if ! jq -es --slurpfile fix "$fix" '
+            length == 1 and (.[0] |
+                .schema == "ee.response.v2" and .success == true and (has("error") | not) and
+                .data.schema == "ee.doctor.undo_summary.v1" and .data.status == "undone" and
+                .data.runId == $fix[0].data.runId and .data.actionsUndone == $fix[0].data.actionCount and
+                .data.actionsSkipped == 0 and .data.firstError == null and .data.firstErrorCode == null)
+        ' "$target/.fixture_baseline/doctor-undo.json" >/dev/null; then
+            printf 'fixture assert: invalid undo receipt for %s, run %s\n' "$fm_id" "$run_id" >&2
+            return 1
+        fi
         doctor_fixture_content_digest "$target" > "$target/.fixture_baseline/after-undo.sha256"
         doctor_fixture_content_manifest "$target" > "$target/.fixture_baseline/after-undo.manifest"
         if ! cmp "$target/.fixture_baseline/before.sha256" "$target/.fixture_baseline/after-undo.sha256"; then
@@ -496,22 +566,14 @@ doctor_fixture_assert_pinned_gap() {
         before="$(doctor_fixture_sha256 "$target/$artifact_rel")"
     fi
     "$ee_bin" doctor --workspace "$target" "$@" --json > "$base/gap-doctor.json"
-    if ! jq -es '
-        length == 1 and (.[0] |
-            .schema == "ee.response.v2" and .success == true and
-            .data.healthy == true and .data.posture == "ok" and
-            (.data.actionable | type == "array" and length == 0))
-    ' "$base/gap-doctor.json" >/dev/null; then
+    if ! doctor_fixture_assert_health_report "$fm_id" "$base/gap-doctor.json"; then
         printf 'fixture assert: %s is a PINNED GAP but doctor now reports something; upgrade the spec and fixture (V6); see %s\n' \
             "$fm_id" "$base/gap-doctor.json" >&2
         return 1
     fi
     "$ee_bin" doctor --workspace "$target" --fix --json > "$base/gap-fix.json"
-    if ! jq -es '
-        length == 1 and (.[0] |
-            .schema == "ee.response.v2" and .success == true and
-            .data.actionCount == 0 and (.data.fixerResults | length) == 0)
-    ' "$base/gap-fix.json" >/dev/null; then
+    if ! doctor_fixture_fix_receipt "$base/gap-fix.json" 0 ||
+       ! jq -e '.data.fixerResultCount == 0' "$base/gap-fix.json" >/dev/null; then
         printf 'fixture assert: %s is a PINNED GAP but --fix acted; upgrade the spec and fixture (V6); see %s\n' \
             "$fm_id" "$base/gap-fix.json" >&2
         return 1
@@ -542,7 +604,7 @@ doctor_fixture_assert_report_only() {
     local before="" doctor_args=(--json) filter
     if [ "$view" = "full" ]; then
         doctor_args=(--full --json)
-        filter='any(.. | objects | select(has("name") and has("errorCode")); .name == $check and .errorCode == $code)'
+        filter='any(.data.checks[]; .name == $check and .errorCode == $code and .severity != "ok")'
     else
         filter='any(.data.actionable[]?; .name == $check and .errorCode == $code)'
     fi
@@ -553,7 +615,8 @@ doctor_fixture_assert_report_only() {
     for phase in before after; do
         "$ee_bin" doctor --workspace "$target" "${doctor_args[@]}" > "$base/report-$phase.json"
         if ! jq -es --arg check "$check_name" --arg code "$error_code" \
-            "length == 1 and (.[0] | .schema == \"ee.response.v2\" and .success == true and ($filter))" \
+            "length == 1 and (.[0] | .schema == \"ee.response.v2\" and .success == true and
+                (has(\"error\") | not) and .data.command == \"doctor\" and ($filter))" \
             "$base/report-$phase.json" >/dev/null; then
             printf 'fixture assert: %s: doctor (%s) did not report %s %s %s --fix; see %s\n' \
                 "$fm_id" "$view" "$check_name" "$error_code" "$phase" "$base/report-$phase.json" >&2
@@ -561,11 +624,8 @@ doctor_fixture_assert_report_only() {
         fi
         if [ "$phase" = before ]; then
             "$ee_bin" doctor --workspace "$target" --fix --json > "$base/report-fix.json"
-            if ! jq -es '
-                length == 1 and (.[0] |
-                    .schema == "ee.response.v2" and .success == true and
-                    .data.actionCount == 0 and (.data.fixerResults | length) == 0)
-            ' "$base/report-fix.json" >/dev/null; then
+            if ! doctor_fixture_fix_receipt "$base/report-fix.json" 0 ||
+               ! jq -e '.data.fixerResultCount == 0' "$base/report-fix.json" >/dev/null; then
                 printf 'fixture assert: %s is REPORT-ONLY but --fix acted; upgrade the spec and fixture (V6); see %s\n' \
                     "$fm_id" "$base/report-fix.json" >&2
                 return 1
