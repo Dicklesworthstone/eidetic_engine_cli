@@ -15,7 +15,8 @@ FM="fm-state_files-jsonl-tombstone-drift"
 target="$(doctor_fixture_target)"
 ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
 command -v "$ee_bin" >/dev/null
-command -v br >/dev/null
+br_bin="$(type -P br)" || { echo "tombstone fixture requires br" >&2; exit 2; }
+[[ "$br_bin" = /* ]] || br_bin="$PWD/$br_bin"
 command -v sqlite3 >/dev/null
 export EE_EMBED_DOWNLOAD="${EE_EMBED_DOWNLOAD:-off}" RUST_LOG=error
 doctor_fixture_prepare_target "$target"
@@ -23,25 +24,32 @@ doctor_fixture_healthy_store "$FM" "$target" "$ee_bin"
 base="$target/.fixture_baseline"
 beads="$target/.beads"
 
-(cd "$target" && br init --json) > "$base/br-init.json"
-(cd "$target" && br create "Kept issue for $FM" --actor doctor-fixture --json) > "$base/br-create-kept.json"
-(cd "$target" && br create "Deleted issue for $FM" --actor doctor-fixture --json) > "$base/br-create-deleted.json"
+# Keep inherited tracker paths and other installations of br out of the
+# fixture. A duplicate binary warning alone can turn br doctor's ok false.
+fixture_br() (
+    cd "$target" || exit 2
+    env -i PATH="${br_bin%/*}" HOME="$base" TMPDIR="$base" RUST_LOG=error "$br_bin" "$@"
+)
+fixture_br init --json > "$base/br-init.json"
+fixture_br create "Kept issue for $FM" --actor doctor-fixture --json > "$base/br-create-kept.json"
+fixture_br create "Deleted issue for $FM" --actor doctor-fixture --json > "$base/br-create-deleted.json"
 jq -er '.id // .[0].id' "$base/br-create-deleted.json" > "$base/tombstoned-id"
 gone="$(cat "$base/tombstoned-id")"
-(cd "$target" && br sync --flush-only) > "$base/br-flush-1.out" 2>&1
+fixture_br sync --flush-only > "$base/br-flush-1.out" 2>&1
 cp -p "$beads/issues.jsonl" "$base/issues.before-delete.jsonl"
-(cd "$target" && br delete "$gone" --actor doctor-fixture --json) > "$base/br-delete.json"
-(cd "$target" && br sync --flush-only) > "$base/br-flush-2.out" 2>&1
+fixture_br delete "$gone" --actor doctor-fixture --json > "$base/br-delete.json"
+fixture_br sync --flush-only > "$base/br-flush-2.out" 2>&1
 
 # Negative control: after the flush the export carries the tombstone, the
 # database agrees, and br's own doctor reports the tracker healthy.
 jq -es --arg id "$gone" 'map(select(.id == $id)) | length == 1 and .[0].status == "tombstone"' \
     "$beads/issues.jsonl" >/dev/null
 test "$(sqlite3 -readonly "$beads/beads.db" "SELECT status FROM issues WHERE id = '$gone';")" = tombstone
-set +e
-(cd "$target" && br doctor --json) > "$base/br-doctor-clean.json" 2>/dev/null
-set -e
-jq -e '.ok == true' "$base/br-doctor-clean.json" >/dev/null
+fixture_br doctor --json > "$base/br-doctor-clean.json" 2>"$base/br-doctor-clean.err"
+if ! jq -es 'length == 1 and .[0].ok == true' "$base/br-doctor-clean.json" >/dev/null; then
+    echo "tombstone fixture: baseline tracker unhealthy, see $base/br-doctor-clean.json" >&2
+    exit 1
+fi
 
 mv "$beads/issues.jsonl" "$base/issues.with-tombstone.jsonl"
 cp "$base/issues.before-delete.jsonl" "$beads/issues.jsonl"
@@ -51,10 +59,10 @@ if ! jq -es --arg id "$gone" 'map(select(.id == $id)) | length == 1 and .[0].sta
     printf 'jsonl-tombstone fixture: the export still carries the tombstone for %s\n' "$gone" >&2
     exit 1
 fi
-set +e
-(cd "$target" && br doctor --json) > "$base/br-doctor-drift.json" 2>/dev/null
-set -e
-if ! jq -e '.ok == false' "$base/br-doctor-drift.json" >/dev/null; then
+fixture_br doctor --json > "$base/br-doctor-drift.json" 2>"$base/br-doctor-drift.err" || true
+if ! jq -es 'length == 1 and .[0].ok == false and any(.[0].checks[];
+        (.name == "db.export_hash_cache" or .name == "sync.metadata") and
+        (.status == "warn" or .status == "error"))' "$base/br-doctor-drift.json" >/dev/null; then
     printf 'jsonl-tombstone fixture: br doctor did not see the drift; see %s\n' "$base/br-doctor-drift.json" >&2
     exit 1
 fi

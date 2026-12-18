@@ -570,6 +570,8 @@ GUIDANCE_ONLY_FIX = {
 class CountingHarnessContract(unittest.TestCase):
     """Run the actual counting scripts with independent stdout, exit and write controls."""
 
+    generic_id = "fm-assertion-control"
+
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="counting-",
                                          dir=os.environ.get("EE_DOCTOR_ASSERTION_TEST_ROOT")))
@@ -578,12 +580,10 @@ class CountingHarnessContract(unittest.TestCase):
         fixtures = json.loads((HERE / "manifest.json").read_text())["fixtures"]
         self.entries = [row for row in fixtures
                         if row["label"] in ("UNCLASSIFIED", "UNRESOLVED", "OUT-OF-SCOPE")]
-        self.entries.append({"id": FM, "label": "REPAIR"})
         for row in self.entries:
             (self.src / row["id"]).mkdir()
-        corrupt = self.src / FM / "corrupt.sh"
-        corrupt.write_text('#!/usr/bin/env bash\nmkdir "$EE_DOCTOR_FIXTURE_TARGET/.ee"\n')
-        corrupt.chmod(0o700)
+        self.case = {"id": self.generic_id, "label": "REPAIR"}
+        self.entries.append(self.case)
         self.double = self.root / "ee-double"
         self.double.write_text(
             '#!/usr/bin/env bash\nset -eu\n'
@@ -608,6 +608,10 @@ class CountingHarnessContract(unittest.TestCase):
         self.inherited.mkdir()
 
     def check_script(self, script, runs, *, passes=False, write=None, target=None, setup_error=False):
+        corrupt = self.src / self.case["id"] / "corrupt.sh"
+        corrupt.parent.mkdir()
+        corrupt.write_text('#!/usr/bin/env bash\nmkdir "$EE_DOCTOR_FIXTURE_TARGET/.ee"\n')
+        corrupt.chmod(0o700)
         (self.src / "manifest.json").write_text(json.dumps({"fixtures": self.entries}))
         for index, (body, rc) in enumerate(runs, 1):
             (self.root / f"out-{index}").write_text(
@@ -682,6 +686,43 @@ class CountingHarnessContract(unittest.TestCase):
         self.second["data"]["fixerResults"][0]["findingCode"] = "different"
         self.check_script("idempotence", [(self.first, 6), (self.second, 6)])
 
+    def quarantine_runs(self, fixture=FM):
+        self.case["id"] = fixture
+        first = deepcopy(self.first)
+        first["data"].update(
+            actionCount=2, fixerResultCount=2, attemptedFixerCount=2,
+            fixerResults=[{"findingCode": "workspace_config_malformed_toml",
+                           "operation": "quarantine_by_rename", "outcome": "applied",
+                           "actionSequence": 1},
+                          {"findingCode": "database_unavailable", "operation": "manual",
+                           "outcome": "guidance_recorded", "actionSequence": 2}],
+            unresolvedCoreChecks=[
+                {"name": "database", "errorCode": "EE-E207", "fixMode": "auto_guidance",
+                 "fixFinding": "database_unavailable"},
+                {"name": "search_index", "errorCode": "EE-E207", "fixMode": "manual",
+                 "fixFinding": None}])
+        second = deepcopy(self.second)
+        second["data"].update(
+            status="completed_ok", actionCount=0, fixerResultCount=0, attemptedFixerCount=0,
+            fixerResults=[], guidanceOnlyFixerCount=0, fixerDispatchPending=False,
+            unresolvedCoreCheckCount=0, unresolvedCoreChecks=[])
+        return [(first, 6), (second, 0)]
+
+    def test_quarantine_clears_transient_guidance(self):
+        self.check_script("idempotence", self.quarantine_runs(), passes=True)
+
+    def test_quarantine_exception_requires_the_exact_blocked_probes(self):
+        runs = self.quarantine_runs()
+        runs[0][0]["data"]["unresolvedCoreChecks"][1]["errorCode"] = "EE-E300"
+        self.check_script("idempotence", runs)
+
+    def test_quarantine_cannot_leave_the_same_guidance(self):
+        first, _ = self.quarantine_runs()
+        self.check_script("idempotence", [first, (self.second, 6)])
+
+    def test_quarantine_exception_cannot_apply_to_another_fixture(self):
+        self.check_script("idempotence", self.quarantine_runs(self.generic_id))
+
     def test_applied_batch_then_zero_action_repeat(self):
         complete = dict(self.first["data"], status="completed_ok", unresolvedCoreChecks=[],
                         fixerDispatchPending=False, unresolvedCoreCheckCount=0, guidanceOnlyFixerCount=0)
@@ -714,9 +755,9 @@ class CountingHarnessContract(unittest.TestCase):
 
     def test_occupied_target_is_untouched(self):
         target = self.root / "occupied"
-        (target / FM).mkdir(parents=True)
+        (target / self.generic_id).mkdir(parents=True)
         self.check_script("metamorphic", [(self.report, 0)] * 2, target=target, setup_error=True)
-        self.assertEqual(list((target / FM).iterdir()), [])
+        self.assertEqual(list((target / self.generic_id).iterdir()), [])
 
     def test_linked_ancestor_is_refused(self):
         link = self.root / "alias"

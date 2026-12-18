@@ -67,7 +67,9 @@ directories. Baselines made by the old filename-only helper must be recaptured.
 Repeat diagnosis requires two successful reports with nonempty core checks
 and unchanged workspace bytes after each read. Repeat repair checks distinct
 run IDs, matching exit codes (0 for complete, 6 for partial), stable guidance
-and zero further repairs. The contention check requires a live lock holder
+and zero further repairs. In both invalid TOML cases, quarantine removes the
+cause of the database guidance. The next fix must have zero results.
+The contention check requires a live lock holder
 and a single `doctor_concurrency_lost` refusal at startup with exit 2.
 
 Run the assertion-helper regression controls directly.

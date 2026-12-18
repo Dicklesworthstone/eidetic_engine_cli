@@ -395,6 +395,23 @@ doctor_fixture_assert_guidance_only() {
         "$fm_id" "$finding_code" "$check_name" "$error_code" >&2
 }
 
+# Invalid TOML blocks database selection during the initial inspection.
+# Quarantine repairs the file, but the same receipt must keep both unchecked
+# probes pending. Only a new inspection can establish the store's health.
+doctor_fixture_config_quarantine() {
+    local receipt="${1:?fix receipt required}"
+    jq -e '.data |
+        .status == "completed_partial" and .actionCount == 2 and
+        ([.fixerResults[] | [.findingCode, .operation, .outcome, .actionSequence]] == [
+            ["workspace_config_malformed_toml", "quarantine_by_rename", "applied", 1],
+            ["database_unavailable", "manual", "guidance_recorded", 2]
+        ]) and
+        ([.unresolvedCoreChecks[] | [.name, .errorCode, .fixMode, .fixFinding]] | sort) == [
+            ["database", "EE-E207", "auto_guidance", "database_unavailable"],
+            ["search_index", "EE-E207", "manual", null]
+        ]' "$receipt" >/dev/null
+}
+
 doctor_fixture_assert() {
     local fm_id="${1:?fm id required}"
     local severity="${2:?severity required}"
@@ -409,15 +426,25 @@ doctor_fixture_assert() {
         local ee_bin="${EE_DOCTOR_FIXTURE_BINARY:-ee}"
         # The fixture ID is not a doctor check selector. Verify the full
         # core health report so a repair cannot hide a second broken check.
-        "$ee_bin" doctor --workspace "$target" --fix --json > "$target/.fixture_baseline/doctor-fix.json"
-        "$ee_bin" doctor --workspace "$target" --json > "$target/.fixture_baseline/doctor-after.json"
-        doctor_fixture_assert_health_report "$fm_id" "$target/.fixture_baseline/doctor-after.json"
-        local run_id fix="$target/.fixture_baseline/doctor-fix.json"
-        if ! doctor_fixture_fix_receipt "$fix" 0 ||
+        local run_id fix="$target/.fixture_baseline/doctor-fix.json" rc=0
+        "$ee_bin" doctor --workspace "$target" --fix --json > "$fix" || rc=$?
+        if [ "${4:-}" = quarantine_by_rename ]; then
+            if [ "$rc" -ne 6 ] || ! doctor_fixture_config_quarantine "$fix" ||
+               [ -e "$target/.ee/config.toml" ] || [ -L "$target/.ee/config.toml" ]; then
+                printf 'fixture assert: invalid config quarantine for %s (exit %s), see %s\n' "$fm_id" "$rc" "$fix" >&2
+                return 1
+            fi
+        elif [ "$rc" -ne 0 ]; then
+            printf 'fixture assert: repair failed for %s (exit %s), see %s\n' "$fm_id" "$rc" "$fix" >&2
+            return "$rc"
+        fi
+        if ! doctor_fixture_fix_receipt "$fix" "$rc" ||
            ! run_id="$(jq -er 'select(any(.data.fixerResults[]; .outcome == "applied")) | .data.runId' "$fix")"; then
             printf 'fixture assert: missing completed fix receipt for %s\n' "$fm_id" >&2
             return 1
         fi
+        "$ee_bin" doctor --workspace "$target" --json > "$target/.fixture_baseline/doctor-after.json"
+        doctor_fixture_assert_health_report "$fm_id" "$target/.fixture_baseline/doctor-after.json"
         "$ee_bin" doctor --workspace "$target" --undo "$run_id" --json > "$target/.fixture_baseline/doctor-undo.json"
         if ! jq -es --slurpfile fix "$fix" '
             length == 1 and (.[0] |
@@ -597,13 +624,15 @@ doctor_fixture_assert_store_blocked() {
     shift 2
     [ "$#" -eq 2 ] && [ "$1" != "$2" ] || return 1
     for report in "$@"; do
+        # Bind before the conjunction. jq 1.8.1 otherwise binds the entire
+        # boolean expression and tries to iterate over true.
         if ! jq -es --arg code "$code" --arg repair "$repair" '
             def findings:
                 map(select(.name == "database" or .name == "search_index")) | sort_by(.name);
             length == 1 and (.[0] |
+                (.data.actionable | findings) as $checks |
                 .schema == "ee.response.v2" and .success == true and (has("error") | not) and
                 .data.command == "doctor" and .data.healthy == false and
-                (.data.actionable | findings) as $checks |
                 ($checks | map(.name)) == ["database", "search_index"] and
                 all($checks[]; .tier == "core" and .errorCode == $code and
                     (.severity == "warning" or .severity == "error")) and

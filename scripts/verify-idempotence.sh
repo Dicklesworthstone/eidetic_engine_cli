@@ -10,8 +10,8 @@
 #       (actionCount - guidanceOnlyFixerCount == 0);
 #   (c) the second run records the same guidance set as the first (the
 #       finding codes of its guidance_recorded fixers).
-# Re-issuing the same guidance is correct: the problem is still there. A
-# changed or extra guidance on a repeat run is a real idempotence failure.
+# Quarantining invalid TOML also removes the database path blocker. Only
+# that exact pair of actions can clear its guidance on a clean second run.
 #
 # Fixtures are bucketed by manifest label like verify-undo.sh: COVERAGE and
 # GAP fixtures run; UNTESTED (UNCLASSIFIED, UNRESOLVED) marker-only fixtures
@@ -153,7 +153,15 @@ for fm_dir in "$FIXTURES_SRC"/fm-*; do
     # (c) the same guidance set as the first run.
     guidance1="$(guidance_set "$work/idem-fix1.json")"
     guidance2="$(guidance_set "$work/idem-fix2.json")"
-    if [ "$guidance1" != "$guidance2" ]; then
+    if [[ "$fm_id" = fm-state_files-merge-conflict-markers || "$fm_id" = fm-workspace_config-config-toml-malformed ]]; then
+        if ! doctor_fixture_config_quarantine "$work/idem-fix1.json" ||
+           [ "$rc2" -ne 0 ] || ! jq -e '.data.fixerResultCount == 0' "$work/idem-fix2.json" >/dev/null; then
+            FAIL=$((FAIL + 1))
+            FAILED_FMS="$FAILED_FMS $fm_id(quarantine_repeat)"
+            echo "verify-idempotence[$fm_id]: expected config quarantine then a clean repeat" >&2
+            continue
+        fi
+    elif [ "$guidance1" != "$guidance2" ]; then
         FAIL=$((FAIL + 1))
         FAILED_FMS="$FAILED_FMS $fm_id(guidance:[$guidance1]->[$guidance2])"
         echo "verify-idempotence[$fm_id]: guidance changed on the repeat run: $guidance1 -> $guidance2" >&2

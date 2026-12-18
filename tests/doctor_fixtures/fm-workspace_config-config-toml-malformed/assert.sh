@@ -15,16 +15,8 @@ test -f "$(doctor_fixture_marker_dir "$target")/$FM.json"
 
 # UPGRADED FROM A PINNED GAP TO A REAL REPAIR ROUND TRIP (bd-ooj2h, spec rule
 # V6), same measured transition as its sibling
-# fm-state_files-merge-conflict-markers. Oracle measured on an RCH worker
-# 2026-10-14 against a binary that job built:
-#
-#   doctor            {"healthy":false,"posture":"blocked",
-#                      "actionable":[{"name":"workspace","errorCode":"EE-E101"}]}
-#   doctor --fix      {"status":"completed_ok","actionCount":1,
-#                      "guidanceOnlyFixerCount":0,
-#                      "fixers":[{"operation":"quarantine_by_rename",
-#                                 "outcome":"applied"}]}
-#   after --fix       {"healthy":true,"posture":"ok","actionable":[]}
+# fm-state_files-merge-conflict-markers. Invalid TOML also blocks database
+# selection. The first fix must preserve that fact until a fresh diagnosis.
 #
 # WORTH KNOWING BEFORE EDITING EITHER FIXTURE: doctor reports the two
 # IDENTICALLY -- same check, same code, same posture, same repair string --
@@ -51,13 +43,13 @@ jq -es '
         any(.data.actionable[]; .name == "workspace" and .errorCode == "EE-E101"))
 ' "$base/doctor-detect.json" >/dev/null
 
-doctor_fixture_assert "$FM" "P1" "workspace_config"
+doctor_fixture_assert "$FM" "P1" "workspace_config" "quarantine_by_rename"
 
 jq -es '
     length == 1 and (.[0] |
         .schema == "ee.response.v2" and .success == true and
-        .data.status == "completed_ok" and .data.guidanceOnlyFixerCount == 0 and
-        (.data.actionCount | type == "number" and . >= 1) and
+        .data.status == "completed_partial" and .data.guidanceOnlyFixerCount == 1 and
+        .data.actionCount == 2 and
         any(.data.fixerResults[];
             .operation == "quarantine_by_rename" and .outcome == "applied"))
 ' "$base/doctor-fix.json" >/dev/null

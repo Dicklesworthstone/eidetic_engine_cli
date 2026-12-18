@@ -21,20 +21,8 @@ test -f "$(doctor_fixture_marker_dir "$target")/$FM.json"
 # assertion doing exactly what its comment promised on the day doctor learned
 # to detect this.
 #
-# The oracle below was MEASURED on an RCH worker 2026-10-14 against a binary
-# that job built, not inferred from what doctor ought to do:
-#
-#   doctor            {"healthy":false,"posture":"blocked",
-#                      "actionable":[{"name":"workspace","errorCode":"EE-E101",
-#                      "severity":"error","repair":"Fix the TOML syntax in the
-#                      config file the error names, then re-run the command"}]}
-#   doctor --fix      {"status":"completed_ok","actionCount":1,
-#                      "fixerDispatchPending":false,"guidanceOnlyFixerCount":0,
-#                      "fixers":[{"operation":"quarantine_by_rename",
-#                                 "outcome":"applied"}]}
-#   after --fix       {"healthy":true,"posture":"ok","actionable":[]}
-#   artifact          .ee/config.toml is GONE afterwards (quarantined by
-#                     rename, never deleted)
+# The invalid config also blocks both database-dependent probes. The first
+# fix quarantines the file and records the unresolved database guidance.
 
 # Independent witness before the repair: a real command still fails on the
 # conflicted config, so the damage is real rather than merely marked.
@@ -60,7 +48,7 @@ jq -es '
 # The round trip: --fix, a healthy report, --undo, and a byte-identical
 # restoration of the DAMAGED baseline (doctor_fixture_corrupt wrote
 # before.sha256 after the damage, so undo must bring the damage back).
-doctor_fixture_assert "$FM" "P1" "state_files"
+doctor_fixture_assert "$FM" "P1" "state_files" "quarantine_by_rename"
 
 # The repair is a QUARANTINE, not a delete. RULE 1 and the doctor runtime
 # contract both require that doctor never removes a file, so assert the
@@ -68,8 +56,8 @@ doctor_fixture_assert "$FM" "P1" "state_files"
 jq -es '
     length == 1 and (.[0] |
         .schema == "ee.response.v2" and .success == true and
-        .data.status == "completed_ok" and .data.guidanceOnlyFixerCount == 0 and
-        (.data.actionCount | type == "number" and . >= 1) and
+        .data.status == "completed_partial" and .data.guidanceOnlyFixerCount == 1 and
+        .data.actionCount == 2 and
         any(.data.fixerResults[];
             .operation == "quarantine_by_rename" and .outcome == "applied"))
 ' "$base/doctor-fix.json" >/dev/null
