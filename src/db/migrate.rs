@@ -211,7 +211,20 @@ struct MigrationInventory {
     // Read under the same writer fence as the source digest. A database
     // predating the policy table differs from an intentionally empty set.
     policies: Option<Vec<StoredCurationTtlPolicy>>,
-    generations: BTreeMap<String, WorkspaceGeneration>,
+    revisions: BTreeMap<String, WorkspaceRevisions>,
+}
+
+struct WorkspaceRevisions {
+    generation: Option<WorkspaceGeneration>,
+    needs_supersession_backfill: bool,
+}
+
+impl MigrationInventory {
+    fn revisions_for(&self, id: &str) -> Result<&WorkspaceRevisions, DomainError> {
+        self.revisions
+            .get(id)
+            .ok_or_else(|| storage_error("Missing workspace revision inventory.".to_owned(), None))
+    }
 }
 
 // Indexes and anchors bind to the source revision, including the time of
@@ -277,21 +290,38 @@ fn verified_source_version(
     {
         return Err(invalid());
     }
-    for (since, table) in [
-        (super::V001_INIT_SCHEMA.version(), "agents"),
-        (super::V001_INIT_SCHEMA.version(), "memories"),
-        (super::V001_INIT_SCHEMA.version(), "memory_tags"),
-        (super::V001_INIT_SCHEMA.version(), "audit_log"),
-        (super::V021_CURATION_TTL_POLICY.version(), POLICY_TABLE),
-        (
-            super::V071_WORKSPACE_GENERATIONS.version(),
-            GENERATION_TABLE,
-        ),
-    ] {
-        if version >= since && !tables.contains(table) {
+    // The copy projects common columns across versions. A missing
+    // tombstoned_at would therefore turn a forgotten memory back into a
+    // live one without changing any count. Derive the expected shape from
+    // the compiled prefix, never from SQL in the database under inspection.
+    let reference = DbConnection::open_memory().map_err(|_| invalid())?;
+    reference.ensure_migration_table().map_err(|_| invalid())?;
+    for migration in expected {
+        reference
+            .apply_migration(migration, DETERMINISTIC_MIGRATION_APPLIED_AT)
+            .map_err(|_| invalid())?;
+    }
+    for table in source_user_tables(&reference)? {
+        if !tables.contains(&table) {
             return Err(storage_error(
                 format!("Source schema v{version} requires the missing table {table}."),
                 Some("Preserve the source and review backups before retrying.".to_owned()),
+            ));
+        }
+        let columns = table_columns(&reference, &table)?;
+        if copy_scope_for_table(&table, &columns, tables.contains("recorder_links"))
+            == CopyScope::Skip
+        {
+            continue;
+        }
+        let actual = table_columns(source, &table)?;
+        if columns.is_empty()
+            || actual.len() != columns.len()
+            || columns.iter().any(|column| !actual.contains(column))
+        {
+            return Err(storage_error(
+                format!("Source table {table} columns do not match schema v{version}."),
+                Some("Preserve the source and compare its schema with a backup.".to_owned()),
             ));
         }
     }
@@ -381,7 +411,7 @@ fn inventory_migration(
     // layout too, but always use freshly measured counts for the copy.
     let matches_layout = requested == Some(&plan);
     let mut policies = None;
-    let mut generations = BTreeMap::new();
+    let mut revisions = BTreeMap::new();
     if let Some(source) = source.as_ref() {
         if plan.source_database_hash.is_none() {
             return Err(storage_error(
@@ -393,11 +423,20 @@ fn inventory_migration(
         let version = verified_source_version(source, &tables)?;
         // Pre-V071 sources have no revision to preserve. For newer sources
         // require exactly one stamp per workspace before creating any files.
-        if tables.contains(GENERATION_TABLE) {
-            for workspace in &plan.workspaces {
-                let id = &workspace.workspace_id;
-                generations.insert(id.clone(), workspace_generation(source, id)?);
-            }
+        for workspace in &plan.workspaces {
+            let id = &workspace.workspace_id;
+            let generation = tables
+                .contains(GENERATION_TABLE)
+                .then(|| workspace_generation(source, id))
+                .transpose()?;
+            revisions.insert(
+                id.clone(),
+                WorkspaceRevisions {
+                    generation,
+                    needs_supersession_backfill: version
+                        < super::V125_SUPERSESSION_REDERIVE.version(),
+                },
+            );
         }
         verify_source_audit(source)?;
         if tables.contains(POLICY_TABLE) {
@@ -424,7 +463,7 @@ fn inventory_migration(
             return Ok(MigrationInventory {
                 plan,
                 policies,
-                generations,
+                revisions,
             });
         }
     } else {
@@ -446,13 +485,13 @@ fn inventory_migration(
         return Ok(MigrationInventory {
             plan,
             policies,
-            generations,
+            revisions,
         });
     }
     let mut inventory = MigrationInventory {
         plan,
         policies,
-        generations,
+        revisions,
     };
     for (index, blocker) in inspect_destinations(&inventory)?.blockers {
         let plan = &mut inventory.plan;
@@ -613,7 +652,7 @@ pub fn apply_shard_fanout_migration(
             &preserved_source,
             &source_tables,
             policies,
-            inventory.generations.get(&workspace.workspace_id),
+            inventory.revisions_for(&workspace.workspace_id)?,
             catalog,
         )?);
         catalog_rows_written += 1;
@@ -721,6 +760,7 @@ fn annotate_workspace_row_counts(
         "rule_source_memories",
         "rule_tags",
         "sessions",
+        "session_exclusions",
         "evidence_spans",
         "pack_records",
         "pack_items",
@@ -989,7 +1029,7 @@ fn inspect_destinations(
                     &target,
                     workspace,
                     inventory.policies.as_deref(),
-                    inventory.generations.get(&workspace.workspace_id),
+                    inventory.revisions_for(&workspace.workspace_id)?,
                 )?;
                 let unchanged = counts.into_keys().map(|table| (table, 0)).collect();
                 inspection
@@ -1018,7 +1058,7 @@ fn copy_workspace_to_shard(
     preserved_source: &ShardFanoutPreservedSourceReport,
     source_tables: &BTreeSet<String>,
     policies: Option<&[StoredCurationTtlPolicy]>,
-    generation: Option<&WorkspaceGeneration>,
+    revisions: &WorkspaceRevisions,
     catalog: &DbConnection,
 ) -> Result<ShardFanoutMigrationWorkspaceOutcome, DomainError> {
     let shard_path = workspace.shard_path.as_ref().ok_or_else(|| {
@@ -1110,6 +1150,11 @@ fn copy_workspace_to_shard(
                 &target_tables,
             )?;
         }
+        // The schema migrations ran on an empty shard. V125 must see the
+        // actual chains to distinguish a superseded row from an author expiry.
+        if revisions.needs_supersession_backfill {
+            target.execute_raw(super::V125_SUPERSESSION_REDERIVE.sql())?;
+        }
         copy_rechained_audit_log_for_workspace(
             &target,
             plan,
@@ -1121,7 +1166,7 @@ fn copy_workspace_to_shard(
         // Workspace creation seeds this row. Child insert triggers then
         // increment it, so the generic INSERT OR IGNORE loses the source
         // counter. Restore the exact revision after the last source write.
-        if let Some(stamp) = generation {
+        if let Some(stamp) = &revisions.generation {
             target.execute(
                 "UPDATE workspace_generations SET generation = ?1, updated_at = ?2 WHERE workspace_id = ?3",
                 &[
@@ -1133,7 +1178,7 @@ fn copy_workspace_to_shard(
         }
         let after_counts = counts()?;
         verify_workspace_counts(workspace, &after_counts).map_err(ShardCopyError::Verification)?;
-        verify_shard_inventory(&target, workspace, policies, generation)
+        verify_shard_inventory(&target, workspace, policies, revisions)
             .map_err(ShardCopyError::Verification)?;
         diff_counts(&before_counts, &after_counts).map_err(ShardCopyError::Verification)
     });
@@ -1910,7 +1955,7 @@ fn verify_shard_inventory(
     target: &DbConnection,
     workspace: &ShardFanoutMigrationWorkspacePlan,
     policies: Option<&[StoredCurationTtlPolicy]>,
-    generation: Option<&WorkspaceGeneration>,
+    revisions: &WorkspaceRevisions,
 ) -> Result<(), DomainError> {
     let id = &workspace.workspace_id;
     let workspaces = target
@@ -1924,13 +1969,40 @@ fn verify_shard_inventory(
         ));
     }
     check_migration_references(target, "shard")?;
-    if let Some(expected) = generation
+    if let Some(expected) = &revisions.generation
         && &workspace_generation(target, id)? != expected
     {
         return Err(storage_error(
             "Shard workspace generation does not match the source.".to_owned(),
             Some("Preserve both copies and retry in an empty destination.".to_owned()),
         ));
+    }
+    // A receipt from an older copier can match the file hash and every
+    // count even if an obsolete revision is still marked as a live head.
+    if revisions.needs_supersession_backfill {
+        let invalid = || {
+            storage_error(
+                "Cannot verify legacy memory supersession in the shard.".to_owned(),
+                Some("Preserve both copies and retry in an empty destination.".to_owned()),
+            )
+        };
+        let missed = target
+            .query(
+                "SELECT 1 FROM memories AS prior
+                 WHERE prior.superseded_at IS NULL AND prior.valid_to IS NOT NULL
+                   AND EXISTS (SELECT 1 FROM memories AS newer
+                               WHERE newer.workspace_id = prior.workspace_id
+                                 AND newer.logical_id = prior.logical_id
+                                 AND (julianday(newer.created_at) > julianday(prior.created_at)
+                                      OR (julianday(newer.created_at) = julianday(prior.created_at)
+                                          AND newer.id > prior.id)))
+                 LIMIT 1",
+                &[],
+            )
+            .map_err(|_| invalid())?;
+        if !missed.is_empty() {
+            return Err(invalid());
+        }
     }
     if let Some(expected) = policies {
         let actual = target.list_curation_ttl_policies().map_err(|error| {
@@ -3170,6 +3242,10 @@ mod tests {
             .list_curation_ttl_policies()
             .map_err(|error| error.to_string())?;
         let generation = workspace_generation(&preserved, WSP_A).map_err(|e| e.to_string())?;
+        let revisions = WorkspaceRevisions {
+            generation: Some(generation),
+            needs_supersession_backfill: false,
+        };
         drop(preserved);
         let catalog = DbConnection::open_memory().map_err(|error| error.to_string())?;
         ensure_catalog_schema(&catalog).map_err(|error| error.to_string())?;
@@ -3179,7 +3255,7 @@ mod tests {
             &image,
             &tables,
             Some(&policies),
-            Some(&generation),
+            &revisions,
             &catalog,
         )
         .map_err(|error| error.to_string())?;
@@ -3190,8 +3266,8 @@ mod tests {
         .map_err(|error| error.to_string())?;
         assert_eq!(scalar_count(&target, &later)?, 0);
         assert_eq!(
-            workspace_generation(&target, WSP_A).map_err(|e| e.to_string())?,
-            generation
+            Some(workspace_generation(&target, WSP_A).map_err(|e| e.to_string())?),
+            revisions.generation
         );
         let verification = crate::core::audit::verify_sharded_audit(
             &crate::core::audit::ShardedAuditVerifyOptions {
@@ -3334,13 +3410,32 @@ mod tests {
 
     #[test]
     fn fanout_refuses_missing_tables_before_copy() -> Result<(), Box<dyn std::error::Error>> {
-        for table in [GENERATION_TABLE, POLICY_TABLE, "audit_log"] {
+        for table in [
+            GENERATION_TABLE,
+            POLICY_TABLE,
+            "audit_log",
+            "session_exclusions",
+        ] {
             assert_source_refused(
                 &format!("ALTER TABLE {table} RENAME TO unavailable_table"),
                 &format!("requires the missing table {table}"),
             )?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn fanout_refuses_to_discard_memory_and_exclusion_columns()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_source_refused(
+            "UPDATE memories SET tombstoned_at = '2026-01-02T00:00:00Z';
+             ALTER TABLE memories RENAME COLUMN tombstoned_at TO archived_date",
+            "Source table memories columns do not match",
+        )?;
+        assert_source_refused(
+            "ALTER TABLE session_exclusions RENAME COLUMN status TO former_status",
+            "Source table session_exclusions columns do not match",
+        )
     }
 
     #[test]
@@ -3356,7 +3451,7 @@ mod tests {
     }
 
     #[test]
-    fn fanout_accepts_a_source_before_workspace_generations()
+    fn fanout_preserves_legacy_revisions_before_workspace_generations()
     -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
@@ -3373,6 +3468,15 @@ mod tests {
             "INSERT INTO workspaces (id, path, created_at, updated_at) VALUES \
              ('{WSP_A}', '/tmp/workspace-a', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
         ))?;
+        // Same second, mixed spellings. Lexical order puts the old row last.
+        source.execute_raw(&format!(
+            "INSERT INTO memories (id, workspace_id, logical_id, level, kind, content,
+             confidence, utility, importance, created_at, updated_at, valid_to) VALUES
+             ('{MEM_A}', '{WSP_A}', '{MEM_A}', 'semantic', 'fact', 'first', 1, 1, 1,
+              '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00.500Z'),
+             ('{MEM_B}', '{WSP_A}', '{MEM_A}', 'semantic', 'fact', 'second', 1, 1, 1,
+              '2026-01-01T00:00:00.500Z', '2026-01-01T00:00:00.500Z', '2099-01-01T00:00:00Z')"
+        ))?;
         source.wal_checkpoint(WalCheckpointMode::Truncate)?;
         drop(source);
 
@@ -3382,10 +3486,45 @@ mod tests {
         assert!(plan.blockers.is_empty());
         let inventory = inventory_migration(path.clone(), Some(shards.clone()), Some(&plan))?;
         assert_eq!(inventory.plan.workspaces.len(), 1);
-        assert!(inventory.generations.is_empty());
+        let revisions = inventory.revisions_for(WSP_A)?;
+        assert!(revisions.generation.is_none());
+        assert!(revisions.needs_supersession_backfill);
         assert_eq!(blake3_file_hash(&path)?, before);
         assert!(!plan.preserved_source_database_path.exists());
         assert!(!shards.exists());
+
+        let workspace = &plan.workspaces[0];
+        let shard_path = workspace.shard_path.as_ref().ok_or("missing shard")?;
+        for outcome in [
+            ShardFanoutMigrationOutcome::Applied,
+            ShardFanoutMigrationOutcome::AlreadyApplied,
+        ] {
+            assert_eq!(apply_shard_fanout_migration(&plan)?.outcome, outcome);
+            assert_eq!(blake3_file_hash(&path)?, before);
+            let shard = DbConnection::open_file_read_only(shard_path)?;
+            assert_eq!(
+                shard.get_memory_superseded_at(MEM_A)?.as_deref(),
+                Some("2026-01-01T00:00:00.500Z")
+            );
+            assert_eq!(
+                shard.filter_current_memory_ids(&[MEM_A.to_owned(), MEM_B.to_owned()])?,
+                BTreeSet::from([MEM_B.to_owned()])
+            );
+            assert_eq!(
+                scalar_count(
+                    &shard,
+                    "SELECT COUNT(*) FROM memories WHERE valid_to = '2099-01-01T00:00:00Z'"
+                )?,
+                1
+            );
+        }
+        let writable = root.join("old-copy.db");
+        fs::copy(shard_path, &writable)?;
+        let stale = DbConnection::open_file(&writable)?;
+        stale.execute_raw("UPDATE memories SET superseded_at = NULL")?;
+        let error = verify_shard_inventory(&stale, workspace, None, revisions)
+            .expect_err("a previously copied live predecessor cannot be reused");
+        assert!(error.to_string().contains("legacy memory supersession"));
         Ok(())
     }
 
@@ -3398,6 +3537,13 @@ mod tests {
         let source = DbConnection::open_file(&path)?;
         apply_schema_migrations_deterministically(&source)?;
         seed_two_workspace_source(&source)?;
+        let excluded = "sess_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+        source.execute_raw(&format!(
+            "INSERT INTO session_exclusions (workspace_id, session_id, source_identity_hash,
+             reason, excluded_at, excluded_audit_id, updated_at) VALUES
+             ('{WSP_A}', '{excluded}', '{HASH_A}', 'private', '2026-01-01T00:00:00Z',
+              'audit_aaaaaaaaaaaaaaaaaaaaaaaaaa', '2026-01-01T00:00:00Z')"
+        ))?;
         let original = workspace_generation(&source, WSP_A)?;
         for day in [2, 3] {
             source.execute_raw(&format!(
@@ -3433,6 +3579,14 @@ mod tests {
                 let id = workspace.workspace_id.as_str();
                 let expected = if id == WSP_A { &a } else { &b };
                 assert_eq!(&workspace_generation(&shard, id)?, expected);
+                assert_eq!(
+                    shard.is_cass_session_excluded(id, excluded, None)?,
+                    id == WSP_A
+                );
+                assert_eq!(
+                    scalar_count(&shard, "SELECT COUNT(*) FROM session_exclusions")?,
+                    i64::from(id == WSP_A)
+                );
             }
         }
 
@@ -3454,7 +3608,11 @@ mod tests {
             workspace_generation(&shard, WSP_A)?.generation,
             a.generation + 1
         );
-        let error = verify_shard_inventory(&shard, workspace, None, Some(&a))
+        let revisions = WorkspaceRevisions {
+            generation: Some(a),
+            needs_supersession_backfill: false,
+        };
+        let error = verify_shard_inventory(&shard, workspace, None, &revisions)
             .expect_err("same row counts cannot prove the revision matches");
         assert!(error.to_string().contains("Shard workspace generation"));
         Ok(())
@@ -3768,7 +3926,11 @@ mod tests {
             .first_mut()
             .ok_or("missing test curation policy")?;
         changed.auto_promote_enabled = !changed.auto_promote_enabled;
-        let error = verify_shard_inventory(&shard_a, workspace_a, Some(&different), None)
+        let revisions = WorkspaceRevisions {
+            generation: None,
+            needs_supersession_backfill: false,
+        };
+        let error = verify_shard_inventory(&shard_a, workspace_a, Some(&different), &revisions)
             .expect_err("an old copy with the same policy count must fail verification");
         assert!(error.to_string().contains("curation policies"));
         drop(shard_a);
@@ -3929,7 +4091,10 @@ mod tests {
             &image,
             &tables,
             Some(&policies),
-            Some(&generation),
+            &WorkspaceRevisions {
+                generation: Some(generation),
+                needs_supersession_backfill: false,
+            },
             &catalog,
         )
         .expect_err("copy must verify the actual row count before committing");
