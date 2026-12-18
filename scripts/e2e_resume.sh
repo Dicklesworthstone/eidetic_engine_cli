@@ -4,7 +4,7 @@
 # superseded stale note) against the real binary. No mocks.
 #
 # Environment:
-#   EE_BIN / EE_BINARY  Path to the ee binary (default: `ee` on PATH)
+#   EE_BIN / EE_BINARY  Path to the ee binary (default: resolved debug binary)
 #   EE_E2E_TMPDIR       Temp base (default /private/tmp)
 #   EE_EMBED_DOWNLOAD   Model download policy (default: off for deterministic E2E)
 #   EE_RESUME_E2E_SCOPE functional skips the expensive shared 10k resume/orient
@@ -47,6 +47,9 @@ fi
 if [[ -z "${REAL_EE}" || ! -x "${REAL_EE}" ]]; then
     echo "ee binary missing (set EE_BIN)" >&2
     exit 3
+fi
+if [[ "${REAL_EE}" != /* ]]; then
+    REAL_EE="$PWD/$REAL_EE"
 fi
 # Resolving a path is not enough: a resolved binary can be stale, or foreign to
 # this host (an RCH run can leave a Linux ELF in a shared target dir, which
@@ -107,6 +110,21 @@ run_ee() {
     LAST_EXIT=$?
     LAST_STDOUT="${out}"
     return 0
+}
+
+# Parse a suggestion only after it matches the fixture's expected text.
+# Keep the verified executable even after cd or when it has a custom name.
+run_resume_suggestion() {
+    python3 -BI - "$REAL_EE" "$1" <<'PY'
+import os
+import shlex
+import sys
+
+argv = shlex.split(sys.argv[2], comments=True)
+if not argv or argv[0] != "ee":
+    raise SystemExit("expected an ee command")
+os.execv(sys.argv[1], [sys.argv[1], *argv[1:]])
+PY
 }
 
 hash_file() {
@@ -451,31 +469,36 @@ else
 fi
 
 EXPECTED_NEXT_COMMANDS='["ee decide list --json  # open decisions incl. revisit conditions","ee orient \"<current task>\" --json  # task-conditioned pack once you know the task","ee conflict list --json  # anything contradictory left behind"]'
-if [[ "$(jq -c '.data.report.nextCommands' "${R}" 2>/dev/null)" == "${EXPECTED_NEXT_COMMANDS}" ]]; then
+NEXT_COMMANDS_EXIT=1
+if [[ "$MAIN_RESUME_EXIT" -eq 0 ]] && NEXT_COMMANDS="$(jq -ers --argjson expected "$EXPECTED_NEXT_COMMANDS" '
+    select(length == 1) | .[0]
+    | select(.schema == "ee.response.v2" and .success == true and (has("error") | not)
+        and .data.report.schema == "ee.resume.v1" and .data.report.nextCommands == $expected)
+    | .data.report.nextCommands[]
+' "$R" 2>/dev/null)"; then
     event canonical_next_commands_preserved pass
+    while IFS= read -r command; do
+        STEP=$((STEP + 1))
+        COMMAND_STDOUT="${LOG_DIR}/step${STEP}.stdout"
+        COMMAND_STDERR="${LOG_DIR}/step${STEP}.stderr"
+        (cd "${WS}" && run_resume_suggestion "$command") \
+            >"${COMMAND_STDOUT}" 2>"${COMMAND_STDERR}"
+        COMMAND_EXIT=$?
+        if [[ "${COMMAND_EXIT}" -ne 0 ]]; then
+            NEXT_COMMANDS_EXIT="${COMMAND_EXIT}"
+            break
+        fi
+        if ! jq -es 'length == 1 and (.[0] | .schema == "ee.response.v2"
+            and .success == true and (has("error") | not))' "${COMMAND_STDOUT}" >/dev/null 2>&1; then
+            NEXT_COMMANDS_EXIT=2
+            break
+        fi
+        NEXT_COMMANDS_EXIT=0
+    done <<< "$NEXT_COMMANDS"
 else
-    event canonical_next_commands_preserved fail \
-        "$(jq -c '.data.report.nextCommands' "${R}" 2>/dev/null)"
+    event canonical_next_commands_preserved fail "missing or unexpected resume suggestions"
 fi
 
-NEXT_COMMANDS_EXIT=0
-while IFS= read -r command; do
-    STEP=$((STEP + 1))
-    COMMAND_STDOUT="${LOG_DIR}/step${STEP}.stdout"
-    COMMAND_STDERR="${LOG_DIR}/step${STEP}.stderr"
-    (cd "${WS}" && PATH="$(dirname "${REAL_EE}"):${PATH}" bash -c "${command}") \
-        >"${COMMAND_STDOUT}" 2>"${COMMAND_STDERR}"
-    COMMAND_EXIT=$?
-    if [[ "${COMMAND_EXIT}" -ne 0 ]]; then
-        NEXT_COMMANDS_EXIT="${COMMAND_EXIT}"
-        break
-    fi
-    if ! jq -e '.schema == "ee.response.v2" and .success == true' \
-        "${COMMAND_STDOUT}" >/dev/null 2>&1; then
-        NEXT_COMMANDS_EXIT=2
-        break
-    fi
-done < <(jq -r '.data.report.nextCommands[]' "${R}")
 if [[ "${NEXT_COMMANDS_EXIT}" -eq 0 ]]; then
     event canonical_next_commands_execute pass
 else
@@ -662,7 +685,7 @@ fi
 
 # --- genuinely cold workspace: discovery + executable database retarget ---
 COLD_WS="${ROOT}/cold start"
-NEARBY_WS="${COLD_WS}/nearby campaign root"
+NEARBY_WS="${COLD_WS}/nearby's campaign root"
 export XDG_DATA_HOME="${ROOT}/xdg-cold"
 mkdir -p "${XDG_DATA_HOME}"
 mkdir -p "${COLD_WS}" "${NEARBY_WS}"
@@ -737,40 +760,37 @@ run_ee resume --workspace "${COLD_WS}" --json
 COLD_JSON="${LAST_STDOUT}"
 cp "${COLD_JSON}" "${LOG_DIR}/resume-cold-report.json"
 COLD_JSON_HASH_AFTER="$(store_fingerprint "${COLD_DATABASE}")"
-BEST_ROOT="$(jq -r '.data.report.nearbyStores.stores[0].workspaceRoot // empty' \
-    "${COLD_JSON}" 2>/dev/null)"
-BEST_STORE="$(jq -r '.data.report.nearbyStores.stores[0].storeDir // empty' \
-    "${COLD_JSON}" 2>/dev/null)"
-BEST_DOCS="$(jq -r '.data.report.nearbyStores.stores[0].documents // 0' \
-    "${COLD_JSON}" 2>/dev/null)"
-BEST_LAST_WRITE="$(jq -r '.data.report.nearbyStores.stores[0].lastWrite // empty' \
-    "${COLD_JSON}" 2>/dev/null)"
-BEST_SCAN_OUTCOME="$(jq -r '.data.report.nearbyStores.outcome // empty' \
-    "${COLD_JSON}" 2>/dev/null)"
-FIRST_COMMAND="$(jq -r '.data.report.nextCommands[0] // empty' "${COLD_JSON}" 2>/dev/null)"
-EXPECTED_COMMAND="ee resume --workspace '${NEARBY_WS}' --database '${CAMPAIGN_DATABASE}' --json"
-if [[ "${LAST_EXIT}" -eq 0 && "${BEST_ROOT}" == "${NEARBY_WS}" \
-    && "${BEST_STORE}" == "${CAMPAIGN_STORE}" && "${BEST_DOCS}" -gt 0 \
-    && -n "${BEST_LAST_WRITE}" && "${BEST_SCAN_OUTCOME}" == "complete" \
-    && "${FIRST_COMMAND}" == "${EXPECTED_COMMAND}" ]]; then
+QUOTED_APOSTROPHE="'\\''"
+EXPECTED_COMMAND="ee resume --workspace '${NEARBY_WS//\'/$QUOTED_APOSTROPHE}' --database '${CAMPAIGN_DATABASE//\'/$QUOTED_APOSTROPHE}' --json"
+EMITTED_COMMAND_VALID=0
+if [[ "${LAST_EXIT}" -eq 0 ]] && jq -es --arg expected "$EXPECTED_COMMAND" \
+    --arg workspace "$NEARBY_WS" --arg store "$CAMPAIGN_STORE" '
+        length == 1 and (.[0] | .schema == "ee.response.v2" and .success == true
+            and (has("error") | not) and .data.report.schema == "ee.resume.v1"
+            and .data.report.nearbyStores.outcome == "complete"
+            and (.data.report.nearbyStores.stores[0] |
+                .workspaceRoot == $workspace and .storeDir == $store
+                and (.documents | type == "number" and . > 0)
+                and (.lastWrite | type == "string" and length > 0))
+            and .data.report.nextCommands[0] == $expected)
+    ' "$COLD_JSON" >/dev/null 2>&1; then
+    EMITTED_COMMAND_VALID=1
     event nearby_store_prepends_quoted_database_resume pass
 else
     event nearby_store_prepends_quoted_database_resume fail \
-        "exit=${LAST_EXIT}; root=${BEST_ROOT}; store=${BEST_STORE}; docs=${BEST_DOCS}; lastWrite=${BEST_LAST_WRITE}; outcome=${BEST_SCAN_OUTCOME}; command=${FIRST_COMMAND}"
+        "exit=${LAST_EXIT}; check nearby store and suggested command in resume-cold-report.json"
 fi
-if [[ "${BEST_SCAN_OUTCOME}" == "complete" ]] \
-    && ! jq -e '.data.report.nearbyStores | has("truncated")' \
-        "${COLD_JSON}" >/dev/null 2>&1; then
+if jq -es 'length == 1 and (.[0].data.report.nearbyStores |
+    .outcome == "complete" and (has("truncated") | not))' "${COLD_JSON}" >/dev/null 2>&1; then
     event nearby_store_exact_complete_outcome_surfaced pass
 else
     event nearby_store_exact_complete_outcome_surfaced fail \
-        "outcome=${BEST_SCAN_OUTCOME}; $(jq -c '.data.report.nearbyStores' "${COLD_JSON}" 2>/dev/null)"
+        "expected complete nearby store scan in resume-cold-report.json"
 fi
 if [[ "${LAST_EXIT}" -eq 0 \
-    && "$(jq -r '.data.report.schema // empty' "${COLD_JSON}" 2>/dev/null)" == "ee.resume.v1" \
-    && "$(jq -r '.data.report.episodicTotal // -1' "${COLD_JSON}" 2>/dev/null)" -eq 0 \
     && "${COLD_JSON_HASH_BEFORE}" == "${COLD_JSON_HASH_AFTER}" \
-    && ! -e "${COLD_WS}/.ee" ]]; then
+    && ! -e "${COLD_WS}/.ee" ]] && jq -es 'length == 1 and (.[0].data.report |
+        .schema == "ee.resume.v1" and .episodicTotal == 0)' "${COLD_JSON}" >/dev/null 2>&1; then
     event missing_db_returns_empty_resume_without_initializing pass
 else
     event missing_db_returns_empty_resume_without_initializing fail \
@@ -795,24 +815,28 @@ fi
 STEP=$((STEP + 1))
 EMITTED_STDOUT="${LOG_DIR}/step${STEP}.stdout"
 EMITTED_STDERR="${LOG_DIR}/step${STEP}.stderr"
-PATH="$(dirname "${REAL_EE}"):${PATH}" bash -c "${FIRST_COMMAND}" \
-    >"${EMITTED_STDOUT}" 2>"${EMITTED_STDERR}"
-EMITTED_EXIT=$?
+EMITTED_EXIT=1
+if [[ "$EMITTED_COMMAND_VALID" -eq 1 ]]; then
+    run_resume_suggestion "$EXPECTED_COMMAND" >"${EMITTED_STDOUT}" 2>"${EMITTED_STDERR}"
+    EMITTED_EXIT=$?
+fi
 if [[ "${EMITTED_EXIT}" -eq 0 ]] \
-    && jq -e '.data.report.episodicTotal >= 1
+    && jq -es 'length == 1 and (.[0] | .schema == "ee.response.v2" and
+        .success == true and (has("error") | not) and .data.report.schema == "ee.resume.v1"
+        and (.data.report.episodicTotal | type == "number" and . >= 1)
         and ([.data.report.sessions[]?.items[]?.content
-              | select(contains("Nearby campaign evidence survives"))] | length) >= 1' \
+              | select(contains("Nearby campaign evidence survives"))] | length) >= 1)' \
         "${EMITTED_STDOUT}" >/dev/null 2>&1; then
     event emitted_database_resume_executes_campaign_evidence pass
 else
     event emitted_database_resume_executes_campaign_evidence fail \
-        "exit=${EMITTED_EXIT}; command=${FIRST_COMMAND}; $(head -c 400 "${EMITTED_STDOUT}")"
+        "exit=${EMITTED_EXIT}; validated=${EMITTED_COMMAND_VALID}"
 fi
 if [[ ! -e "${COLD_WS}/.ee" ]]; then
     event emitted_resume_leaves_cold_root_uninitialized pass
 else
     event emitted_resume_leaves_cold_root_uninitialized fail \
-        "unexpected ${COLD_WS}/.ee after executing ${FIRST_COMMAND}"
+        "unexpected ${COLD_WS}/.ee after resume replay"
 fi
 
 # --- isolated staleness proofs: preserve the literal main corpus counts -----
