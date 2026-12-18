@@ -148,11 +148,13 @@ run_ee_json_with_env() {
     local label="$1"
     shift
     local -a env_args=()
+    local -a env_display=()
     if [ "${1:-}" = "--" ]; then
         shift
     fi
     while [ "$#" -gt 0 ] && [[ "$1" == *=* ]]; do
         env_args+=("$1")
+        env_display+=("${1%%=*}=<redacted>")
         shift
     done
     local stdout_file="${STDOUT_DIR}/${label}.json"
@@ -160,19 +162,26 @@ run_ee_json_with_env() {
     local rc=0
     local command_display
     # Bash 3.2 treats an empty array as unset under nounset.
-    command_display="$(quote_command ${env_args[@]+"${env_args[@]}"} "${EE_BIN}" "$@")"
+    command_display="$(quote_command ${env_display[@]+"${env_display[@]}"} "${EE_BIN}" "$@")"
     emit_note "command_start_${label}" "${command_display}"
     env ${env_args[@]+"${env_args[@]}"} "${EE_BIN}" "$@" >"${stdout_file}" 2>"${stderr_file}" || rc=$?
     local schema_status="failed"
-    local diagnosis="none"
-    if jq -e 'type == "object" and (.schema? | type == "string")' "${stdout_file}" >/dev/null 2>&1; then
+    local diagnosis="none" status="pass" failure_label=""
+    # jq -e alone uses the last result and accepts an error followed by success.
+    if jq -se 'length == 1 and (.[0] | .schema == "ee.response.v2" and .success == true)' "${stdout_file}" >/dev/null 2>&1; then
         schema_status="passed"
-    elif [ "${rc}" -eq 0 ]; then
-        diagnosis="stdout was not a JSON envelope"
     fi
-    emit_event "command_end" "${label}" "$([ "${rc}" -eq 0 ] && printf pass || printf fail)" "${diagnosis}" "${stdout_file}" "${stderr_file}" "${schema_status}" "passed"
     if [ "${rc}" -ne 0 ]; then
-        emit_assert_result "${label}_exit_zero" "fail" "command exited ${rc}" "${stdout_file}" "${stderr_file}" "${schema_status}"
+        diagnosis="command exited ${rc}"
+        failure_label="${label}_exit_zero"
+    elif [ "${schema_status}" != "passed" ]; then
+        diagnosis="expected one successful ee.response.v2 envelope"
+        failure_label="${label}_response"
+    fi
+    if [ -n "$failure_label" ]; then status="fail"; fi
+    emit_event "command_end" "${label}" "${status}" "${diagnosis}" "${stdout_file}" "${stderr_file}" "${schema_status}" "passed"
+    if [ "${status}" = "fail" ]; then
+        emit_assert_result "${failure_label}" "fail" "${diagnosis}" "${stdout_file}" "${stderr_file}" "${schema_status}"
     fi
     LAST_STDOUT="${stdout_file}"
 }
@@ -265,6 +274,19 @@ emit_note "init_workspace" "initializing retained workspace"
 run_ee_json "00_init" --workspace "${WORKSPACE}" --json init
 INIT_JSON="${LAST_STDOUT}"
 assert_jq_file "init_response_envelope" "${INIT_JSON}" '.schema == "ee.response.v2" and .success == true'
+if [ "${FAILURES}" -ne 0 ]; then
+    exit 1
+fi
+# Compare the actual objects so /tmp and /private/tmp aliases work on macOS.
+if [[ -f "$WORKSPACE/.ee/ee.db" && -d "$WORKSPACE/.ee/index" \
+    && "$(jq -er '.data.databasePath' "$INIT_JSON")" -ef "$WORKSPACE/.ee/ee.db" \
+    && "$(jq -er '.data.indexDir' "$INIT_JSON")" -ef "$WORKSPACE/.ee/index" ]]; then
+    emit_assert_ok "init_uses_scratch_store" "$INIT_JSON" "" "passed"
+else
+    emit_assert_result "init_uses_scratch_store" "fail" \
+        "init did not select the scratch database and index" "$INIT_JSON" "" "passed"
+    exit 1
+fi
 
 emit_note "doctor_default_green" "running compact default doctor JSON on initialized workspace"
 run_ee_json "01_doctor_default" --workspace "${WORKSPACE}" --json doctor
@@ -311,24 +333,13 @@ assert_jq_file "host_profile_response_envelope" "${HOST_PROFILE_JSON}" '.schema 
 assert_jq_file "host_profile_raw_probe_shape" "${HOST_PROFILE_JSON}" '.data.schema == "ee.host_profile.v1" and .data.sideEffectFree == true and (.data.redaction | test("paths_presence_only_env")) and (.data.paths | type) == "array" and (.data.topology.rch.status | type) == "string"'
 
 emit_note "cass_limited_advisory_probe" "forcing invalid EE_CASS_BINARY to simulate limited optional CASS capability"
-# What actually produces `cass_limited` here is the FILE NAME, not the file's
-# contents or mode. `validate_import_binary` (src/cass/client.rs:241-259)
-# rejects any EE_CASS_BINARY whose `file_name()` is not `cass`
-# (DEFAULT_BINARY, :38) -- and it is a pure path + metadata check, so doctor
-# NEVER spawns this binary (probe_cass_capability -> discover_import_binary ->
-# validate_import_binary; no Command::new on that path).
-#
-# Two consequences worth stating, because the heredoc and chmod below imply
-# otherwise: this fixture is not exercising "a cass that runs but is useless",
-# and its executability cannot change the outcome. There is also no
-# real-binary fallthrough to worry about here -- an absolute EE_CASS_BINARY
-# override is honoured and then rejected by name, so a non-executable stub
-# yields the same advisory for the same reason, not a wrong one.
+# validate_import_binary rejects the basename before checking metadata.
+# Keep the fixture executable so the wrong name is the only intended fault.
 BAD_CASS="${TOOL_DIR}/not-cass"
 printf '#!/usr/bin/env bash\nexit 0\n' >"${BAD_CASS}"
 if ! chmod +x "${BAD_CASS}"; then
     emit_assert_result "bad_cass_stub_executable" "fail" \
-        "chmod failed for ${BAD_CASS}; a non-executable file can yield the same cass_limited advisory for the wrong reason" \
+        "could not prepare the executable CASS fixture with an invalid name" \
         "" "" "not_applicable"
     exit 1
 fi
@@ -336,7 +347,7 @@ run_ee_json_with_env "04_doctor_full_cass_limited" -- "EE_CASS_BINARY=${BAD_CASS
 CASS_LIMITED_JSON="${LAST_STDOUT}"
 assert_jq_file "cass_limited_topline_green" "${CASS_LIMITED_JSON}" '.data.healthy == true and (.data.posture == "ok" or .data.posture == "ready")'
 assert_jq_file "cass_limited_is_advisory_ok" "${CASS_LIMITED_JSON}" 'any(.data.checks[]?; .name == "cass" and .tier == "advisory" and .severity == "ok" and ((.message // "") | contains("cass_limited")) and ((.repair // "") | contains("cass health")))'
-assert_jq_file "cass_limited_not_actionable_default" "${CASS_LIMITED_JSON}" 'all(.data.checks[]?; (.tier == "advisory" and .name == "cass") or .name != "cass")'
+assert_jq_file "cass_limited_only_advisory_full" "${CASS_LIMITED_JSON}" 'all(.data.checks[] | select(.name == "cass"); .tier == "advisory")'
 emit_metric "cass_limited_summary" "$(json_or_null "${CASS_LIMITED_JSON}" '{posture:.data.posture,healthy:.data.healthy,cassCheck:(.data.checks[] | select(.name=="cass"))}')"
 
 emit_note "rch_blocked_advisory_probe" "shadowing rch with deterministic pressure-blocked worker JSON"
@@ -354,6 +365,9 @@ DEFAULT_ADVISORY_JSON="${LAST_STDOUT}"
 assert_jq_file "default_advisory_probe_topline_green" "${DEFAULT_ADVISORY_JSON}" '.data.healthy == true and (.data.posture == "ok" or .data.posture == "ready")'
 assert_jq_file "default_advisory_probe_no_firehose" "${DEFAULT_ADVISORY_JSON}" '.fields == "doctor_concise" and (.data | has("checks") | not) and (.data | has("rchWorkerPressure") | not) and (.data | has("hostCalibration") | not)'
 assert_jq_file "default_advisory_probe_has_nonzero_summary" "${DEFAULT_ADVISORY_JSON}" '(.data.advisorySummary.total | type) == "number" and (.data.advisorySummary.total > 0)'
+assert_jq_file "cass_limited_not_actionable_default" "${DEFAULT_ADVISORY_JSON}" \
+    '.data.actionable == [] and (.data.coreChecks | type == "array" and length > 0) and
+     all(.data.coreChecks[]; .tier == "core" and .severity == "ok" and .name != "cass" and .name != "rch_worker_pressure")'
 
 jq -s -e 'length > 0 and all(.[]; .schema == "ee.test_event.v1" and (.test_id == "doctor_health_e2e") and (.kind | type == "string") and (.fields | type == "object"))' "${EVENT_LOG}" >/dev/null 2>&1
 EVENT_LOG_RC=$?
