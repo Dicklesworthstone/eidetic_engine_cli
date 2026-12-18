@@ -1,21 +1,29 @@
 # Per-Workspace Shard Fan-Out
 
-This document is the architecture contract for `bd-f6jfs`: replacing global
-file-backed write serialization with per-workspace FrankenSQLite shards while
-preserving deterministic retrieval, audit provenance, and no-delete recovery.
+**The workspace database remains authoritative after migration.** The CLI
+can [preview or create isolated copies](#migration). Ordinary commands keep
+using the original database, including after a verified copy. Setting
+`EE_SHARD_FANOUT_ENABLED=1` requests inspection. No setting in this version
+switches live traffic to the copies.
 
-The controlling ADR is [ADR 0040](../adr/0040-per-workspace-shard-fanout.md).
+**Version 0.20.1 can report an enabled shard when it sees both files.**
+Even then, `ee remember` writes to the original database alone.
+That release can also rewind the workspace generation
+when copying edited memories. Preserve the original even when the older
+diagnostic reports success. The checks described below apply to this source tree.
+
+The proposed [ADR 0040](../adr/0040-per-workspace-shard-fanout.md) describes
+the routing design for `bd-f6jfs`. The read, write, rollback and backup
+requirements below apply to a future cutover.
 
 ## Current Anchors
 
-- `src/db/mod.rs` defines per-database write-owner gates through
-  `FILE_WRITE_OWNER_GATES` near the top of the storage module.
-- `src/db/mod.rs` acquires that gate in `lock_file_write_owner_gate` around
-  lines 308-340.
-- `src/db/mod.rs` reaches the gate from `DbConnection::open_once` for
-  read-write file databases around lines 507-515.
-- `src/db/mod.rs` keeps manual transaction warnings around lines 586-615;
-  downstream code must preserve safe transactional write helpers.
+- `src/db/mod.rs` defines `FILE_WRITE_OWNER_GATES`. Writable file opens in
+  `DbConnection::open_once` use `lock_file_write_owner_gate`.
+- `src/db/migrate.rs` inventories the source under a writer fence, copies
+  from the preserved image and verifies each shard before recording a receipt.
+- `src/db/shard.rs::resolve_shard_fanout_status` determines the inspection
+  posture used by status, doctor, the storage router and backup.
 - `src/core/workspace.rs` exposes deterministic workspace identity and registry
   reports through `WorkspaceEntry` and `WorkspaceResolveReport`.
 - `src/config/env_registry.rs` is the required registry for any new `EE_*`
@@ -46,10 +54,10 @@ Workspace-local override for tests or explicit operators:
 EE_SHARDS_DIR=/path/to/shards
 ```
 
-Feature gate:
+To inspect the proposed layout, set this variable for the diagnostic command.
 
 ```text
-EE_SHARD_FANOUT_ENABLED=1
+EE_SHARD_FANOUT_ENABLED=1 ee doctor --only shard_fanout --workspace . --json
 ```
 
 Status-only resolver contract:
@@ -66,6 +74,9 @@ Status-only resolver contract:
 - Resolver/status/doctor inspection must not create, delete, migrate, or open
   files for writing. Missing catalog or shard files are reported as
   `migration_required`.
+- When both files exist, the resolver reports `degraded` with
+  `shard_fanout_routing_unsupported`. Doctor can separately compare the
+  selected copy to its receipt. A hash match confirms that copy only.
 - The shard directory must be absolute and must not contain `..` or existing
   symlinked path components. Unsafe roots fail closed with
   `shard_fanout_root_unsafe`.
@@ -86,25 +97,19 @@ but they remain rebuildable from the shard plus catalog.
 
 ## Write Routing
 
-The router takes a workspace identity and returns one shard handle:
+With a valid workspace and inspection disabled, `DbShardRouter::resolve`
+returns a legacy handle for `<workspace>/.ee/ee.db`. With inspection enabled,
+it refuses a missing or non-authoritative layout with `ShardNotAuthoritative`.
+The resolver never produces the `enabled` posture required to select
+`routingMode=shard_fanout`. Creating the files cannot authorize a write.
+
+The proposed routing path is
 
 ```text
 workspace path -> workspace_id -> catalog lookup -> shard path -> DbConnection
 ```
 
-The storage-layer router is `src/db/shard.rs::DbShardRouter`. It wraps the
-status-only resolver from the previous slice and chooses either:
-
-- `routingMode=legacy`, with `<workspace>/.ee/ee.db` as the database path when
-  `EE_SHARD_FANOUT_ENABLED` is false; or
-- `routingMode=shard_fanout`, with `<shards_dir>/<workspace_id>.db` only when
-  the resolver reports `posture=enabled`.
-
-Enabled-but-missing catalog or shard files are not opened through the router;
-they remain `migration_required` until the migration bead materializes and
-verifies the layout.
-
-Write rules:
+Any cutover must preserve the following guarantees.
 
 1. One durable write command targets exactly one workspace shard.
 2. The per-shard `.write.lock` remains the cross-process lock for that file.
@@ -126,8 +131,8 @@ symlinked component must fail closed.
 
 ## Read Routing
 
-Single-workspace reads open one shard, preferably through the read-pool surfaces
-once the router exists.
+After a future cutover, single-workspace reads should open one shard through
+the read pool.
 
 Cross-workspace reads are read-only. Search, context, why, audit timeline, and
 inspection commands may attach or open peer shards only in read-only mode.
@@ -191,6 +196,16 @@ The plan sets `retrieval_affinity_cursor` and
 row numbers, so a future consumer must rebuild both from the shard's pack
 and audit history. The source retains its original weights and cursors.
 
+If the source has `workspace_generations`, each workspace must have a
+revision row. The copy preserves both the counter and its timestamp.
+Replaying the surviving rows alone would lose the increments from earlier
+edits. A repeat checks the revision even when the row counts match. If an
+older copy differs, keep both databases and preview a fresh destination.
+Use a separate parent directory for the new shards so the sibling
+`catalog.db` is separate too. This leaves the preserved image beside the
+source. If the source has changed since that image was created, keep the
+image and use an isolated restore of a current backup for a fresh preview.
+
 Omitting `--dry-run` **applies** the plan. The command preserves the source
 as `.pre-shard-fanout.db` before copying workspace rows, checking references
 and counts, and recording verified shard hashes in the catalog.
@@ -207,8 +222,9 @@ before retrying.
 
 ## Rollback And Off Switch
 
-`EE_SHARD_FANOUT_ENABLED=0` means legacy layout behavior. It is not a silent
-dual-write mode.
+`EE_SHARD_FANOUT_ENABLED=0` disables inspection. There is no dual write.
+The preserved image predates later writes to the original database, so
+restoring that image over the live file would lose those changes.
 
 Rollback must:
 
@@ -228,7 +244,12 @@ Fail-closed examples:
 
 ## Backup And Restore
 
-Backup create must include:
+Today, backup uses the selected workspace database. Even with
+`--include-derived`, the backup collector forwards the inspection warnings
+and skips the catalog and shard payloads unless the posture is `enabled`.
+Preserve any migration copies separately.
+
+For a future authoritative shard layout, backup must include all of the following.
 
 - `catalog.db`;
 - every workspace shard needed by the selected scope;
