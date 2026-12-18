@@ -44,8 +44,9 @@ use crate::core::jsonl_import::{
     import_verified_backup_jsonl_records,
 };
 use crate::db::shard::{
-    ShardFanoutPosture, ShardFanoutResolverInput, ShardFanoutStatusReport,
-    resolve_shard_fanout_status, shard_fanout_enabled_from_env_value,
+    SHARD_FANOUT_CATALOG_SCHEMA_VERSION, ShardFanoutPosture, ShardFanoutResolverInput,
+    ShardFanoutStatusReport, resolve_shard_fanout_status, shard_fanout_enabled_from_env_value,
+    shard_id_for_workspace_id,
 };
 use crate::db::{
     CASS_BACKUP_CHUNK_ROWS, CreateGraphAlgorithmResultInput, CreateGraphAlgorithmWitnessInput,
@@ -2624,6 +2625,7 @@ pub fn create_backup(options: &BackupCreateOptions) -> Result<BackupCreateReport
                     &workspace_path,
                     workspace_id,
                     &created_at,
+                    options.redaction_level,
                     &mut degraded,
                 ));
             } else if options.include_graph_cache {
@@ -3676,6 +3678,14 @@ fn verify_backup_manifest(
     }
 
     if !issues.iter().any(backup_verification_issue_is_blocking)
+        && let Err(message) = verify_shard_fanout_assets(backup_path, inspect)
+    {
+        issues.push(BackupVerificationIssue::error(
+            "shard_fanout_manifest_invalid",
+            message,
+        ));
+    }
+    if !issues.iter().any(backup_verification_issue_is_blocking)
         && let Some(summary) = evidence_admission
     {
         if let Some(workspace_id) = manifest
@@ -4005,8 +4015,6 @@ fn restore_backup_to_side_path_with_recovery_hooks(
         &inspect.backup_id,
         &restored_workspace,
     )?;
-    restore_shard_fanout_assets(&staging_workspace, &restored_derived)?;
-
     let db = DbConnection::open_file(&restored_database_path).map_err(work_history_error)?;
     db.migrate().map_err(work_history_error)?;
     db.restore_workspace_row(&restored_workspace)
@@ -4504,74 +4512,114 @@ fn restore_manifest_degradations(manifest_bytes: &[u8]) -> Vec<BackupDegradation
     degraded
 }
 
-fn restore_shard_fanout_assets(
-    side_path: &Path,
-    restored_derived: &[BackupRestoredDerivedAssetReport],
-) -> Result<(), DomainError> {
-    let Some(manifest_asset) = restored_derived
-        .iter()
-        .find(|asset| asset.kind == "shard_fanout_manifest")
-    else {
-        return Ok(());
-    };
-    let manifest = read_restored_derived_json(manifest_asset)?;
-    let catalog = required_object(&manifest, "catalog")?;
-    let catalog_backup_path = required_json_str(catalog, "backupPath")?;
-    let catalog_asset = restored_derived_asset(restored_derived, catalog_backup_path)?;
-    let catalog_bytes =
-        fs::read(&catalog_asset.restore_path).map_err(|error| DomainError::Import {
-            message: format!(
-                "restored shard fan-out catalog artifact '{}' could not be read: {error}",
-                catalog_asset.restore_path
-            ),
-            repair: Some("verify the backup and retry restore with a fresh side path".to_owned()),
-        })?;
-    let side_ee_dir = side_path.join(WORKSPACE_MARKER);
-    write_new_relative_file(&side_ee_dir, "catalog.db", &catalog_bytes)?;
-
-    let shards = manifest
-        .get("shards")
-        .and_then(JsonValue::as_array)
-        .ok_or_else(|| DomainError::Import {
-            message: "backup shard fan-out manifest is missing array field 'shards'".to_owned(),
-            repair: Some("recreate the backup with shard fan-out derived assets".to_owned()),
-        })?;
-    for shard in shards {
-        let shard_id = required_json_str(shard, "shardId")?;
-        let shard_backup_path = required_json_str(shard, "backupPath")?;
-        let shard_asset = restored_derived_asset(restored_derived, shard_backup_path)?;
-        let shard_bytes =
-            fs::read(&shard_asset.restore_path).map_err(|error| DomainError::Import {
-                message: format!(
-                    "restored shard fan-out shard artifact '{}' could not be read: {error}",
-                    shard_asset.restore_path
-                ),
-                repair: Some(
-                    "verify the backup and retry restore with a fresh side path".to_owned(),
-                ),
-            })?;
-        write_new_relative_file(
-            &side_ee_dir,
-            &format!("shards/{}.db", safe_file_stem(shard_id)),
-            &shard_bytes,
-        )?;
-    }
-    Ok(())
+// The v1 encoder backs up exactly one workspace. Never let a nested manifest
+// redirect restore to another authenticated asset or pick a destination name.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShardBackupManifest {
+    schema: String,
+    workspace_id: String,
+    shard_id: String,
+    catalog: ShardBackupFile,
+    shards: [ShardBackupFile; 1],
+    redaction: ShardBackupRedaction,
 }
 
-fn restored_derived_asset<'a>(
-    restored_derived: &'a [BackupRestoredDerivedAssetReport],
-    backup_path: &str,
-) -> Result<&'a BackupRestoredDerivedAssetReport, DomainError> {
-    restored_derived
+#[derive(Deserialize)]
+struct ShardBackupRedaction {
+    status: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShardBackupFile {
+    workspace_id: Option<String>,
+    shard_id: Option<String>,
+    backup_path: String,
+    schema_version: u32,
+    hash: String,
+    byte_size: u64,
+}
+
+fn verify_shard_fanout_assets(
+    backup_path: &Path,
+    inspect: &BackupInspectReport,
+) -> Result<(), &'static str> {
+    let assets: Vec<_> = inspect
+        .derived
         .iter()
-        .find(|asset| asset.path == backup_path)
-        .ok_or_else(|| DomainError::Import {
-            message: format!(
-                "backup shard fan-out manifest references missing derived asset '{backup_path}'"
-            ),
-            repair: Some("recreate the backup with complete shard fan-out assets".to_owned()),
+        .filter(|asset| {
+            asset.kind.starts_with("shard_fanout_") || asset.path.starts_with("derived/shards/")
         })
+        .collect();
+    if assets.is_empty() {
+        return Ok(());
+    }
+    if inspect.redaction_level.as_deref() != Some("none") {
+        return Err(
+            "raw shard databases in a redacted backup may contain private data. Keep this archive private and recreate the backup from the source workspace",
+        );
+    }
+    if assets.len() != 3 {
+        return Err("expected one shard manifest, one catalog and one workspace shard");
+    }
+    let asset = |kind: &str, path: &str| {
+        assets
+            .iter()
+            .copied()
+            .find(|entry| entry.kind == kind && entry.path == path)
+            .ok_or("shard backup asset has a missing or inconsistent path or kind")
+    };
+    let descriptor = asset("shard_fanout_manifest", "derived/shards/manifest.json")?;
+    const MAX_SHARD_MANIFEST_BYTES: u64 = 1024 * 1024;
+    let bytes = read_manifest_bound_backup_asset(
+        backup_path,
+        &descriptor.path,
+        descriptor.hash.as_deref(),
+        descriptor.byte_size,
+        MAX_SHARD_MANIFEST_BYTES,
+    )
+    .map_err(|_| "could not authenticate the shard backup manifest")?;
+    let layout: ShardBackupManifest =
+        serde_json::from_slice(&bytes).map_err(|_| "invalid single-workspace shard manifest")?;
+    // The original v1 writer described raw copies as "not_applicable".
+    // Neither spelling overrides the required private outer redaction level.
+    if !matches!(layout.redaction.status.as_str(), "none" | "not_applicable") {
+        return Err("raw shard databases cannot claim record redaction");
+    }
+    let workspace = inspect
+        .workspace_id
+        .as_deref()
+        .ok_or("missing shard workspace")?;
+    let id = shard_id_for_workspace_id(workspace).map_err(|_| "invalid shard workspace")?;
+    if id.eq_ignore_ascii_case("catalog") || is_appledouble_file_name(&id) {
+        return Err("reserved shard file name");
+    }
+    let [shard] = &layout.shards;
+    if layout.schema != "ee.backup.derived.shard_fanout.v1"
+        || layout.workspace_id != workspace
+        || layout.shard_id != id
+        || shard.workspace_id.as_deref() != Some(workspace)
+        || shard.shard_id.as_deref() != Some(id.as_str())
+    {
+        return Err("shard manifest schema or identity differs from the backed-up workspace");
+    }
+    let catalog = asset("shard_fanout_catalog", "derived/shards/catalog.db")?;
+    let database = asset(
+        "shard_fanout_workspace_shard",
+        &format!("derived/shards/{id}.db"),
+    )?;
+    for (file, entry) in [(&layout.catalog, catalog), (shard, database)] {
+        if file.backup_path != entry.path
+            || file.schema_version != SHARD_FANOUT_CATALOG_SCHEMA_VERSION
+            || !(1..=MAX_DERIVED_ASSET_BYTES).contains(&file.byte_size)
+            || Some(file.byte_size) != entry.byte_size
+            || Some(&file.hash) != entry.hash.as_ref()
+        {
+            return Err("shard manifest disagrees with the authenticated database inventory");
+        }
+    }
+    Ok(())
 }
 
 fn backup_artifact_path(
@@ -4655,31 +4703,16 @@ fn copy_derived_artifacts_to_restore(
                 repair: Some("recreate the backup in a safe filesystem path".to_owned()),
             });
         };
-        let metadata =
-            fs::symlink_metadata(&source_path).map_err(|error| DomainError::Storage {
-                message: format!(
-                    "failed to stat derived backup asset '{}': {error}",
-                    source_path.display()
-                ),
-                repair: Some("verify the backup directory and retry restore".to_owned()),
+        let bytes =
+            read_bounded_backup_asset(&source_path, MAX_DERIVED_ASSET_BYTES).map_err(|error| {
+                DomainError::Storage {
+                    message: format!(
+                        "failed to read derived backup asset '{}': {error}",
+                        source_path.display()
+                    ),
+                    repair: Some("verify the backup directory and retry restore".to_owned()),
+                }
             })?;
-        if metadata.len() > MAX_DERIVED_ASSET_BYTES {
-            return Err(DomainError::Storage {
-                message: format!(
-                    "derived backup asset '{}' exceeds maximum allowed size of {} bytes",
-                    source_path.display(),
-                    MAX_DERIVED_ASSET_BYTES
-                ),
-                repair: Some("inspect backup size constraints".to_owned()),
-            });
-        }
-        let bytes = fs::read(&source_path).map_err(|error| DomainError::Storage {
-            message: format!(
-                "failed to read derived backup asset '{}': {error}",
-                source_path.display()
-            ),
-            repair: Some("verify the backup directory and retry restore".to_owned()),
-        })?;
         let observed_hash = hash_bytes(&bytes);
         let expected_hash = derived.hash.as_deref().ok_or_else(|| DomainError::Import {
             message: format!(
@@ -4716,6 +4749,22 @@ fn copy_derived_artifacts_to_restore(
             });
         }
         let restore_path = write_new_relative_file(restore_artifact_dir, &derived.path, &bytes)?;
+        // Verification bound both roles and their canonical paths to the
+        // selected workspace. Use the exact bytes checked above for both
+        // copies, without reopening the staging files.
+        let shard_destination = match derived.kind.as_str() {
+            "shard_fanout_catalog" => Some("catalog.db"),
+            "shard_fanout_workspace_shard" => Some(
+                derived
+                    .path
+                    .strip_prefix("derived/")
+                    .ok_or_else(|| work_history_error("invalid shard backup path"))?,
+            ),
+            _ => None,
+        };
+        if let Some(relative) = shard_destination {
+            write_new_relative_file(&side_path.join(WORKSPACE_MARKER), relative, &bytes)?;
+        }
         let lab_episode_path = if derived.kind == "lab_episode"
             && derived.path.starts_with("derived/lab/episode_files/")
         {
@@ -6706,6 +6755,7 @@ fn collect_derived_payloads(
     workspace_path: &Path,
     workspace_id: &str,
     captured_at: &str,
+    redaction: RedactionLevel,
     degraded: &mut Vec<BackupDegradation>,
 ) -> Vec<BackupDerivedPayload> {
     let mut payloads = Vec::new();
@@ -6720,6 +6770,7 @@ fn collect_derived_payloads(
         workspace_path,
         workspace_id,
         captured_at,
+        redaction,
         degraded,
         &mut payloads,
     );
@@ -6891,6 +6942,7 @@ fn collect_shard_fanout_payloads(
     workspace_path: &Path,
     workspace_id: &str,
     captured_at: &str,
+    redaction: RedactionLevel,
     degraded: &mut Vec<BackupDegradation>,
     payloads: &mut Vec<BackupDerivedPayload>,
 ) {
@@ -6905,12 +6957,13 @@ fn collect_shard_fanout_payloads(
         workspace_root: Some(workspace_path.to_path_buf()),
         shards_dir_override: read_env_var_os(EnvVar::ShardsDir).map(PathBuf::from),
     });
-    collect_shard_fanout_payloads_from_status(&status, captured_at, degraded, payloads);
+    collect_shard_fanout_payloads_from_status(&status, captured_at, redaction, degraded, payloads);
 }
 
 fn collect_shard_fanout_payloads_from_status(
     status: &ShardFanoutStatusReport,
     captured_at: &str,
+    redaction: RedactionLevel,
     degraded: &mut Vec<BackupDegradation>,
     payloads: &mut Vec<BackupDerivedPayload>,
 ) {
@@ -6923,6 +6976,14 @@ fn collect_shard_fanout_payloads_from_status(
         ));
     }
     if status.posture != ShardFanoutPosture::Enabled {
+        return;
+    }
+    if redaction != RedactionLevel::None {
+        degraded.push(BackupDegradation::warning(
+            "shard_fanout_redaction_required",
+            "omitted the raw catalog and shard databases because they cannot be redacted",
+            "keep the original databases private and use the redacted records for sharing",
+        ));
         return;
     }
 
@@ -6978,8 +7039,8 @@ fn collect_shard_fanout_payloads_from_status(
             "shardGeneration": status.shard_generation,
         }],
         "redaction": {
-            "status": "not_applicable",
-            "reason": "catalog and shard database files are storage artifacts; user memory content remains governed by records.jsonl redaction",
+            "status": "none",
+            "reason": "catalog and shard databases are private byte-for-byte copies",
         },
         "restore": {
             "sidePathCatalog": ".ee/catalog.db",
@@ -7074,7 +7135,15 @@ fn read_shard_fanout_asset(
         }
     }
 
-    match fs::read(path) {
+    match read_bounded_backup_asset(path, MAX_DERIVED_ASSET_BYTES) {
+        Ok(bytes) if bytes.is_empty() => {
+            degraded.push(BackupDegradation::warning(
+                "shard_fanout_asset_unreadable",
+                format!("shard fan-out {label} is empty"),
+                "verify the catalog and workspace shard before retrying backup",
+            ));
+            None
+        }
         Ok(bytes) => Some(bytes),
         Err(error) => {
             degraded.push(BackupDegradation::warning(
@@ -10994,26 +11063,34 @@ fn read_manifest_bound_backup_asset(
 ) -> Result<Vec<u8>, DomainError> {
     let path = safe_artifact_path(backup_path, relative_path, &mut Vec::new())
         .ok_or_else(|| work_history_error("invalid authenticated backup asset path"))?;
-    let file = open_backup_artifact_for_read(&path)
-        .map_err(|_| work_history_error("authenticated backup asset cannot be opened"))?;
-    let metadata = file
-        .metadata()
-        .map_err(|_| work_history_error("authenticated backup asset cannot be inspected"))?;
-    if !metadata.is_file() || metadata.len() > max_bytes {
-        return Err(work_history_error(
-            "invalid authenticated backup asset size",
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(max_bytes + 1)
-        .read_to_end(&mut bytes)
+    let bytes = read_bounded_backup_asset(&path, max_bytes)
         .map_err(|_| work_history_error("authenticated backup asset cannot be read"))?;
-    if bytes.len() as u64 > max_bytes
-        || expected_size != Some(bytes.len() as u64)
+    if expected_size != Some(bytes.len() as u64)
         || expected_hash != Some(hash_bytes(&bytes).as_str())
     {
         return Err(work_history_error(
             "backup asset differs from the authenticated manifest",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_bounded_backup_asset(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let file = open_backup_artifact_for_read(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "backup asset is not a regular file within the size limit",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "backup asset grew beyond the size limit during read",
         ));
     }
     Ok(bytes)
@@ -19441,6 +19518,32 @@ mod tests {
     }
 
     #[test]
+    fn shard_backup_reads_reject_empty_files_and_enforce_size_limit() -> TestResult {
+        let tempdir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let asset = write_new_relative_file(tempdir.path(), "catalog.db", b"data")
+            .map_err(|e| e.message())?;
+        ensure_equal(
+            read_bounded_backup_asset(&asset, 4).map_err(|e| e.to_string())?,
+            b"data".to_vec(),
+            "exact limit",
+        )?;
+        ensure(
+            read_bounded_backup_asset(&asset, 3).is_err(),
+            "oversize asset must be rejected",
+        )?;
+        let empty =
+            write_new_relative_file(tempdir.path(), "empty.db", b"").map_err(|e| e.message())?;
+        let mut issues = Vec::new();
+        ensure(
+            read_shard_fanout_asset(&empty, "catalog", &mut issues).is_none()
+                && issues
+                    .iter()
+                    .any(|i| i.code == "shard_fanout_asset_unreadable"),
+            "empty database must not enter a shard backup",
+        )
+    }
+
+    #[test]
     fn backup_excludes_unverified_shards_and_only_packages_enabled_layouts() -> TestResult {
         let tempdir = tempfile::tempdir().map_err(|error| error.to_string())?;
         let workspace = tempdir.path().join("workspace");
@@ -19469,6 +19572,7 @@ mod tests {
         collect_shard_fanout_payloads_from_status(
             &status,
             "2026-05-21T00:00:00Z",
+            RedactionLevel::None,
             &mut degraded,
             &mut payloads,
         );
@@ -19484,11 +19588,35 @@ mod tests {
         // never produces Enabled, even for a completed migration copy.
         status.posture = ShardFanoutPosture::Enabled;
         status.degraded.clear();
+        for level in [
+            RedactionLevel::Minimal,
+            RedactionLevel::Standard,
+            RedactionLevel::Strict,
+            RedactionLevel::Paranoid,
+            RedactionLevel::Full,
+        ] {
+            let mut degraded = Vec::new();
+            collect_shard_fanout_payloads_from_status(
+                &status,
+                "2026-05-21T00:00:00Z",
+                level,
+                &mut degraded,
+                &mut payloads,
+            );
+            ensure(payloads.is_empty(), "raw databases bypass record redaction")?;
+            ensure(
+                degraded
+                    .iter()
+                    .any(|d| d.code == "shard_fanout_redaction_required"),
+                "redacted backup must explain the omitted databases",
+            )?;
+        }
         let mut degraded = Vec::new();
         let mut payloads = Vec::new();
         collect_shard_fanout_payloads_from_status(
             &status,
             "2026-05-21T00:00:00Z",
+            RedactionLevel::None,
             &mut degraded,
             &mut payloads,
         );
@@ -19534,61 +19662,168 @@ mod tests {
             manifest
                 .pointer("/redaction/status")
                 .and_then(JsonValue::as_str),
-            Some("not_applicable"),
+            Some("none"),
             "manifest redaction posture",
         )
     }
 
     #[test]
     fn restore_shard_fanout_assets_reconstructs_side_path_layout() -> TestResult {
-        let tempdir = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let restore_artifacts = tempdir.path().join("restore-artifacts");
-        fs::create_dir_all(restore_artifacts.join("derived/shards"))
-            .map_err(|error| error.to_string())?;
-        let catalog_restore_path = restore_artifacts.join("derived/shards/catalog.db");
-        let shard_restore_path = restore_artifacts.join("derived/shards/wsp_restore.db");
-        fs::write(&catalog_restore_path, b"catalog-copy").map_err(|error| error.to_string())?;
-        fs::write(&shard_restore_path, b"shard-copy").map_err(|error| error.to_string())?;
-        let manifest_restore_path = restore_artifacts.join("derived/shards/manifest.json");
-        fs::write(
-            &manifest_restore_path,
-            json_payload_bytes(&json!({
-                "schema": "ee.backup.derived.shard_fanout.v1",
-                "catalog": {
-                    "backupPath": "derived/shards/catalog.db",
-                },
-                "shards": [{
-                    "shardId": "wsp_restore",
-                    "backupPath": "derived/shards/wsp_restore.db",
-                }],
-            }))
-            .map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| error.to_string())?;
-        let restored_derived = vec![
-            BackupRestoredDerivedAssetReport {
-                path: "derived/shards/catalog.db".to_owned(),
-                kind: "shard_fanout_catalog".to_owned(),
-                restore_path: catalog_restore_path.to_string_lossy().into_owned(),
-                lab_episode_path: None,
-            },
-            BackupRestoredDerivedAssetReport {
-                path: "derived/shards/wsp_restore.db".to_owned(),
-                kind: "shard_fanout_workspace_shard".to_owned(),
-                restore_path: shard_restore_path.to_string_lossy().into_owned(),
-                lab_episode_path: None,
-            },
-            BackupRestoredDerivedAssetReport {
-                path: "derived/shards/manifest.json".to_owned(),
-                kind: "shard_fanout_manifest".to_owned(),
-                restore_path: manifest_restore_path.to_string_lossy().into_owned(),
-                lab_episode_path: None,
-            },
-        ];
+        let (tempdir, workspace, database) = fixture().map_err(|e| e.message())?;
+        let created = create_backup(&BackupCreateOptions {
+            workspace_path: workspace.clone(),
+            database_path: Some(database),
+            output_dir: None,
+            label: None,
+            redaction_level: RedactionLevel::None,
+            include_derived: true,
+            include_graph_cache: false,
+            dry_run: false,
+        })
+        .map_err(|e| e.message())?;
+        let backup = Path::new(&created.backup_path);
+        let (_, mut manifest) = read_backup_manifest(backup).map_err(|e| e.message())?;
+        let keys = StoreAuthRoot::open(workspace_keys_dir(&workspace)).map_err(|e| e.message())?;
+        let id = &created.workspace_id;
+        let shard_name = format!("{id}.db");
+        let dir = tempdir.path().join("copies");
+        write_new_relative_file(&dir, "catalog.db", b"catalog-copy").map_err(|e| e.message())?;
+        write_new_relative_file(&dir, &format!("shards/{shard_name}"), b"shard-copy")
+            .map_err(|e| e.message())?;
+        // Encode a private v1 archive without enabling live routing.
+        let mut status = resolve_shard_fanout_status(ShardFanoutResolverInput {
+            enabled: true,
+            workspace_id: Some(id.clone()),
+            workspace_root: Some(workspace.clone()),
+            shards_dir_override: Some(dir.join("shards")),
+        });
+        status.posture = ShardFanoutPosture::Enabled;
+        status.degraded.clear();
+        let mut payloads = Vec::new();
+        collect_shard_fanout_payloads_from_status(
+            &status,
+            "2026-05-21T00:00:00Z",
+            RedactionLevel::None,
+            &mut Vec::new(),
+            &mut payloads,
+        );
+        ensure_equal(payloads.len(), 3, "complete shard encoder output")?;
+        let assets = manifest["derived"].as_array_mut().ok_or("missing assets")?;
+        for payload in payloads {
+            write_new_relative_file(backup, &payload.report.path, &payload.bytes)
+                .map_err(|e| e.message())?;
+            assets.push(payload.report.manifest_json());
+        }
+        let sign = |mut value: JsonValue| -> TestResult {
+            authenticate_backup_manifest(&mut value, &keys).map_err(|e| e.message())?;
+            fs::write(
+                &created.manifest_path,
+                json_payload_bytes(&value).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())
+        };
+        let verify = BackupVerifyOptions {
+            workspace_path: workspace.clone(),
+            backup_path: backup.to_path_buf(),
+        };
         let side_path = tempdir.path().join("restore-side-path");
-
-        restore_shard_fanout_assets(&side_path, &restored_derived)
-            .map_err(|error| error.message())?;
+        let mut options = BackupRestoreOptions {
+            workspace_path: workspace,
+            backup_path: backup.to_path_buf(),
+            side_path: side_path.clone(),
+            restore_graph_cache: false,
+            dry_run: true,
+        };
+        // Re-sign each inconsistent inventory. An authentication failure
+        // would not exercise the independent workspace and role checks.
+        let descriptor = backup.join("derived/shards/manifest.json");
+        let original = fs::read(&descriptor).map_err(|e| e.to_string())?;
+        let nested: JsonValue = serde_json::from_slice(&original).map_err(|e| e.to_string())?;
+        for case in [
+            "redacted",
+            "missing",
+            "wrong_kind",
+            "nested_redaction",
+            "workspace",
+            "shard_id",
+            "catalog_hash",
+            "swapped",
+            "size",
+            "schema",
+            "empty",
+            "duplicate",
+        ] {
+            let mut changed = manifest.clone();
+            let mut layout = nested.clone();
+            match case {
+                "redacted" => changed["redactionLevel"] = json!("minimal"),
+                "missing" => changed["derived"]
+                    .as_array_mut()
+                    .ok_or("missing assets")?
+                    .retain(|e| e["kind"] != "shard_fanout_catalog"),
+                "wrong_kind" => {
+                    let catalog = changed["derived"]
+                        .as_array_mut()
+                        .ok_or("missing assets")?
+                        .iter_mut()
+                        .find(|e| e["kind"] == "shard_fanout_catalog")
+                        .ok_or("missing catalog")?;
+                    catalog["kind"] = json!("shard_fanout_workspace_shard");
+                }
+                "nested_redaction" => layout["redaction"]["status"] = json!("standard"),
+                "workspace" => layout["workspaceId"] = json!("wsp_other"),
+                "shard_id" => layout["shards"][0]["shardId"] = json!("wsp_other"),
+                "catalog_hash" => layout["catalog"]["hash"] = json!("blake3:stale"),
+                "swapped" => layout["shards"][0]["backupPath"] = json!("derived/shards/catalog.db"),
+                "size" => layout["shards"][0]["byteSize"] = json!(1),
+                "schema" => layout["catalog"]["schemaVersion"] = json!(0),
+                "empty" => layout["shards"] = json!([]),
+                "duplicate" => {
+                    let member = layout["shards"][0].clone();
+                    layout["shards"] = json!([member, member]);
+                }
+                _ => return Err(format!("unknown shard test case {case}")),
+            }
+            let bytes = json_payload_bytes(&layout).map_err(|e| e.to_string())?;
+            fs::write(&descriptor, &bytes).map_err(|e| e.to_string())?;
+            let entry = changed["derived"]
+                .as_array_mut()
+                .ok_or("missing assets")?
+                .iter_mut()
+                .find(|e| e["kind"] == "shard_fanout_manifest")
+                .ok_or("missing descriptor")?;
+            entry["hash"] = json!(hash_bytes(&bytes));
+            entry["byte_size"] = json!(bytes.len());
+            sign(changed)?;
+            let report = verify_backup(&verify).map_err(|e| e.message())?;
+            ensure(
+                report.status == "failed"
+                    && report
+                        .issues
+                        .iter()
+                        .any(|i| i.code == "shard_fanout_manifest_invalid"),
+                format!("verification accepted {case} shard inventory"),
+            )?;
+            for dry_run in [true, false] {
+                options.dry_run = dry_run;
+                ensure(
+                    restore_backup_to_side_path(&options).is_err() && !side_path.exists(),
+                    format!("restore admitted {case} shard inventory"),
+                )?;
+            }
+        }
+        fs::write(&descriptor, &original).map_err(|e| e.to_string())?;
+        sign(manifest)?;
+        options.dry_run = true;
+        restore_backup_to_side_path(&options).map_err(|e| e.message())?;
+        ensure(!side_path.exists(), "preview must not create a destination")?;
+        options.dry_run = false;
+        let restored = restore_backup_to_side_path(&options).map_err(|e| e.message())?;
+        ensure_equal(
+            restored.imported_memory_count,
+            1,
+            "primary records restored",
+        )?;
 
         let catalog = fs::read(side_path.join(WORKSPACE_MARKER).join("catalog.db"))
             .map_err(|error| error.to_string())?;
@@ -19596,7 +19831,7 @@ mod tests {
             side_path
                 .join(WORKSPACE_MARKER)
                 .join("shards")
-                .join("wsp_restore.db"),
+                .join(shard_name),
         )
         .map_err(|error| error.to_string())?;
         ensure_equal(catalog, b"catalog-copy".to_vec(), "restored catalog bytes")?;

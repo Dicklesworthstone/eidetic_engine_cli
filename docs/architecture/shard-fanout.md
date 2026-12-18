@@ -264,6 +264,19 @@ Today, backup uses the selected workspace database. Even with
 and skips the catalog and shard payloads unless the posture is `enabled`.
 Preserve any migration copies separately.
 
+Treat any archive containing `derived/shards/*.db` as private. Version
+0.20.1 could include byte-for-byte database copies with `--include-derived`
+even when the records were redacted. Keep the original archive and its
+source keys private. To replace a redacted archive, create a new backup
+from the source workspace without `--include-derived` and verify it.
+
+The shard collector omits raw databases for every redaction level except
+`none`. For a private v1 shard backup, verification checks the catalog and
+single workspace shard against the authenticated inventory, including file
+roles, paths, workspace identity, schema versions, sizes and hashes. Both
+restore modes reject inconsistent layouts. Restoring the copies under
+`.ee/catalog.db` and `.ee/shards/` leaves routing unchanged.
+
 For a future authoritative shard layout, backup must include all of the following.
 
 - `catalog.db`;
