@@ -59,6 +59,7 @@ const MIGRATION_AUDIT_ACTION: &str = "migration.shard_fanout";
 const MIGRATION_ACTOR: &str = "ee migrate shard-fanout";
 const CATALOG_TABLE: &str = "shard_fanout_catalog";
 const POLICY_TABLE: &str = "curation_ttl_policies";
+const GENERATION_TABLE: &str = "workspace_generations";
 // A cursor stores source database rowids. Partitioning packs and rechaining
 // audits both change those positions. As on backup restore, rebuild the
 // weights and cursor together or the first local pass will double count.
@@ -210,6 +211,45 @@ struct MigrationInventory {
     // Read under the same writer fence as the source digest. A database
     // predating the policy table differs from an intentionally empty set.
     policies: Option<Vec<StoredCurationTtlPolicy>>,
+    generations: BTreeMap<String, WorkspaceGeneration>,
+}
+
+// Indexes and anchors bind to the source revision, including the time of
+// the last change. Replaying the surviving rows cannot reconstruct edits.
+#[derive(Debug, PartialEq, Eq)]
+struct WorkspaceGeneration {
+    generation: i64,
+    updated_at: String,
+}
+
+fn workspace_generation(
+    db: &DbConnection,
+    workspace_id: &str,
+) -> Result<WorkspaceGeneration, DomainError> {
+    let invalid = || {
+        storage_error(
+            "Cannot verify the workspace generation before shard fan-out completes.".to_owned(),
+            Some("Preserve the database and inspect workspace_generations.".to_owned()),
+        )
+    };
+    let rows = db
+        .query(
+            "SELECT generation, updated_at FROM workspace_generations WHERE workspace_id = ?1",
+            &[Value::Text(workspace_id.to_owned())],
+        )
+        .map_err(|_| invalid())?;
+    let [row] = rows.as_slice() else {
+        return Err(invalid());
+    };
+    let generation = row.get(0).and_then(Value::as_i64).ok_or_else(invalid)?;
+    let updated_at = row.get(1).and_then(Value::as_str).ok_or_else(invalid)?;
+    if generation < 0 || updated_at.trim().is_empty() {
+        return Err(invalid());
+    }
+    Ok(WorkspaceGeneration {
+        generation,
+        updated_at: updated_at.to_owned(),
+    })
 }
 
 // Rebuild the complete inventory before apply. A caller-provided plan can
@@ -295,6 +335,7 @@ fn inventory_migration(
     // layout too, but always use freshly measured counts for the copy.
     let matches_layout = requested == Some(&plan);
     let mut policies = None;
+    let mut generations = BTreeMap::new();
     if let Some(source) = source.as_ref() {
         if plan.source_database_hash.is_none() {
             return Err(storage_error(
@@ -303,6 +344,14 @@ fn inventory_migration(
             ));
         }
         let tables = source_user_tables(source)?;
+        // Pre-V071 sources have no revision to preserve. For newer sources
+        // require exactly one stamp per workspace before creating any files.
+        if tables.contains(GENERATION_TABLE) {
+            for workspace in &plan.workspaces {
+                let id = &workspace.workspace_id;
+                generations.insert(id.clone(), workspace_generation(source, id)?);
+            }
+        }
         if tables.contains("audit_log") {
             verify_source_audit(source)?;
         }
@@ -332,7 +381,11 @@ fn inventory_migration(
             ));
             // A later source write can invalidate both the rollback digest and
             // old catalog receipts. Preserve the actionable plan-level blocker.
-            return Ok(MigrationInventory { plan, policies });
+            return Ok(MigrationInventory {
+                plan,
+                policies,
+                generations,
+            });
         }
     } else {
         plan.blockers.push(shard::ShardFanoutDegradation::new(
@@ -350,16 +403,26 @@ fn inventory_migration(
                 Some("Regenerate the migration preview before applying it.".to_owned()),
             ));
         }
-        return Ok(MigrationInventory { plan, policies });
+        return Ok(MigrationInventory {
+            plan,
+            policies,
+            generations,
+        });
     }
-    for (index, blocker) in inspect_destinations(&plan, policies.as_deref())?.blockers {
+    let mut inventory = MigrationInventory {
+        plan,
+        policies,
+        generations,
+    };
+    for (index, blocker) in inspect_destinations(&inventory)?.blockers {
+        let plan = &mut inventory.plan;
         plan.workspaces[index].blockers.push(blocker.clone());
         if !plan.blockers.iter().any(|entry| entry.code == blocker.code) {
             plan.blockers.push(blocker);
         }
     }
 
-    Ok(MigrationInventory { plan, policies })
+    Ok(inventory)
 }
 
 /// Apply the shard fan-out migration described by `plan`.
@@ -448,7 +511,7 @@ pub fn apply_shard_fanout_migration(
 
     // A dry-run may be stale. Check *all* targets before creating the
     // rollback image, catalog or first shard, including late conflicts.
-    let mut destinations = inspect_destinations(plan, policies)?;
+    let mut destinations = inspect_destinations(&inventory)?;
     if let Some((_, blocker)) = destinations.blockers.first() {
         return Err(storage_error(
             blocker.message.to_owned(),
@@ -510,6 +573,7 @@ pub fn apply_shard_fanout_migration(
             &preserved_source,
             &source_tables,
             policies,
+            inventory.generations.get(&workspace.workspace_id),
             catalog,
         )?);
         catalog_rows_written += 1;
@@ -836,9 +900,9 @@ fn check_migration_layout(
 }
 
 fn inspect_destinations(
-    plan: &ShardFanoutMigrationPlan,
-    policies: Option<&[StoredCurationTtlPolicy]>,
+    inventory: &MigrationInventory,
 ) -> Result<DestinationInspection, DomainError> {
+    let plan = &inventory.plan;
     let mut inspection = DestinationInspection::default();
     let Some(catalog_path) = plan.catalog_path.as_ref() else {
         return Ok(inspection);
@@ -881,7 +945,12 @@ fn inspect_destinations(
                     None,
                 )?;
                 verify_workspace_counts(workspace, &counts)?;
-                verify_shard_inventory(&target, workspace, policies)?;
+                verify_shard_inventory(
+                    &target,
+                    workspace,
+                    inventory.policies.as_deref(),
+                    inventory.generations.get(&workspace.workspace_id),
+                )?;
                 let unchanged = counts.into_keys().map(|table| (table, 0)).collect();
                 inspection
                     .verified
@@ -909,6 +978,7 @@ fn copy_workspace_to_shard(
     preserved_source: &ShardFanoutPreservedSourceReport,
     source_tables: &BTreeSet<String>,
     policies: Option<&[StoredCurationTtlPolicy]>,
+    generation: Option<&WorkspaceGeneration>,
     catalog: &DbConnection,
 ) -> Result<ShardFanoutMigrationWorkspaceOutcome, DomainError> {
     let shard_path = workspace.shard_path.as_ref().ok_or_else(|| {
@@ -987,6 +1057,7 @@ fn copy_workspace_to_shard(
         for table in ordered_copy_tables(source_tables, &target_tables) {
             if table == "audit_log"
                 || table == POLICY_TABLE
+                || table == GENERATION_TABLE
                 || REBUILD_ON_SHARD.contains(&table.as_str())
             {
                 continue;
@@ -1007,9 +1078,22 @@ fn copy_workspace_to_shard(
             source_tables,
             &target_tables,
         )?;
+        // Workspace creation seeds this row. Child insert triggers then
+        // increment it, so the generic INSERT OR IGNORE loses the source
+        // counter. Restore the exact revision after the last source write.
+        if let Some(stamp) = generation {
+            target.execute(
+                "UPDATE workspace_generations SET generation = ?1, updated_at = ?2 WHERE workspace_id = ?3",
+                &[
+                    Value::BigInt(stamp.generation),
+                    Value::Text(stamp.updated_at.clone()),
+                    Value::Text(workspace.workspace_id.clone()),
+                ],
+            )?;
+        }
         let after_counts = counts()?;
         verify_workspace_counts(workspace, &after_counts).map_err(ShardCopyError::Verification)?;
-        verify_shard_inventory(&target, workspace, policies)
+        verify_shard_inventory(&target, workspace, policies, generation)
             .map_err(ShardCopyError::Verification)?;
         diff_counts(&before_counts, &after_counts).map_err(ShardCopyError::Verification)
     });
@@ -1786,6 +1870,7 @@ fn verify_shard_inventory(
     target: &DbConnection,
     workspace: &ShardFanoutMigrationWorkspacePlan,
     policies: Option<&[StoredCurationTtlPolicy]>,
+    generation: Option<&WorkspaceGeneration>,
 ) -> Result<(), DomainError> {
     let id = &workspace.workspace_id;
     let workspaces = target
@@ -1799,6 +1884,14 @@ fn verify_shard_inventory(
         ));
     }
     check_migration_references(target, "shard")?;
+    if let Some(expected) = generation
+        && &workspace_generation(target, id)? != expected
+    {
+        return Err(storage_error(
+            "Shard workspace generation does not match the source.".to_owned(),
+            Some("Preserve both copies and retry in an empty destination.".to_owned()),
+        ));
+    }
     if let Some(expected) = policies {
         let actual = target.list_curation_ttl_policies().map_err(|error| {
             storage_error(
@@ -3036,17 +3129,30 @@ mod tests {
         let policies = preserved
             .list_curation_ttl_policies()
             .map_err(|error| error.to_string())?;
+        let generation = workspace_generation(&preserved, WSP_A).map_err(|e| e.to_string())?;
         drop(preserved);
         let catalog = DbConnection::open_memory().map_err(|error| error.to_string())?;
         ensure_catalog_schema(&catalog).map_err(|error| error.to_string())?;
-        copy_workspace_to_shard(&plan, workspace, &image, &tables, Some(&policies), &catalog)
-            .map_err(|error| error.to_string())?;
+        copy_workspace_to_shard(
+            &plan,
+            workspace,
+            &image,
+            &tables,
+            Some(&policies),
+            Some(&generation),
+            &catalog,
+        )
+        .map_err(|error| error.to_string())?;
 
         let target = DbConnection::open_file_read_only(
             workspace.shard_path.as_ref().ok_or("missing shard path")?,
         )
         .map_err(|error| error.to_string())?;
         assert_eq!(scalar_count(&target, &later)?, 0);
+        assert_eq!(
+            workspace_generation(&target, WSP_A).map_err(|e| e.to_string())?,
+            generation
+        );
         let verification = crate::core::audit::verify_sharded_audit(
             &crate::core::audit::ShardedAuditVerifyOptions {
                 shards: vec![crate::core::audit::AuditShardEntries {
@@ -3175,6 +3281,85 @@ mod tests {
             std::os::unix::fs::symlink(&path, &link)?;
             assert!(open_copy_probe(&link, 16).is_none());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fanout_refuses_missing_workspace_generation() -> Result<(), Box<dyn std::error::Error>> {
+        assert_source_refused(
+            &format!("DELETE FROM workspace_generations WHERE workspace_id = '{WSP_B}'"),
+            "Cannot verify the workspace generation",
+        )
+    }
+
+    #[test]
+    fn fanout_preserves_workspace_revisions_through_replay_and_next_write()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let path = root.join("ee.db");
+        let source = DbConnection::open_file(&path)?;
+        apply_schema_migrations_deterministically(&source)?;
+        seed_two_workspace_source(&source)?;
+        let original = workspace_generation(&source, WSP_A)?;
+        for day in [2, 3] {
+            source.execute_raw(&format!(
+                "UPDATE memories SET content = 'revision {day}', \
+                 updated_at = '2026-01-0{day}T00:00:00Z' WHERE id = '{MEM_A}'"
+            ))?;
+        }
+        // Last change time need not equal any surviving row timestamp.
+        source.execute_raw(&format!(
+            "UPDATE workspace_generations SET updated_at = '2026-01-04T00:00:00Z' \
+             WHERE workspace_id = '{WSP_B}'"
+        ))?;
+        let a = workspace_generation(&source, WSP_A)?;
+        let b = workspace_generation(&source, WSP_B)?;
+        assert_eq!(a.generation, original.generation + 2);
+        assert_ne!(a, b);
+        source.wal_checkpoint(WalCheckpointMode::Truncate)?;
+        drop(source);
+        let before = blake3_file_hash(&path)?;
+        let plan =
+            plan_shard_fanout_migration_from_database(path.clone(), Some(root.join("shards")))?;
+        assert_eq!(plan.workspaces.len(), 2);
+        for outcome in [
+            ShardFanoutMigrationOutcome::Applied,
+            ShardFanoutMigrationOutcome::AlreadyApplied,
+        ] {
+            assert_eq!(apply_shard_fanout_migration(&plan)?.outcome, outcome);
+            assert_eq!(blake3_file_hash(&path)?, before);
+            for workspace in &plan.workspaces {
+                let shard = DbConnection::open_file_read_only(
+                    workspace.shard_path.as_ref().ok_or("missing shard path")?,
+                )?;
+                let id = workspace.workspace_id.as_str();
+                let expected = if id == WSP_A { &a } else { &b };
+                assert_eq!(&workspace_generation(&shard, id)?, expected);
+            }
+        }
+
+        let workspace = plan
+            .workspaces
+            .iter()
+            .find(|w| w.workspace_id == WSP_A)
+            .ok_or("missing workspace A")?;
+        let writable = root.join("writable.db");
+        std::fs::copy(
+            workspace.shard_path.as_ref().ok_or("missing shard path")?,
+            &writable,
+        )?;
+        let shard = DbConnection::open_file(&writable)?;
+        shard.execute_raw(&format!(
+            "UPDATE memories SET content = 'next write' WHERE id = '{MEM_A}'"
+        ))?;
+        assert_eq!(
+            workspace_generation(&shard, WSP_A)?.generation,
+            a.generation + 1
+        );
+        let error = verify_shard_inventory(&shard, workspace, None, Some(&a))
+            .expect_err("same row counts cannot prove the revision matches");
+        assert!(error.to_string().contains("Shard workspace generation"));
         Ok(())
     }
 
@@ -3486,7 +3671,7 @@ mod tests {
             .first_mut()
             .ok_or("missing test curation policy")?;
         changed.auto_promote_enabled = !changed.auto_promote_enabled;
-        let error = verify_shard_inventory(&shard_a, workspace_a, Some(&different))
+        let error = verify_shard_inventory(&shard_a, workspace_a, Some(&different), None)
             .expect_err("an old copy with the same policy count must fail verification");
         assert!(error.to_string().contains("curation policies"));
         drop(shard_a);
@@ -3635,13 +3820,22 @@ mod tests {
         let policies = preserved
             .list_curation_ttl_policies()
             .map_err(|error| error.to_string())?;
+        let workspace = &inconsistent.workspaces[0];
+        let generation = workspace_generation(&preserved, &workspace.workspace_id)
+            .map_err(|error| error.to_string())?;
         drop(preserved);
         let catalog = DbConnection::open_memory().map_err(|error| error.to_string())?;
         ensure_catalog_schema(&catalog).map_err(|error| error.to_string())?;
-        let workspace = &inconsistent.workspaces[0];
-        let error =
-            copy_workspace_to_shard(plan, workspace, &image, &tables, Some(&policies), &catalog)
-                .expect_err("copy must verify the actual row count before committing");
+        let error = copy_workspace_to_shard(
+            plan,
+            workspace,
+            &image,
+            &tables,
+            Some(&policies),
+            Some(&generation),
+            &catalog,
+        )
+        .expect_err("copy must verify the actual row count before committing");
         assert!(
             error
                 .to_string()
