@@ -2256,8 +2256,7 @@ def _corpus_witnesses(report: dict[str, Any]) -> tuple[dict, list, dict, dict]:
     def read(path: pathlib.Path) -> dict:
         if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
             raise ValueError("missing or indirect corpus witness")
-        return json.loads(path.read_bytes(), object_pairs_hook=_unique_json_object,
-                          parse_constant=_reject_json_constant)
+        return probe.strict_json(path.read_bytes())
 
     def rows(name: str, table: str, count: int) -> list:
         # Hash the bytes actually parsed, even if the file changes during replay.
@@ -2506,6 +2505,10 @@ def verify_measurements(report: dict, observations: dict, bindings: dict | None 
         rows = report["per_query"]
         same([q["id"] for q in rows], [q["id"] for q in queries], "query order")
         metrics = report["metrics"]
+        # A policy may omit concept scoring. Search, packs, citations and
+        # proposals still need the same independently inspected inventory.
+        if bindings is None:
+            bindings = _corpus_witnesses(report)[3]
         measure, remaining = probe.retained_measurements(report)
         sources = report["grading"]["session_sources"]
         counts = {row["path"]: row["message_count"] for row in manifest["sessions"]}
@@ -2518,14 +2521,13 @@ def verify_measurements(report: dict, observations: dict, bindings: dict | None 
         def pack(name, query):
             code, payload, seconds = measure(name, ["pack", query, "--max-tokens", str(maximum)])
             items = probe.measured_rows("pack", code, payload, "")
-            if bindings is not None:
-                probe.check_recovered_evidence(bindings, "pack", items)
+            locations = probe.observed_locations("pack", items, bindings, sources, counts)
             data = payload["data"]
             same(data["request"]["query"], query, "pack task")
             same(data["pack"]["query"], query, "packed query")
             same(data["request"]["maxTokens"], maximum, "requested token budget")
             useful, used = probe.pack_token_counts(data, items, maximum)
-            return items, seconds, useful, used, payload
+            return items, locations, seconds, useful, used, payload
 
         scenarios = {row["path"]: row["scenario"] for row in manifest["sessions"]}
         credited = packed = scenario_hits = answered = relevant_answers = 0
@@ -2545,24 +2547,21 @@ def verify_measurements(report: dict, observations: dict, bindings: dict | None 
                  [sorted(probe.labels_hit(loc, originals)) for loc in locations[:5]], "original search labels")
             same(row["search_top_10_labels"], [sorted(probe.labels_hit(loc, labels)) for loc in locations],
                  "search rankings")
-            if bindings is not None or "search_top_ids" in row:
-                same(row["search_top_ids"], [hit["docId"] for hit in hits[:5]], "search identities")
-            items, seconds, useful, used, response = pack("pack." + query["id"], query["query"])
+            same(row["search_top_ids"], [hit["docId"] for hit in hits[:5]], "search identities")
+            items, pack_locs, seconds, useful, used, response = pack("pack." + query["id"], query["query"])
             pack_times.append(seconds)
             same(row["pack_seconds"], seconds, "pack time")
             same(row["pack_degraded"], sorted(probe.degraded_codes(response.get("degraded"))), "pack degradation")
             relevant = {manifest["labels"][k]["slug"] for k in query["relevant"]}
             paths = {manifest["labels"][k]["path"] for k in query["relevant"]}
-            if bindings is not None or "pack_evidence_ids" in row:
-                same([item.get("evidenceSpanId") for item in items], row["pack_evidence_ids"], "evidence")
-            if bindings is not None:
+            same([item.get("evidenceSpanId") for item in items], row["pack_evidence_ids"], "evidence")
+            if "eligible_concepts" in metrics or "concepts" in row:
                 held_out = relevant & probe.REPLICATION_INCIDENTS
                 if held_out and held_out != relevant:
                     raise ValueError("query mixes incident partitions")
                 same(row["concepts"]["incident_split"], "replication" if held_out else "development",
                      "incident partition")
-            for item, reported in zip(items, row["pack_items"], strict=True):
-                loc = probe.locate(item, sources, counts)
+            for item, loc, reported in zip(items, pack_locs, row["pack_items"], strict=True):
                 content = item["content"]
                 expected = dict(locator=loc, tokens=item["estimatedTokens"], preview=content[:120],
                                 chars=len(content), scaffold=round(probe.scaffold_ratio(content), 3),
@@ -2580,10 +2579,10 @@ def verify_measurements(report: dict, observations: dict, bindings: dict | None 
                 response, query["query"], bindings, sources, counts, root / "corpus")
             abstained = response["data"]["abstained"]
             same(row["ask_seconds"], seconds, "Ask wall time")
-            if bindings is not None:
+            if "eligible_concepts" in metrics or "concepts" in row:
                 same(row["concepts"]["abstained"], abstained, "Ask decision")
-                same(row["citation_ids"], [c.get("evidenceId") for c in citations], "Ask evidence")
-                same(row["citation_locators"], cited, "Ask locations")
+            same(row["citation_ids"], [c.get("evidenceId") for c in citations], "Ask evidence")
+            same(row["citation_locators"], cited, "Ask locations")
             if not abstained:
                 answered += 1
                 relevant_answers += any(probe.labels_hit(loc, labels) & set(query["relevant"]) for loc in cited)
@@ -2617,10 +2616,7 @@ def verify_measurements(report: dict, observations: dict, bindings: dict | None 
         if not packed or 20 * credited < 19 * packed:
             raise ValueError("insufficient useful pack tokens")
         same(metrics["UTR"], probe.token_ratio(credited, packed), "useful-token ratio")
-        # A proposal score still needs the inspected evidence when the policy
-        # did not already request concept coverage.
-        review_bindings = bindings if bindings is not None else _corpus_witnesses(report)[3]
-        learning = probe.learn_metrics(measure, manifest, sources, judgments, review_bindings)
+        learning = probe.learn_metrics(measure, manifest, sources, judgments, bindings)
         if not learning["PAP"].get("proposals") or any("status" in row for row in learning["detail"]):
             raise ValueError("incomplete judged proposal population")
         same(report["learn"], learning, "judged arcs")
@@ -2637,12 +2633,11 @@ def verify_measurements(report: dict, observations: dict, bindings: dict | None 
             first = queries[0]
             latency = metrics["TTFUC"]
             for state in ("cold_seconds", "warm_seconds"):
-                items, seconds, _, _, response = pack("first_pack." + state, first["query"])
+                _, pack_locs, seconds, _, _, response = pack("first_pack." + state, first["query"])
                 same(latency[state], seconds, "first-use wall time")
                 same(latency[state.removesuffix("_seconds") + "_path"], probe.first_pack_path(response["data"]),
                      "first-use retrieval path")
-                if not any(probe.labels_hit(probe.locate(item, sources, counts), labels)
-                           & set(first["relevant"]) for item in items):
+                if not any(probe.labels_hit(loc, labels) & set(first["relevant"]) for loc in pack_locs):
                     raise ValueError("first-use pack lacks relevant evidence")
             if latency.get("useful") is not True:
                 raise ValueError("missing first-use evidence")
@@ -2739,12 +2734,18 @@ def verify_corpus_receipt(
     if missing:
         raise ValueError(f"missing enforced corpus outcomes: {sorted(missing)}")
     bindings = None
-    if "eligible_concepts" in report["metrics"] or any(
-            name.endswith("_concept_completeness") for name in ids):
+    score_concepts = "eligible_concepts" in report["metrics"] or any(
+        name.endswith("_concept_completeness") for name in ids)
+    replay_required = score_concepts or bool({
+        "real_corpus_pack_usefulness_utr", "real_corpus_hook_budget", "real_corpus_wcs_slope",
+        "real_corpus_retention", "real_corpus_learn_quality", "real_corpus_latency",
+    } & ids)
+    if replay_required:
         if (report["candidate_identity"].get("binary_sha256") != binary_sha
                 or report["grading"].get("probe_sha256") != _sha256_bytes(_committed_blob(
                     repo_root, source["gitCommit"], "scripts/real_shape_corpus/probe.py"))):
             raise ValueError("candidate executable or probe differs from the measured run")
+    if score_concepts:
         totals, bindings = verify_concept_coverage(report)
         _verify_concept_floors(totals, checks)
     if (
@@ -2763,10 +2764,7 @@ def verify_corpus_receipt(
     if "real_corpus_learn_quality" in observations:
         _verify_proposal_quality(report["metrics"]["PAP"], observations["real_corpus_learn_quality"])
     # An extra enforced claim needs the same witnesses as a mandatory one.
-    if bindings is not None or {
-        "real_corpus_pack_usefulness_utr", "real_corpus_hook_budget", "real_corpus_wcs_slope",
-        "real_corpus_retention", "real_corpus_learn_quality", "real_corpus_latency",
-    } & ids:
+    if replay_required:
         verify_measurements(report, observations, bindings)
     if "real_corpus_wcs_slope" in observations:
         verify_write_cost(report, policy, repo_root)
@@ -3451,8 +3449,13 @@ def self_test() -> int:
         unsupported_quality["enforced_checks"]["checks"].append(
             dict(check="real_corpus_pack_usefulness_utr", state="enforce", passed=True, observed=1.0))
         unsupported_quality["enforced_checks"]["enforced_count"] += 1
-        corpus_refused("a perfect character ratio is insufficient without retained pack observations",
-                       unsupported_quality)
+        try:
+            verify_corpus_receipt(unsupported_quality, populated, auxiliary, cand_repo)
+        except ValueError as exc:
+            check("standalone usefulness requires a bound candidate before replay",
+                  "candidate executable or probe differs" in str(exc))
+        else:
+            check("standalone usefulness requires a bound candidate before replay", False)
         unsupported_slope = copy.deepcopy(corpus)
         unsupported_slope["metrics"]["WCS"] = {"slope": 0.0}
         unsupported_slope["enforced_checks"]["checks"].append(

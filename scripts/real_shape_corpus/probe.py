@@ -3154,10 +3154,9 @@ def main():
                 rc, pk, elapsed = measure("first_pack." + state, ["pack", task, "--max-tokens", str(args.pack_tokens)])
                 items = measured_rows("pack", rc, pk, "")
                 pack_token_counts(pk["data"], items, args.pack_tokens)
-                if inventory is not None:
-                    check_recovered_evidence(inventory, "pack", items)
-                useful.append(any(labels_hit(locate(item, path_by_session, record_counts), equivalents)
-                                  & set(first["relevant"]) for item in items))
+                # A useful first hit must not hide an unrelated later row.
+                locations = observed_locations("pack", items, inventory, path_by_session, record_counts)
+                useful.append(any(labels_hit(loc, equivalents) & set(first["relevant"]) for loc in locations))
                 first_use[state] = elapsed
                 first_use[state.removesuffix("_seconds") + "_path"] = first_pack_path(pk["data"])
             first_use["useful"] = all(useful)
@@ -3192,8 +3191,7 @@ def main():
             useful, used = pack_token_counts(pk["data"], items, args.pack_tokens)
             useful_tokens += useful
             total_tokens += used
-            if inventory is not None:
-                check_recovered_evidence(inventory, "pack", items)
+            pack_locs = observed_locations("pack", items, inventory, path_by_session, record_counts)
             if args.expect_fast_model_id is not None and "embed_model_unavailable" in degraded_codes(
                     [sp.get("degraded"), pk.get("degraded")]):
                 raise Harness(f"embedding unavailable during query {q['id']}", "embedding_identity_mismatch")
@@ -3201,10 +3199,9 @@ def main():
             q_items = []
             q_relevant = set()
             seen_locations = set()
-            for item in items:
+            for item, loc in zip(items, pack_locs, strict=True):
                 content = item.get("content") or ""
                 ratio = scaffold_ratio(content)
-                loc = locate(item, path_by_session, record_counts)
                 if loc is not None:
                     if loc in seen_locations:
                         identity_error("pack repeated the same exact evidence location")
@@ -3694,7 +3691,8 @@ def exact_record_self_test(scratch, arm, healthy_metrics):
     summary_hit = {"docId": sid, "metadata": {}}
     arm("known session summary gets no line credit",
         observed_locations("search", [summary_hit], {}, session_paths, counts) == [None])
-    for surface, item in (("search", {"docId": "sess_unknown"}), ("citation", summary_hit)):
+    for surface, item in (("search", {"docId": "sess_unknown"}), ("citation", summary_hit),
+                          ("pack", {"memoryId": "mem_" + "0" * 26})):
         try:
             observed_locations(surface, [item], {}, session_paths, counts)
         except Harness:
