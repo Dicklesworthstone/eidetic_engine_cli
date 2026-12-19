@@ -1591,6 +1591,15 @@ run_semantic_first_use_smoke() {
     fi
     TMP="$scratch"
   fi
+  # macOS commonly spells the temporary parent /var or /tmp. The CLI
+  # refuses configuration below a symlink, even for a missing config.
+  # Resolve only our fresh directory, before creating any child roots.
+  local physical
+  if [ -L "$TMP" ] || ! physical=$(CDPATH='' cd -P -- "$TMP" && pwd -P) || [ ! "$physical" -ef "$TMP" ]; then
+    semantic_smoke_fail_or_warn "Semantic first-use smoke could not resolve its temporary directory"
+    return $?
+  fi
+  TMP="$physical"
   local smoke_ws archive rerank_url level kind content
   local receipts="$TMP/semantic-first-use/receipts.jsonl"
   local query="release installer model bootstrap cargo formatting before publishing"
@@ -1922,7 +1931,9 @@ else
   fi
 fi
 
-TMP=$(mktemp -d)
+# An explicit template keeps downloads on TMPDIR even when the system
+# mktemp defaults to a different per-user directory.
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/ee-install.XXXXXXXX")
 
 # ───────────────────────────────────────────────────────────────────────────
 # Download or build

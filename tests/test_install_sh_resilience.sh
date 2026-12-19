@@ -111,19 +111,29 @@ done
 
 echo "=== Semantic smoke isolation ==="
 test_smoke_isolation() (
-  TMP="$HARNESS_TMP/smoke $1"
-  mkdir -p "$TMP" || exit 1
-  export HOME="$TMP/parent" XDG_DATA_HOME="$TMP/parent/data"
+  local parent="$HARNESS_TMP/physical $1"
+  mkdir -p "$parent/scratch" || exit 1
+  parent=$(CDPATH='' cd -P -- "$parent" && pwd -P) || exit 1
+  ln -s "$parent" "$HARNESS_TMP/alias $1" || exit 1
+  TMP="$HARNESS_TMP/alias $1/scratch"
+  local observer="$parent/scratch/observe"
+  if [[ "$1" == warn ]]; then
+    # Reuse allocates its own scratch below the same aliased parent.
+    export TMPDIR="$HARNESS_TMP/alias $1"
+    TMP=""
+  fi
+  export HOME="$parent/parent" XDG_DATA_HOME="$parent/parent/data"
   export EE_DATABASE_PATH="$HOME/parent.db" EE_INDEX_DIR="$HOME/index" EE_MAX_OUTPUT_TOKENS=3
-  export EE_EMBED_MODEL_DIR="$TMP/explicit cache" EE_EMBED_DOWNLOAD=off
+  export EE_EMBED_MODEL_DIR="$parent/explicit cache" EE_EMBED_DOWNLOAD=off
   export EE_INSTALL_SEMANTIC_SMOKE="$1"
   ee_curl() { return 0; }
   # Observe the installer child, then deliberately fail the fetch. No model
   # download or synthetic retrieval success is needed to check the boundary.
-  cat > "$TMP/observe" <<'CHILD'
+  cat > "$observer" <<'CHILD'
 #!/usr/bin/env bash
 set -eu
 base=${0%/*}
+base=${base%/*}
 for root in "$HOME" "$USERPROFILE" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" \
             "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$TMPDIR"; do
   [[ "$root" == "$base/"* && "$root" != "$base/parent"* && -d "$root" ]] || exit 1
@@ -140,11 +150,11 @@ else
   exit 1
 fi
 CHILD
-  chmod +x "$TMP/observe" || exit 1
+  chmod +x "$observer" || exit 1
   result=0
-  OFFLINE=0 run_semantic_first_use_smoke "$TMP/observe" || result=$?
-  [[ "$result" == "$2" && "$(cat "$TMP/observations")" == $'init\nfetch' &&
-     "$EE_DATABASE_PATH" == "$TMP/parent/parent.db" && ! -e "$TMP/parent" ]]
+  OFFLINE=0 run_semantic_first_use_smoke "$observer" || result=$?
+  [[ "$result" == "$2" && "$(cat "$parent/observations")" == $'init\nfetch' &&
+     "$EE_DATABASE_PATH" == "$parent/parent/parent.db" && ! -e "$parent/parent" ]]
 )
 expect_result success "required smoke isolates child storage and propagates a fetch failure" test_smoke_isolation require 1
 expect_result success "optional smoke isolates child storage and warns on fetch failure" test_smoke_isolation warn 0
