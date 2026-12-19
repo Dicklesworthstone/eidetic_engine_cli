@@ -582,13 +582,15 @@ partial, the output must say which capability was missing and what that means.
 ### Release Installer Model Smoke
 
 Release Unix packaging lanes set `EE_INSTALL_SEMANTIC_SMOKE=require` when invoking
-`install.sh`. That opt-in smoke creates a temporary workspace,
+`install.sh`. That opt-in smoke uses Python 3 to validate the JSON from each
+command in a temporary workspace. It
 downloads the pinned `rerank-default-v1` archive, registers it through the
 manifest-verifying `ee model fetch --from-file` path, stores five retrieval
 candidates, and rebuilds the index. It requires `ee model status --json` to report
 `data.modelLifecycle.semanticReadiness.state == "available"` and
 `mode == "semantic"`. It then requires `ee search --json` to report five
-model-backed results with `data.rerank.mode == "reranked"`, positive rerank
+distinct model-backed results matching the IDs and content of those five
+writes, with `data.rerank.mode == "reranked"`, positive rerank
 scores in the documented unit interval, per-result `scoreKind == "reranked"`,
 and no `rerank_model_unavailable` degradation. This proves a default
 online release can perform both the one-time Model2Vec download and native

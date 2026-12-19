@@ -57,6 +57,58 @@ load_real_install_sh_functions() {
 
 load_real_install_sh_functions
 
+echo "=== Release payload selection ==="
+test_payload() (
+  local layout="$1" sub
+  TMP="$HARNESS_TMP/archive $layout"
+  sub="$TMP/extract/"$'wrapped\nrelease'
+  mkdir -p "$sub" || exit 1
+  case "$layout" in
+    missing) ;;
+    empty) : > "$sub/ee" || exit 1 ;;
+    symlink) ln -s "$INSTALL_SH" "$sub/ee" || exit 1 ;;
+    *) printf 'payload\n' > "$sub/ee" || exit 1 ;;
+  esac
+  case "$layout" in
+    executable|empty|mixed|duplicate) chmod 700 "$sub/ee" || exit 1 ;;
+  esac
+  case "$layout" in
+    mixed|duplicate|two_plain) printf 'other\n' > "$TMP/extract/ee" || exit 1 ;;
+    partial) find() { printf '%s\0' "$sub/ee"; return 1; } ;;
+  esac
+  if [[ "$layout" == duplicate ]]; then chmod 700 "$TMP/extract/ee" || exit 1; fi
+  if select_extracted_binary; then
+    [[ "$layout" == executable || "$layout" == repair ]] || exit 1
+    [[ "$BIN" == "$sub/ee" && -x "$BIN" && "$(cat "$BIN")" == payload ]]
+  else
+    [[ "$layout" != executable && "$layout" != repair && -z "$BIN" ]]
+  fi
+)
+for layout in executable repair empty missing duplicate mixed two_plain symlink partial; do
+  expect_result success "release payload selection: $layout" test_payload "$layout"
+done
+
+test_destination() (
+  local root="$HARNESS_TMP/destination $1" status=0
+  mkdir -p "$root/home" "$root/bin" || exit 1
+  case "$1" in
+    directory) mkdir "$root/bin/ee" || exit 1 ;;
+    dangling) ln -s "$root/missing" "$root/bin/ee" || exit 1 ;;
+    linked)
+      printf '#!/bin/sh\necho invoked >> "$HOME/log"\necho "ee 0.20.1"\n' > "$root/other" || exit 1
+      chmod 700 "$root/other" && ln -s "$root/other" "$root/bin/ee" || exit 1 ;;
+  esac
+  env -i PATH="$PATH" HOME="$root/home" TMPDIR="$root" EE_INSTALLER_AGENT_VERSIONS=0 \
+    "$BASH" "$INSTALL_SH" --version v0.20.1 --dest "$root/bin" --offline --no-gum --no-configure \
+    > "$root/log" 2>&1 || status=$?
+  cat "$root/log"
+  [[ "$status" == 1 && ! -e "$root/home/log" && ! -e "$root/bin/ee/ee" ]] &&
+    grep -qF "Expected a regular file or an unused path at $root/bin/ee" "$root/log"
+)
+for layout in directory dangling linked; do
+  expect_result success "reject $layout destination before executing it" test_destination "$layout"
+done
+
 echo "=== Semantic smoke isolation ==="
 test_smoke_isolation() (
   TMP="$HARNESS_TMP/smoke $1"
@@ -80,6 +132,7 @@ done
 [[ "$EE_EMBED_DOWNLOAD" == off ]] || exit 1
 if [[ "$1" == init && "$EE_EMBED_MODEL_DIR" == "$base/explicit cache" ]]; then
   printf 'init\n' >> "$base/observations"
+  echo '{"schema":"ee.response.v2","success":true,"data":{"command":"init","status":"created","dryRun":false,"actionErrors":[]}}'
 elif [[ "$3" == model && "$4" == fetch && -z "${EE_EMBED_MODEL_DIR+set}" ]]; then
   printf 'fetch\n' >> "$base/observations"
   exit 1
@@ -102,7 +155,7 @@ test_diagnostic_only_fetch() (
   ee_curl() { return 0; }
   semantic_smoke_ee() {
     case "$2" in
-      init) return 0 ;;
+      init) echo '{"schema":"ee.response.v2","success":true,"data":{"command":"init","status":"created","dryRun":false,"actionErrors":[]}}' ;;
       --workspace)
         echo '{"success":false}'
         echo '{"success":true,"schema":"ee.model_fetch.v2","modelId":"rerank-default-v1","modelPurpose":"reranker","registryEntry":{"status":"available"}}' >&2 ;;
@@ -115,6 +168,67 @@ test_diagnostic_only_fetch() (
   [[ "$status" == 1 ]] && grep -qF 'model fetch did not return an available reranker' "$TMP/log"
 )
 expect_result success "a diagnostic cannot supply the missing model fetch result" test_diagnostic_only_fetch
+
+test_smoke_receipts() (
+  local fault="$1" root="$HARNESS_TMP/receipts $1"
+  mkdir -p "$root" || exit 1
+  # Exercise the shipped JSON reader on isolated response documents. A
+  # fixture proves rejection behavior only, never actual model availability.
+  python3 -IBS - "$root" "$fault" <<'PY' || exit 1
+import json
+import sys
+from pathlib import Path
+
+root, fault = Path(sys.argv[1]), sys.argv[2]
+hits = []
+for n in range(5):
+    memory = "mem_%026d" % n
+    content = "seed %d" % n
+    write = dict(command="remember", memoryId=memory, content=content, level="semantic", kind="fact",
+                 persisted=True, dry_run=False, indexStatus="indexed")
+    (root / str(n)).write_text(json.dumps(dict(schema="ee.response.v2", success=True, data=write)))
+    hits.append(dict(memoryId=memory, docId=memory, content=content, scoreKind="reranked", rerankScore=1 - n / 10))
+posture = dict(schema="ee.rerank_posture.v1", mode="reranked", configured="auto", available=True,
+               scoreKind="reranked", topK=5, rerankScoreCount=5, degradedCode=None)
+data = dict(command="search", query="query", status="success", embed_backend="neural_local", errors=[],
+            resultCount=5, results=hits, rerank=posture, degraded=[],
+            metrics=dict(returnedCount=5, fieldCoverage=dict(rerankScoreCount=5)))
+response = dict(schema="ee.response.v2", success=True, data=data)
+if fault == "duplicate":
+    hits[-1] = hits[0]
+elif fault == "foreign":
+    hits[0]["memoryId"] = hits[0]["docId"] = "mem_" + "1" * 26
+elif fault == "content":
+    hits[0]["content"] = hits[1]["content"]
+elif fault == "misplaced":
+    data["rerankScore"] = hits[0].pop("rerankScore")
+elif fault == "boolean":
+    hits[0]["rerankScore"] = True
+elif fault == "zero":
+    hits[0]["rerankScore"] = 0
+elif fault == "nested":
+    response["success"], data["success"] = False, True
+elif fault == "fallback":
+    data["embed_backend"] = "hash"
+elif fault == "count":
+    data["metrics"]["fieldCoverage"]["rerankScoreCount"] = 4
+elif fault == "degraded":
+    data["degraded"] = [dict(code="rerank_model_unavailable")]
+(root / "search").write_text(json.dumps(response) + (" extra" if fault == "trailing" else ""))
+PY
+  local n
+  for n in 0 1 2 3 4; do
+    semantic_smoke_check remember semantic fact "seed $n" < "$root/$n" >> "$root/seeds" || exit 1
+  done
+  if semantic_smoke_check search query "$root/seeds" < "$root/search"; then
+    [[ "$fault" == valid ]]
+  else
+    [[ "$fault" != valid ]]
+  fi
+)
+for fault in valid duplicate foreign content misplaced boolean zero nested fallback count degraded trailing; do
+  expect_result success "reranked results match five writes ($fault)" test_smoke_receipts "$fault"
+done
 
 test_matching_smoke() (
   local mode="$1" expected="$2" root="$HARNESS_TMP/matching $1" status=0
@@ -209,9 +323,18 @@ CHILD
     [[ "$(cat "$target")" == previous ]] || exit 1
   done
   CASE=valid install_completions_for_shell zsh || exit 1
-  [[ "$(cat "$target")" == '#compdef ee' ]]
+  [[ "$(cat "$target")" == '#compdef ee' ]] || exit 1
+  local bash_target="$XDG_DATA_HOME/bash-completion/completions/ee"
+  local fish_target="$DEST/config/fish/completions/ee.fish"
+  export XDG_CONFIG_HOME="$DEST/config"
+  mkdir -p "$(dirname "$bash_target")" "$(dirname "$fish_target")" || exit 1
+  printf 'unrelated\n' > "$DEST/other" || exit 1
+  ln -s "$DEST/other" "$bash_target" && ln "$DEST/other" "$fish_target" || exit 1
+  if CASE=valid install_completions_for_shell bash; then exit 1; fi
+  if CASE=valid install_completions_for_shell fish; then exit 1; fi
+  [[ "$(cat "$DEST/other")" == unrelated ]]
 )
-expect_result success "verify checks stdout and failed completions preserve working scripts" test_installer_child_output
+expect_result success "verify checks stdout and completions preserve working scripts and links" test_installer_child_output
 
 echo "=== Release discovery ==="
 OWNER="Dicklesworthstone"

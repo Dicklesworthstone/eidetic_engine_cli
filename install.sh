@@ -41,7 +41,7 @@
 #   EE_INSTALL_REQUIRE_KEYLESS
 #                      set to 1 for the historical v0.13.0 Sigstore policy only
 #   EE_INSTALL_SEMANTIC_SMOKE
-#                      warn|require: prove Model2Vec + native reranker first use
+#                      warn|require: prove Model2Vec + native reranker first use (needs python3)
 #   EE_INSTALL_RERANK_MODEL_URL
 #                      alternate reranker archive URL for the first-use smoke;
 #                      bytes must still match the manifest embedded in ee
@@ -459,7 +459,8 @@ Environment variables:
   EE_INSTALL_REQUIRE_KEYLESS=1
                      require historical v0.13.0 Sigstore verification (only that tag)
   EE_INSTALL_SEMANTIC_SMOKE=warn|require
-                     run the Model2Vec + native-reranker first-use smoke; require fails closed
+                     run the Model2Vec + native-reranker first-use smoke (needs python3)
+                     require fails closed, warn reports a failed or unavailable check
   EE_INSTALL_RERANK_MODEL_URL=URL
                      alternate reranker archive URL for that smoke (embedded hashes still apply)
   HTTPS_PROXY        Proxy URL honored on every curl call
@@ -977,6 +978,16 @@ check_write_permissions() {
   fi
 }
 
+check_binary_destination() {
+  # install(1) treats an existing directory as a request to copy *into*
+  # it. A link can also redirect the version probe or replacement.
+  local target="$DEST/$BINARY"
+  if [ -L "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then
+    err "Expected a regular file or an unused path at $target"
+    return 1
+  fi
+}
+
 check_existing_install() {
   if [ -x "$DEST/$BINARY" ]; then
     local current
@@ -1130,6 +1141,11 @@ install_completions_for_shell() {
   # A failed generator may still print part of a script. Leave an existing
   # working completion alone until the child exits successfully.
   local generated
+  # A direct redirection would follow a symlink or truncate every hard link.
+  if [ -L "$target" ] || { [ -e "$target" ] && [ -z "$(find "$target" -prune -type f -links 1 -print)" ]; }; then
+    warn "Skipping linked or non-regular completion target $target"
+    return 1
+  fi
   if generated=$("$bin" completion "$shell" 2>/dev/null) \
      && [[ "$generated" =~ [^[:space:]] ]] \
      && printf '%s\n' "$generated" > "$target"; then
@@ -1482,12 +1498,87 @@ semantic_smoke_ee() {
     "${inputs[@]+"${inputs[@]}"}" "$@"
 }
 
+semantic_smoke_check() {
+  # Read one stdout document. A diagnostic, a nested success flag or a score
+  # outside data.results cannot stand in for the expected response. Only
+  # successful writes emit receipts, kept inside the private smoke directory.
+  python3 -IBS -c '
+import json
+import re
+import sys
+
+def require(condition):
+    if not condition:
+        raise SystemExit(1)
+
+def unique_object(pairs):
+    obj = dict(pairs)
+    require(len(obj) == len(pairs))
+    return obj
+
+stage, *args = sys.argv[1:]
+try:
+    response = json.load(sys.stdin, object_pairs_hook=unique_object)
+    require(response["schema"] == "ee.response.v2" and response["success"] is True)
+    data = response["data"]
+    if stage == "init":
+        require(data["command"] == "init" and data["status"] == "created"
+                and data["dryRun"] is False and data["actionErrors"] == [])
+    elif stage == "fetch":
+        require(data["schema"] == "ee.model_fetch.v2" and data["modelId"] == "rerank-default-v1"
+                and data["modelPurpose"] == "reranker" and data["registryEntry"]["status"] == "available")
+    elif stage == "remember":
+        memory = data["memoryId"]
+        require(data["command"] == "remember" and data["persisted"] is True and data["dry_run"] is False
+                and data["indexStatus"] == "indexed" and re.fullmatch(r"mem_[0-7][0-9A-HJKMNP-TV-Z]{25}", memory)
+                and [data["level"], data["kind"], data["content"]] == args)
+        print(json.dumps([memory, data["content"]]))
+    elif stage == "index":
+        require(data["command"] == "index_rebuild" and data["status"] == "success"
+                and data["dry_run"] is False and data["errors"] == [] and data["memories_indexed"] == 5)
+    elif stage == "config":
+        require(data["command"] == "config set" and data["applied"] is True
+                and [data["key"], data["value"]] == args)
+    elif stage == "model":
+        readiness = data["modelLifecycle"]["semanticReadiness"]
+        require(readiness["state"] == "available" and readiness["mode"] == "semantic")
+    elif stage == "search":
+        query, receipts = args
+        with open(receipts, encoding="utf-8") as stream:
+            seeds = [json.loads(line) for line in stream]
+        expected = dict(seeds)
+        require(len(seeds) == len(expected) == 5)
+        require(data["command"] == "search" and data["status"] == "success" and data["query"] == query
+                and data["embed_backend"] == "neural_local" and data["errors"] == [])
+        posture, metrics, hits = data["rerank"], data["metrics"], data["results"]
+        require(posture["schema"] == "ee.rerank_posture.v1" and posture["mode"] == "reranked"
+                and posture["configured"] == "auto" and posture["available"] is True
+                and posture["scoreKind"] == "reranked" and posture["topK"] == 5
+                and posture["degradedCode"] is None and isinstance(data["degraded"], list)
+                and all(issue["code"] != "rerank_model_unavailable" for issue in data["degraded"]))
+        require(isinstance(hits, list) and len(hits) == data["resultCount"] == metrics["returnedCount"]
+                == metrics["fieldCoverage"]["rerankScoreCount"] == posture["rerankScoreCount"] == 5)
+        for hit in hits:
+            score = hit["rerankScore"]
+            require(hit["scoreKind"] == "reranked" and type(score) in (float, int) and 0 < score <= 1)
+            require(hit["docId"] == hit["memoryId"] and expected.pop(hit["memoryId"]) == hit["content"])
+    else:
+        raise SystemExit(1)
+except (KeyError, OSError, TypeError, ValueError, RecursionError):
+    raise SystemExit(1)
+' "$@"
+}
+
 run_semantic_first_use_smoke() {
   local bin="$1"
   semantic_smoke_enabled || return 0
 
   if [ "$OFFLINE" = "1" ]; then
     semantic_smoke_fail_or_warn "Semantic first-use smoke requires network access; --offline was requested"
+    return $?
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    semantic_smoke_fail_or_warn "Semantic first-use smoke requires python3 to validate ee responses"
     return $?
   fi
   # Matching-version runs have no download directory. The same exit trap
@@ -1500,9 +1591,9 @@ run_semantic_first_use_smoke() {
     fi
     TMP="$scratch"
   fi
-  local smoke_ws archive rerank_url fetch_json status_json search_json compact
-  local rerank_score_matches reranked_kind_matches
-  local observed_rerank_scores observed_reranked_kinds
+  local smoke_ws archive rerank_url level kind content
+  local receipts="$TMP/semantic-first-use/receipts.jsonl"
+  local query="release installer model bootstrap cargo formatting before publishing"
   smoke_ws="$TMP/semantic-first-use-workspace"
   archive="$TMP/rerank-default-v1.tar.zst"
   rerank_url="${EE_INSTALL_RERANK_MODEL_URL:-https://github.com/Dicklesworthstone/eidetic_engine_cli/releases/download/rerank-default-v1/rerank-default-v1.tar.zst}"
@@ -1512,7 +1603,7 @@ run_semantic_first_use_smoke() {
   fi
 
   info "Running semantic + native-reranker first-use smoke (EE_INSTALL_SEMANTIC_SMOKE=$(semantic_smoke_mode))"
-  if ! semantic_smoke_ee "$bin" init --workspace "$smoke_ws" --json >/dev/null 2>&1; then
+  if ! semantic_smoke_ee "$bin" init --workspace "$smoke_ws" --json 2>/dev/null | semantic_smoke_check init; then
     semantic_smoke_fail_or_warn "Semantic first-use smoke failed during ee init"
     return $?
   fi
@@ -1523,22 +1614,11 @@ run_semantic_first_use_smoke() {
     return $?
   fi
 
-  fetch_json="$TMP/rerank-model-fetch.json"
   # Register the reranker in the temporary store, even when the embedding
   # model is being read from an explicitly configured shared cache. Only
   # stdout can supply machine results. Diagnostics may also contain JSON.
   if ! EE_EMBED_MODEL_DIR='' semantic_smoke_ee "$bin" --workspace "$smoke_ws" \
-        model fetch rerank-default --from-file "$archive" --json \
-        >"$fetch_json" 2>/dev/null; then
-    semantic_smoke_fail_or_warn "Native-reranker first-use smoke failed during ee model fetch"
-    return $?
-  fi
-  compact=$(tr -d '\n' <"$fetch_json")
-  if ! printf '%s' "$compact" | grep -Eq '"success"[[:space:]]*:[[:space:]]*true' \
-     || ! printf '%s' "$compact" | grep -Eq '"schema"[[:space:]]*:[[:space:]]*"ee.model_fetch.v2"' \
-     || ! printf '%s' "$compact" | grep -Eq '"modelId"[[:space:]]*:[[:space:]]*"rerank-default-v1"' \
-     || ! printf '%s' "$compact" | grep -Eq '"modelPurpose"[[:space:]]*:[[:space:]]*"reranker"' \
-     || ! printf '%s' "$compact" | grep -Eq '"registryEntry"[[:space:]]*:[[:space:]]*\{[^}]*"status"[[:space:]]*:[[:space:]]*"available"'; then
+        model fetch rerank-default --from-file "$archive" --json 2>/dev/null | semantic_smoke_check fetch; then
     semantic_smoke_fail_or_warn "Native-reranker first-use smoke model fetch did not return an available reranker"
     return $?
   fi
@@ -1552,8 +1632,7 @@ run_semantic_first_use_smoke() {
           --no-auto-link \
           --no-propose-candidates \
           --json \
-          "$content" \
-          >/dev/null 2>&1; then
+          "$content" 2>/dev/null | semantic_smoke_check remember "$level" "$kind" "$content" >> "$receipts"; then
       semantic_smoke_fail_or_warn "Semantic first-use smoke failed while seeding the reranker corpus"
       return $?
     fi
@@ -1565,65 +1644,31 @@ semantic|fact|EE_INSTALL_RERANK_NOISE_TWO release installer model bootstrap evid
 semantic|fact|EE_INSTALL_RERANK_NOISE_THREE release installer model bootstrap evidence notes that Rust ownership prevents memory-safety errors.
 EOF_RERANK_SMOKE
 
-  if ! semantic_smoke_ee "$bin" index rebuild --workspace "$smoke_ws" --json >/dev/null 2>&1; then
+  if ! semantic_smoke_ee "$bin" index rebuild --workspace "$smoke_ws" --json 2>/dev/null | semantic_smoke_check index; then
     semantic_smoke_fail_or_warn "Semantic first-use smoke failed during ee index rebuild"
     return $?
   fi
   if ! semantic_smoke_ee "$bin" config set search.rerank_top_k 5 \
-        --workspace "$smoke_ws" --json >/dev/null 2>&1; then
+        --workspace "$smoke_ws" --json 2>/dev/null | semantic_smoke_check config search.rerank_top_k 5; then
     semantic_smoke_fail_or_warn "Native-reranker first-use smoke failed to set rerank_top_k"
     return $?
   fi
   if ! semantic_smoke_ee "$bin" config set search.rerank auto \
-        --workspace "$smoke_ws" --json >/dev/null 2>&1; then
+        --workspace "$smoke_ws" --json 2>/dev/null | semantic_smoke_check config search.rerank auto; then
     semantic_smoke_fail_or_warn "Native-reranker first-use smoke failed to enable rerank auto mode"
     return $?
   fi
-  if ! status_json=$(semantic_smoke_ee "$bin" model status --workspace "$smoke_ws" --json 2>/dev/null); then
-    semantic_smoke_fail_or_warn "Semantic first-use smoke failed during ee model status"
-    return $?
-  fi
-
-  compact=$(printf '%s' "$status_json" | tr -d '\n')
-  if ! printf '%s' "$compact" | grep -Eq '"success"[[:space:]]*:[[:space:]]*true' \
-     || ! printf '%s' "$compact" | grep -Eq '"schema"[[:space:]]*:[[:space:]]*"ee.response.v2"' \
-     || ! printf '%s' "$compact" | grep -Eq '"semanticReadiness"[[:space:]]*:[[:space:]]*\{[^}]*"state"[[:space:]]*:[[:space:]]*"available"[^}]*"mode"[[:space:]]*:[[:space:]]*"semantic"'; then
+  if ! semantic_smoke_ee "$bin" model status --workspace "$smoke_ws" --json 2>/dev/null | semantic_smoke_check model; then
     semantic_smoke_fail_or_warn "Semantic first-use smoke did not reach semanticReadiness.state=available mode=semantic"
     return $?
   fi
 
-  if ! search_json=$(semantic_smoke_ee "$bin" search \
-        "release installer model bootstrap cargo formatting before publishing" \
+  if ! semantic_smoke_ee "$bin" search "$query" \
         --workspace "$smoke_ws" \
         --limit 5 \
         --relevance-floor 0 \
         --explain \
-        --json 2>/dev/null); then
-    semantic_smoke_fail_or_warn "Native-reranker first-use smoke failed during ee search"
-    return $?
-  fi
-  compact=$(printf '%s' "$search_json" | tr -d '\n')
-  rerank_score_matches=$(printf '%s' "$compact" \
-    | grep -Eo '"rerankScore"[[:space:]]*:[[:space:]]*[-+0-9.eE]+' || true)
-  reranked_kind_matches=$(printf '%s' "$compact" \
-    | grep -Eo '"scoreKind"[[:space:]]*:[[:space:]]*"reranked"' || true)
-  observed_rerank_scores=$(printf '%s\n' "$rerank_score_matches" \
-    | awk 'NF { count += 1 } END { print count + 0 }')
-  observed_reranked_kinds=$(printf '%s\n' "$reranked_kind_matches" \
-    | awk 'NF { count += 1 } END { print count + 0 }')
-  if ! printf '%s' "$compact" | grep -Eq '"success"[[:space:]]*:[[:space:]]*true' \
-     || ! printf '%s' "$compact" | grep -Eq '"schema"[[:space:]]*:[[:space:]]*"ee.rerank_posture.v1"' \
-     || ! printf '%s' "$compact" | grep -Eq '"mode"[[:space:]]*:[[:space:]]*"reranked"' \
-     || ! printf '%s' "$compact" | grep -Eq '"configured"[[:space:]]*:[[:space:]]*"auto"' \
-     || ! printf '%s' "$compact" | grep -Eq '"available"[[:space:]]*:[[:space:]]*true' \
-     || ! printf '%s' "$compact" | grep -Eq '"returnedCount"[[:space:]]*:[[:space:]]*5[,}]' \
-     || ! printf '%s' "$compact" | grep -Eq '"resultCount"[[:space:]]*:[[:space:]]*5[,}]' \
-     || ! printf '%s' "$compact" | grep -Eq '"rerankScoreCount"[[:space:]]*:[[:space:]]*5[,}]' \
-     || [ "$observed_rerank_scores" -ne 5 ] \
-     || [ "$observed_reranked_kinds" -ne 6 ] \
-     || ! printf '%s\n' "$rerank_score_matches" | awk -F: \
-          'NF { value = $NF + 0; if (!(value > 0 && value <= 1)) exit 1; count += 1 } END { if (count != 5) exit 1 }' \
-     || printf '%s' "$compact" | grep -q 'rerank_model_unavailable'; then
+        --json 2>/dev/null | semantic_smoke_check search "$query" "$receipts"; then
     semantic_smoke_fail_or_warn "Native-reranker first-use smoke did not produce five model-backed reranked results"
     return $?
   fi
@@ -1696,36 +1741,25 @@ ensure_rust() {
 }
 
 select_extracted_binary() {
-  local candidate
-  local executable_candidates=()
+  local candidate complete=0 executable_count=0
   local all_candidates=()
-
-  # NOTE: -perm -u+x (owner-execute) rather than -perm -111 — macOS tarballs
-  # historically ship the binary with mode 700, so requiring g+x/o+x falsely
-  # rejects a valid binary (see issue #4).
-  while IFS= read -r candidate; do
-    [ -n "$candidate" ] && executable_candidates+=("$candidate")
-  done < <(find "$TMP/extract" -maxdepth 3 -type f -name "$BINARY" -perm -u+x 2>/dev/null | LC_ALL=C sort)
-
-  if [ "${#executable_candidates[@]}" -eq 1 ]; then
-    BIN="${executable_candidates[0]}"
-    return 0
-  fi
-
-  if [ "${#executable_candidates[@]}" -gt 1 ]; then
-    err "Archive contains multiple executable '$BINARY' candidates:"
-    for candidate in "${executable_candidates[@]+"${executable_candidates[@]}"}"; do
-      err "  - ${candidate#"$TMP"/extract/}"
-    done
-    err "Refusing to choose by filesystem traversal order."
+  BIN=""
+  # Count every matching entry before repairing permissions. NUL framing
+  # preserves nested paths, including newlines. The final empty record is
+  # emitted only on success, so a partial find cannot select a winner.
+  while IFS= read -r -d '' candidate; do
+    if [ -z "$candidate" ]; then complete=1; break; fi
+    if [ -L "$candidate" ] || [ ! -f "$candidate" ]; then
+      err "Expected a regular '$BINARY' file in the release archive"
+      return 1
+    fi
+    all_candidates+=("$candidate")
+    if [ -x "$candidate" ]; then executable_count=$((executable_count + 1)); fi
+  done < <(find "$TMP/extract" -name "$BINARY" -print0 && printf '\0')
+  if [ "$complete" -ne 1 ]; then
+    err "Could not inspect the entire release archive"
     return 1
   fi
-
-  # Fallback for archives that carry the right file but omit owner-execute mode:
-  # accept exactly one candidate, log the repair, and fail loudly if chmod fails.
-  while IFS= read -r candidate; do
-    [ -n "$candidate" ] && all_candidates+=("$candidate")
-  done < <(find "$TMP/extract" -maxdepth 3 -type f -name "$BINARY" 2>/dev/null | LC_ALL=C sort)
 
   if [ "${#all_candidates[@]}" -eq 0 ]; then
     err "Binary '$BINARY' not found in archive after extraction"
@@ -1733,7 +1767,13 @@ select_extracted_binary() {
   fi
 
   if [ "${#all_candidates[@]}" -gt 1 ]; then
-    err "Archive contains multiple matching '$BINARY' candidates without owner-execute mode:"
+    if [ "$executable_count" -gt 1 ]; then
+      err "Archive contains multiple executable '$BINARY' candidates:"
+    elif [ "$executable_count" -eq 0 ]; then
+      err "Archive contains multiple matching '$BINARY' candidates without owner-execute mode:"
+    else
+      err "Archive contains both executable and non-executable '$BINARY' candidates:"
+    fi
     for candidate in "${all_candidates[@]+"${all_candidates[@]}"}"; do
       err "  - ${candidate#"$TMP"/extract/}"
     done
@@ -1741,7 +1781,14 @@ select_extracted_binary() {
     return 1
   fi
 
+  if [ ! -s "${all_candidates[0]}" ]; then
+    err "Binary '$BINARY' in the release archive is empty"
+    return 1
+  fi
   BIN="${all_candidates[0]}"
+  # macOS release archives may use mode 700. Group and other execute
+  # permissions are not required.
+  if [ -x "$BIN" ]; then return 0; fi
   warn "Extracted '$BINARY' lacks owner-execute mode; applying chmod u+x to ${BIN#"$TMP"/extract/}"
   if ! chmod u+x "$BIN" 2>/dev/null; then
     err "Binary '$BINARY' found but chmod u+x failed: ${BIN#"$TMP"/extract/}"
@@ -1798,6 +1845,7 @@ if [ "$REQUIRE_KEYLESS" = "1" ]; then
   fi
 fi
 
+check_binary_destination || exit 1
 check_existing_install
 
 # Install the cleanup trap BEFORE acquiring resources. The previous order
@@ -1915,6 +1963,7 @@ if [ "$FROM_SOURCE" -eq 1 ]; then
     [ -n "$discovered" ] && [ -x "$discovered/release/$BINARY" ] && SRC_BIN="$discovered/release/$BINARY"
   fi
   [ -x "$SRC_BIN" ] || { err "Build failed: $BINARY not produced at $SRC_BIN"; exit 1; }
+  check_binary_destination || exit 1
   install -m 0755 "$SRC_BIN" "$DEST/$BINARY"
   ok "Installed to $DEST/$BINARY (built from source)"
 else
@@ -1958,10 +2007,10 @@ else
     exit 1
   fi
 
-  BIN=""
   if ! select_extracted_binary; then
     exit 1
   fi
+  check_binary_destination || exit 1
   install -m 0755 "$BIN" "$DEST/$BINARY"
   ok "Installed to $DEST/$BINARY"
 fi

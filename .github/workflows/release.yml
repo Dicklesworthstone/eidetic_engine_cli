@@ -922,7 +922,7 @@ jobs:
         run: |
           set -eu
           apt-get update
-          apt-get install -y bash curl ca-certificates xz-utils
+          apt-get install -y bash curl ca-certificates xz-utils minisign python3
 
       - name: Download and install ee
         shell: bash
@@ -947,6 +947,10 @@ jobs:
     runs-on: macos-14
     timeout-minutes: 20
     steps:
+      - name: Check installer smoke prerequisites
+        run: |
+          command -v minisign >/dev/null || brew install minisign
+          python3 -IBS -c 'import json'
       - name: Download and install ee
         run: |
           set -euo pipefail

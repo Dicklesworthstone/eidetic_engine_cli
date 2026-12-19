@@ -1098,7 +1098,7 @@ fn all_build_and_install_paths_use_the_locked_franken_stack() -> TestResult {
 #[test]
 fn release_installer_model_smoke_is_pinned_and_fail_closed() -> TestResult {
     let (_, smoke_and_rest) = UNIX_INSTALLER
-        .split_once("run_semantic_first_use_smoke() {\n")
+        .split_once("semantic_smoke_check() {\n")
         .ok_or_else(|| "install.sh is missing its first-use model smoke".to_owned())?;
     let (smoke, _) = smoke_and_rest
         .split_once("\n# ───────────────────────────────────────────────────────────────────────────\n# Build-from-source helpers")
@@ -1108,21 +1108,25 @@ fn release_installer_model_smoke_is_pinned_and_fail_closed() -> TestResult {
         "EE_INSTALL_RERANK_MODEL_URL",
         "rerank-default-v1/rerank-default-v1.tar.zst",
         "model fetch rerank-default --from-file \"$archive\" --json",
-        "\"schema\"[[:space:]]*:[[:space:]]*\"ee.model_fetch.v2\"",
-        "\"modelId\"[[:space:]]*:[[:space:]]*\"rerank-default-v1\"",
-        "\"modelPurpose\"[[:space:]]*:[[:space:]]*\"reranker\"",
-        "\"registryEntry\"[[:space:]]*:[[:space:]]*\\{[^}]*\"status\"",
+        "run_semantic_first_use_smoke() {",
+        "semantic_smoke_check fetch",
+        "semantic_smoke_check remember",
+        "semantic_smoke_check model",
+        "semantic_smoke_check search \"$query\" \"$receipts\"",
+        r#"data["schema"] == "ee.model_fetch.v2""#,
+        r#"data["modelId"] == "rerank-default-v1""#,
+        r#"data["modelPurpose"] == "reranker""#,
+        r#"data["registryEntry"]["status"] == "available""#,
         "config set search.rerank_top_k 5",
         "config set search.rerank auto",
         "--limit 5",
         "--relevance-floor 0",
-        "\"mode\"[[:space:]]*:[[:space:]]*\"reranked\"",
-        "\"returnedCount\"[[:space:]]*:[[:space:]]*5[,}]",
-        "\"resultCount\"[[:space:]]*:[[:space:]]*5[,}]",
-        "\"rerankScoreCount\"[[:space:]]*:[[:space:]]*5",
-        "observed_rerank_scores",
-        "observed_reranked_kinds",
-        "value > 0 && value <= 1",
+        r#"posture["mode"] == "reranked""#,
+        r#"len(hits) == data["resultCount"] == metrics["returnedCount"]"#,
+        r#"metrics["fieldCoverage"]["rerankScoreCount"] == posture["rerankScoreCount"] == 5"#,
+        r#"hit["scoreKind"] == "reranked""#,
+        r#"expected.pop(hit["memoryId"]) == hit["content"]"#,
+        "0 < score <= 1",
         "rerank_model_unavailable",
         "Semantic + native-reranker first-use smoke passed",
     ] {
@@ -1245,8 +1249,9 @@ fn release_workflow_proves_checksums_bash_and_native_reranker_smoke() -> TestRes
     ensure(
         smoke.contains(
             "- name: Install dependencies\n        shell: sh\n        run: |\n          set -eu",
-        ) && smoke.contains("apt-get install -y bash curl ca-certificates xz-utils"),
-        "minimal release containers should bootstrap Bash without asking sh for pipefail",
+        ) && smoke
+            .contains("apt-get install -y bash curl ca-certificates xz-utils minisign python3"),
+        "minimal release containers need Bash, signature verification and the smoke JSON reader",
     )?;
     ensure_equal(
         smoke.matches("shell: bash\n").count(),
