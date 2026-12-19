@@ -2402,6 +2402,9 @@ impl PackSearchHandoff {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct SearchAuditFacts {
     floor_counts: RelevanceFloorCounts,
+    /// No candidates before filtering. Older handoffs lack this evidence.
+    #[serde(default)]
+    empty_retrieval: bool,
     kept: usize,
     dropped: usize,
     floor: f32,
@@ -2479,12 +2482,17 @@ impl SearchAuditFacts {
             ),
         );
         let top_score = hits.first().map(SearchHit::relevance_score);
-        if let Some(reason) = classify_search_query_miss(
+        let miss = classify_search_query_miss(
             self.floor_counts,
             self.floor,
             top_score,
             self.weak_semantic_top,
-        ) {
+        )
+        .or_else(|| {
+            (self.empty_retrieval && status == SearchStatus::NoResults && hits.is_empty())
+                .then_some(SearchQueryMissReason::EmptyResults)
+        });
+        if let Some(reason) = miss {
             let details = search_query_miss_audit_details(SearchQueryMissAuditDetails {
                 query_hash: &q_hash,
                 query: &options.query,
@@ -7135,8 +7143,8 @@ fn build_query_assist(
         top_score_after_floor,
         weak_semantic_top,
     )
-    .map(SearchQueryMissReason::as_str)
-    .or_else(|| (kept == 0).then_some("empty_results"))?;
+    .or_else(|| (kept == 0).then_some(SearchQueryMissReason::EmptyResults))?
+    .as_str();
     let mode = if explain {
         QueryAssistMode::Explain
     } else {
@@ -8849,6 +8857,7 @@ impl SearchAuditIdSource {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SearchQueryMissReason {
+    EmptyResults,
     NoRelevantResults,
     WeakQueryRecall,
     LowRecallAfterFloor,
@@ -8857,6 +8866,7 @@ enum SearchQueryMissReason {
 impl SearchQueryMissReason {
     const fn as_str(self) -> &'static str {
         match self {
+            Self::EmptyResults => "empty_results",
             Self::NoRelevantResults => "no_relevant_results",
             Self::WeakQueryRecall => "weak_query_recall",
             Self::LowRecallAfterFloor => "low_recall_after_floor",
@@ -8864,7 +8874,8 @@ impl SearchQueryMissReason {
     }
 }
 
-/// Classify a search as unmet demand, or `None` when it was satisfied.
+/// Classify weak or below-floor candidates. An empty retrieval needs
+/// separate evidence from before filtering, unavailable in floor counts.
 ///
 /// `weak_semantic_top` is `weak_semantic_evidence_top`'s verdict for the same
 /// hits. It is a separate input rather than something derived here because a
@@ -12662,6 +12673,7 @@ async fn run_search_inner_with_performance(
             };
             let runtime_fallback::Retrieval {
                 hits: mut raw_hits,
+                raw_candidate_count,
                 degraded: retrieval_degraded,
                 ..
             } = retrieval;
@@ -12796,6 +12808,26 @@ async fn run_search_inner_with_performance(
                 raw_hits.extend(global_hits);
                 sort_search_hits_by_score_order(&mut raw_hits);
             }
+            // Check native counts and supplemental hits before visibility,
+            // dedupe, floor and limit can hide a match. A refused or
+            // truncated retrieval cannot establish that the query missed.
+            let empty_retrieval = raw_candidate_count == 0
+                && !global_run.had_candidates
+                && raw_hits.is_empty()
+                && effective_limit > 0
+                && !options.query.trim().is_empty()
+                && !degraded.iter().any(|entry| {
+                    matches!(
+                        entry.code.as_str(),
+                        "index_missing"
+                            | "index_corrupt"
+                            | "index_incompatible"
+                            | "search_live_snapshot_unavailable"
+                            | "global_index_unavailable"
+                            | "scope_strict_excluded_evidence"
+                            | "search_filter_candidate_budget_exhausted"
+                    )
+                });
             // bd-search-warm-latency-0bh05: close this span at the dedupe, not
             // three operations later. `record_elapsed` is `start.elapsed()`, so
             // recording it after apply_live_evidence_visibility and
@@ -13080,6 +13112,7 @@ async fn run_search_inner_with_performance(
             // Pack retrieval and audit recording have independent lifecycles.
             let audit_facts = Some(SearchAuditFacts {
                 floor_counts,
+                empty_retrieval,
                 kept,
                 dropped,
                 floor,
@@ -16634,6 +16667,7 @@ struct GlobalSearchExecution<'a> {
 #[derive(Default)]
 struct GlobalSearchResult {
     hits: Vec<SearchHit>,
+    had_candidates: bool,
     applied: Option<SearchSourceMode>,
 }
 
@@ -17071,9 +17105,9 @@ async fn global_store_snapshot_frankensearch_hits(
     drop(generation_lease);
     let runtime_fallback::Retrieval {
         hits: mut raw_hits,
+        raw_candidate_count,
         degraded: retrieval_degraded,
         applied: global_applied,
-        ..
     } = match search_result {
         Ok(result) if result.applied == applied => result,
         Ok(mut result) if best_effort_hybrid && result.applied == SearchSourceMode::LexicalOnly => {
@@ -17109,6 +17143,7 @@ async fn global_store_snapshot_frankensearch_hits(
     supplement_global_tombstone_hits(cx, options, &memories, &mut raw_hits, degraded).await;
     trace.record_elapsed("search::globalTombstoneSnapshotRetrieve", historical_start);
     GlobalSearchResult {
+        had_candidates: raw_candidate_count > 0 || !raw_hits.is_empty(),
         hits: admit_global_store_search_hits(options, memories, raw_hits, preloaded_memories),
         applied: Some(global_applied),
     }
@@ -17201,6 +17236,7 @@ async fn retrieve_global_store_live_snapshot(
                 repair: None,
             });
             GlobalSearchResult {
+                had_candidates: !hits.is_empty(),
                 hits: admit_global_store_search_hits(options, memories, hits, preloaded_memories),
                 applied: Some(SearchSourceMode::LexicalOnly),
             }
@@ -36303,6 +36339,7 @@ mod tests {
         // cannot be what fires here, only the weak-semantic one.
         let hits = vec![synthetic_hit("mem_00000000000000000000000871", 0.30)];
         let facts = SearchAuditFacts {
+            empty_retrieval: false,
             floor_counts: RelevanceFloorCounts::new(50, 50),
             kept: hits.len(),
             dropped: 0,
@@ -36360,23 +36397,14 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn search_miss_fingerprints_reach_persisted_learning_gaps() -> TestResult {
-        let workspace = tempfile::Builder::new()
-            .prefix("ee-search-miss-fingerprints")
-            .tempdir()
-            .map_err(|error| error.to_string())?;
-        let root = workspace
-            .path()
-            .canonicalize()
-            .map_err(|error| error.to_string())?;
+    fn query_miss_fixture(root: &Path) -> Result<(DbConnection, String), String> {
         let marker = root.join(".ee");
         std::fs::create_dir(&marker).map_err(|error| error.to_string())?;
         let database_path = marker.join("ee.db");
         let connection =
             DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
         connection.migrate().map_err(|error| error.to_string())?;
-        let canonical = default_workspace_root(&root);
+        let canonical = default_workspace_root(root);
         let workspace_id = crate::core::curate::stable_workspace_id(&canonical);
         connection
             .insert_workspace(
@@ -36387,10 +36415,124 @@ mod tests {
                 },
             )
             .map_err(|error| error.to_string())?;
+        Ok((connection, workspace_id))
+    }
+
+    #[cfg(feature = "lexical-bm25")]
+    #[test]
+    fn empty_retrieval_reaches_learning_only_after_three_audited_misses() -> TestResult {
+        let workspace = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let root = workspace.path().canonicalize().map_err(|e| e.to_string())?;
+        let (writer, workspace_id) = query_miss_fixture(&root)?;
+        let _embedder = crate::core::index::install_test_hash_workspace_embedder(&workspace_id);
+        for (id, content) in [
+            ("mem_00000000000000000000000881", "widgetblue checkpoint"),
+            ("mem_00000000000000000000000882", "widgetred repair"),
+        ] {
+            writer
+                .insert_memory(id, &test_memory_input(&workspace_id, content))
+                .map_err(|e| e.to_string())?;
+        }
+        writer.close().map_err(|e| e.to_string())?;
+        let database = root.join(".ee/ee.db");
+        let index = root.join(".ee/index");
+        let hit = SearchOptions {
+            database_path: Some(database.clone()),
+            index_dir: Some(index.clone()),
+            query: "widgetred".to_owned(),
+            speed: SpeedMode::Instant,
+            no_global: true,
+            memory_scope: MemoryScope::Workspace,
+            ..fusion_config_test_options(&root)
+        };
+        let gaps = || {
+            crate::core::learn::show_gaps(&crate::core::learn::LearnGapsOptions {
+                workspace: root.clone(),
+                since: None,
+                limit: 10,
+            })
+            .map_err(|e| e.message())
+        };
+        // The unpublished index must not manufacture demand for a matching rule.
+        let live = run_search(&hit).map_err(|e| e.to_string())?;
+        assert_eq!(live.results.len(), 1);
+        let built = crate::core::index::rebuild_index(&crate::core::index::IndexRebuildOptions {
+            workspace_path: root.clone(),
+            database_path: Some(database.clone()),
+            index_dir: Some(index),
+            dry_run: false,
+        })
+        .map_err(|e| e.to_string())?;
+        assert!(built.errors.is_empty());
+        assert_eq!(
+            run_search(&hit).map_err(|e| e.to_string())?.results.len(),
+            1
+        );
+        let filtered =
+            run_search_with_filters(&hit, Some("decision"), &[]).map_err(|e| e.to_string())?;
+        assert_eq!(filtered.status, SearchStatus::NoResults);
+        let options = SearchOptions {
+            query: "missingnarwhalrecord".to_owned(),
+            relevance_floor: Some(0.99),
+            ..hit
+        };
+        let reader = DbConnection::open_file_read_only(&database).map_err(|e| e.to_string())?;
+        let read = run_search_with_read_connection(&options, &reader).map_err(|e| e.to_string())?;
+        assert_eq!(read.status, SearchStatus::NoResults);
+        reader.close().map_err(|e| e.to_string())?;
+        assert_eq!(gaps()?.scanned_miss_count, 0);
+        for count in 1..=3 {
+            let report = run_search(&options).map_err(|e| e.to_string())?;
+            assert_eq!(report.status, SearchStatus::NoResults);
+            let assist = report.query_assist.ok_or("missing query assistance")?;
+            assert_eq!(assist.candidate_count, 0);
+            assert_eq!(assist.weak_result_reason, "empty_results");
+            assert!(report.degraded.iter().all(|d| !matches!(
+                d.code.as_str(),
+                "no_relevant_results" | "low_recall_after_floor"
+            )));
+            let learned = gaps()?;
+            assert_eq!(learned.scanned_miss_count, count);
+            if count < 3 {
+                assert!(learned.gaps.is_empty());
+            } else {
+                assert_eq!(learned.cluster_count, 1);
+                let gap = learned.gaps.first().ok_or("no repeated search gap")?;
+                assert_eq!(gap.miss_count, count);
+                assert_eq!(gap.query_hash, audit_query_hash(&options.query));
+                assert_eq!(gap.reasons, ["empty_results"]);
+                assert!(gap.representative_redacted_queries.is_empty());
+            }
+        }
+        let reader = DbConnection::open_file_read_only(&database).map_err(|e| e.to_string())?;
+        let rows = reader
+            .list_audit_by_action(audit_actions::SEARCH_MISS_RECORDED, None)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            let details = row.details.ok_or("missing audit details")?;
+            assert!(!details.contains(&options.query));
+            let value: serde_json::Value =
+                serde_json::from_str(&details).map_err(|e| e.to_string())?;
+            assert_eq!(value["reason"], "empty_results");
+            assert_eq!(value["candidateCount"], 0);
+            assert_eq!(value["droppedBelowFloor"], 0);
+            assert_eq!(value["redaction"]["queryTextStored"], false);
+            assert_eq!(value["redaction"]["queryVectorStored"], false);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn search_miss_fingerprints_reach_persisted_learning_gaps() -> TestResult {
+        let workspace = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let root = workspace.path().canonicalize().map_err(|e| e.to_string())?;
+        let (connection, _) = query_miss_fixture(&root)?;
         let queries = ["Ошибка памяти", "ПАМЯТИ ошибка!", "ошибка, памяти."];
         let mut options = fusion_config_test_options(&root);
-        options.database_path = Some(database_path);
+        options.database_path = Some(root.join(".ee/ee.db"));
         let facts = SearchAuditFacts {
+            empty_retrieval: false,
             floor_counts: RelevanceFloorCounts::new(1, 0),
             kept: 0,
             dropped: 1,
