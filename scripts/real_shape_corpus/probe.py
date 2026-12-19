@@ -1017,6 +1017,13 @@ def check_write_receipt(payload, workspace, workspace_id, seen):
     seen.update((memory, job))
 
 
+def pack_envelope_ok(payload):
+    data = payload["data"]
+    pack = data.get("pack")
+    return (payload.get("schema") == "ee.response.v2" and data.get("command") == "pack"
+            and isinstance(pack, dict) and pack.get("schema") == "ee.pack.v2")
+
+
 def check_pack_receipt(payload, seconds, seen):
     """Identical selections may share a hash, but each CLI pack has its own ledger row."""
     data = payload["data"]
@@ -1025,7 +1032,7 @@ def check_pack_receipt(payload, seconds, seen):
     slo = pack.get("slo") if isinstance(pack, dict) else None
     actuals = slo.get("actuals") if isinstance(slo, dict) else None
     elapsed_ms = actuals.get("elapsedMs") if isinstance(actuals, dict) else None
-    if (payload.get("schema") != "ee.response.v2" or data.get("command") != "pack"
+    if (not pack_envelope_ok(payload)
             or not isinstance(ledger, str) or not re.fullmatch(r"pack_[0-7][0-9A-HJKMNP-TV-Z]{25}", ledger)
             or ledger in seen):
         raise Harness("missing, invalid or repeated pack ledger receipt")
@@ -1455,7 +1462,11 @@ def search_outcome_ok(payload):
 def measured_rows(command, code, payload, err):
     data = measured_data(command, code, payload, err)
     if command == "pack":
-        items = checked_pack_items(data.get("pack"))
+        request = data.get("request")
+        if (not pack_envelope_ok(payload) or not isinstance(request, dict)
+                or not isinstance(request.get("query"), str) or data["pack"].get("query") != request["query"]):
+            raise Harness("inconsistent pack response or query")
+        items = checked_pack_items(data["pack"])
         # Recovery counts repeated selections independently. A retrieval
         # measurement must not award two precision hits to the same entity.
         keys = {(row.get("memoryId"), row.get("ruleId"), row.get("evidenceSpanId")) for row in items}
@@ -1570,18 +1581,26 @@ def check_rendered_evidence(pack, items):
         raise Harness("unexpected content after rendered evidence")
 
 
+def finite_score(value):
+    # math.isfinite converts integers to float and can raise OverflowError
+    # on a syntactically valid JSON integer. Compare before any conversion.
+    return type(value) in (int, float) and -sys.float_info.max <= value <= sys.float_info.max
+
+
 def checked_pack_items(pack):
     """Verify the public selection before using it as evidence for either store."""
     items = pack.get("items") if isinstance(pack, dict) else None
     audit = pack.get("selectionAudit") if isinstance(pack, dict) else None
     if (not isinstance(items, list) or not isinstance(audit, dict)
             or type(audit.get("selectedCount")) is not int or audit["selectedCount"] != len(items)
-            or type(audit.get("candidateCount")) is not int or audit["candidateCount"] < len(items)):
+            or type(audit.get("omittedCount")) is not int or audit["omittedCount"] < 0
+            or type(audit.get("candidateCount")) is not int
+            or audit["candidateCount"] != len(items) + audit["omittedCount"]):
         raise Harness("incomplete pack selection or inconsistent audit counts")
-    # These measurements request full JSON without --no-skipped. The CLI
-    # caps the visible list at MAX_PACK_SKIPPED_ITEMS, including on recovery.
+    # skippedTotal covers memories. The audit also includes omitted native
+    # rules and evidence. The CLI caps the visible memory list at 50.
     total, omitted = pack.get("skippedTotal"), pack.get("skipped")
-    if (type(total) is not int or total < 0 or not isinstance(omitted, list)
+    if (type(total) is not int or not 0 <= total <= audit["omittedCount"] or not isinstance(omitted, list)
             or len(omitted) != min(total, 50) or not all(isinstance(row, dict) for row in omitted)):
         raise Harness("missing or inconsistent pack omissions")
     for rank, row in enumerate(items, 1):
@@ -1590,7 +1609,8 @@ def checked_pack_items(pack):
             raise Harness("invalid pack identity, revision or rank")
         scores = row.get("scores")
         if (not isinstance(scores, dict) or not {"relevance", "utility"} <= scores.keys()
-                or any(type(v) not in (int, float) or not math.isfinite(v) for v in scores.values())):
+                or not all(finite_score(v) for v in scores.values())
+                or not 0 <= scores["relevance"] <= 1 or not 0 <= scores["utility"] <= 1):
             raise Harness("missing or invalid pack scores")
         sources = row.get("provenance")
         if (not all(isinstance(row.get(k), str) and row[k].strip() for k in ("content", "why", "section"))
@@ -2503,7 +2523,7 @@ def checked_search(data):
             # independently of an explicit null and of a numeric zero.
             if field not in hit:
                 continue
-            if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
+            if value is not None and not finite_score(value):
                 raise Harness("invalid search score")
             values[field] = value
         ranked.append(identity)
@@ -2542,9 +2562,12 @@ def recovery_observation(phase, rc, body, seconds, *, clock=None, query=None):
             return receipt, None
         operation = phase.partition(".")[2].partition(".")[0]
         if operation == "pack":
+            if not pack_envelope_ok(body):
+                receipt["error_code"] = "recovery_envelope_mismatch"
+                return receipt, None
             request, pack = data.get("request"), data.get("pack")
-            budget = pack.get("budget") if isinstance(pack, dict) else None
-            audit = pack.get("selectionAudit") if isinstance(pack, dict) else None
+            budget = pack.get("budget")
+            audit = pack.get("selectionAudit")
             if (not isinstance(request, dict) or not isinstance(budget, dict)
                     or not isinstance(audit, dict) or "status" in data
                     or type(request.get("candidatePool")) is not int or request["candidatePool"] != RECOVERY_POOL
@@ -4402,8 +4425,9 @@ def self_test(ee=None, keep=False):
         arm("explicit v7 clock matches the CLI", clock == dict(recency_minute=29953654, reference_time=reference))
         snapshot = dict(inputSchema="ee.pack.hash_input.v7", components=dict(referenceTime=reference))
         request = dict(candidatePool=96, maxTokens=1600, query="task", recencyReferenceUnixMinute=29953654)
-        limits = dict(request=request, pack=dict(query="task", snapshotIdentity=snapshot,
-                      budget=dict(maxTokens=1600, usedTokens=130), selectionAudit=dict(budgetUsed=130)))
+        limits = dict(command="pack", request=request, pack=dict(
+            schema="ee.pack.v2", query="task", snapshotIdentity=snapshot,
+            budget=dict(maxTokens=1600, usedTokens=130), selectionAudit=dict(budgetUsed=130)))
         profile = dict(activeProfile="workstation", source="workspace_config")
         search_data = dict(command="search", errors=[], status="success", profileRuntime=profile, query="task",
                            resultCount=1, results=[dict(docId="ev_a", score=1, relevanceScore=1)])
@@ -4418,6 +4442,12 @@ def self_test(ee=None, keep=False):
         ):
             observed, data = observation(phase, payload)
             arm(f"record actual limits for {phase}", data is payload and expected.items() <= observed.items())
+        for label, payload in (
+            ("command", dict(limits, command="context")),
+            ("pack schema", dict(limits, pack=dict(limits["pack"], schema="ee.pack.v1"))),
+        ):
+            observed, data = observation("source.pack.q00.1", payload)
+            arm(f"reject recovery {label}", data is None and observed["error_code"] == "recovery_envelope_mismatch")
         for label, payload in (
             ("portable cap", dict(limits, request=dict(request, candidatePool=48))),
             ("float pool", dict(limits, request=dict(request, candidatePool=96.0))),
@@ -4512,13 +4542,25 @@ def self_test(ee=None, keep=False):
         markdown = ("# Context Pack: compare\n\n## Evidence\n\n" + passage
                     + f"---\n\n<!-- pack.hash: {digest} -->\n<!-- pack.schema: ee.response.v2 -->\n")
 
-        def measure_rendered(text, item):
+        def pack_response(pack, *, schema="ee.response.v2", command="pack", packed="compare", version="ee.pack.v2"):
+            return dict(schema=schema, success=True, data=dict(
+                command=command, request=dict(query="compare"), pack=dict(pack, query=packed, schema=version)))
+
+        def measure_rendered(text, item, **changes):
             pack = dict(text=text, hash=digest, items=[item], skipped=[], skippedTotal=0,
-                        selectionAudit=dict(selectedCount=1, candidateCount=1))
-            return measured_rows("pack", 0, dict(success=True, data=dict(pack=pack)), "")
+                        selectionAudit=dict(selectedCount=1, candidateCount=1, omittedCount=0))
+            return measured_rows("pack", 0, pack_response(pack, **changes), "")
 
         arm("measure rendered passage with fenced text and escaped explanation",
             measure_rendered(markdown, rendered) == [rendered])
+        for field, value in (("schema", "ee.response.v1"), ("command", "context"),
+                             ("version", "ee.pack.v1"), ("packed", "different task")):
+            try:
+                measure_rendered(markdown, rendered, **{field: value})
+            except Harness:
+                arm(f"reject inconsistent measured pack {field}", True)
+            else:
+                arm(f"reject inconsistent measured pack {field}", False)
         punctuated = dict(rendered, why=r"matched '[v] `cargo` C:\path ![x] foo_bar *ok* ~~old~~ & <new>'")
         explanation = r"matched '\[v\] \`cargo\` C:\\path \!\[x\] foo_bar \*ok\* \~\~old\~\~ &amp; &lt;new&gt;'"
         escaped = markdown.replace("compare &lt;versions&gt;", explanation)
@@ -4688,7 +4730,7 @@ def self_test(ee=None, keep=False):
             return {"items": [dict(row, rank=i, tokenCost=1, estimatedTokens=1, feasible=True)
                               for i, row in enumerate(rows, 1)],
                     "budget": dict(maxTokens=1600, usedTokens=len(rows)),
-                    "selectionAudit": dict(selectedCount=len(rows), candidateCount=len(rows),
+                    "selectionAudit": dict(selectedCount=len(rows), candidateCount=len(rows), omittedCount=0,
                                            budgetLimit=1600, budgetUsed=len(rows)),
                     "skippedTotal": 0, "skipped": []}
 
@@ -4696,14 +4738,27 @@ def self_test(ee=None, keep=False):
         pack = selection([dict(packed, **fields, content="use version 1")])
         item = pack["items"][0]
         selected = recovery_selection(pack)
-        capped = dict(pack, skippedTotal=51, skipped=[dict(reason="budget") for _ in range(50)])
+        audit = pack["selectionAudit"]
+        capped = dict(pack, skippedTotal=51, skipped=[dict(reason="budget") for _ in range(50)],
+                      selectionAudit=dict(audit, candidateCount=52, omittedCount=51))
         arm("recovery binds capped omissions", recovery_selection(capped)["omissions"] != selected["omissions"])
+        native = dict(pack, selectionAudit=dict(audit, candidateCount=2, omittedCount=1))
+        arm("native omissions need no skipped memory", recovery_selection(native)["candidates"] == 2)
+        empty_pack = selection([])
+        empty_pack["selectionAudit"].update(candidateCount=49, omittedCount=49)
+        empty_pack.update(skippedTotal=3, skipped=capped["skipped"][:3])
+        arm("all candidates can be omitted", recovery_selection(empty_pack)["ranked"] == [])
         for label, altered in (
             ("absent total", {k: v for k, v in pack.items() if k != "skippedTotal"}),
             ("boolean total", dict(pack, skippedTotal=False)),
             ("missing list", dict(pack, skipped=None)),
             ("truncated list", dict(capped, skipped=capped["skipped"][:-1])),
-            ("malformed list", dict(pack, skippedTotal=1, skipped=[None])),
+            ("malformed list", dict(native, skippedTotal=1, skipped=[None])),
+            ("more skipped memories than omissions", dict(pack, skippedTotal=1, skipped=[{}])),
+            ("absent omissions", dict(pack, selectionAudit={k: v for k, v in audit.items() if k != "omittedCount"})),
+            ("negative omissions", dict(pack, selectionAudit=dict(audit, candidateCount=0, omittedCount=-1))),
+            ("boolean omissions", dict(pack, selectionAudit=dict(audit, omittedCount=False))),
+            ("oversized score", dict(pack, items=[dict(item, scores=dict(item["scores"], marginalGain=10**400))])),
             ("malformed budget", dict(pack, budget=[1])),
             ("inflated sum", dict(pack, items=[dict(item, tokenCost=2, estimatedTokens=2)])),
         ):
@@ -4725,7 +4780,7 @@ def self_test(ee=None, keep=False):
         memory = dict(fields, memoryId="m", content="note", provenance=[{"uri": "memory://m"}])
         items = [lost, retained, memory, retained]
         try:
-            measured_rows("pack", 0, {"success": True, "data": {"pack": selection(items)}}, "")
+            measured_rows("pack", 0, pack_response(selection(items)), "")
         except Harness as exc:
             arm("duplicate identity cannot inflate pack precision",
                 str(exc) == "duplicate identity in pack selection")
@@ -4901,6 +4956,7 @@ def self_test(ee=None, keep=False):
             delta["first_rank_delta"] == 2 and delta["missing"] == 1 and
             delta["changed_scores"]["lexicalScore"] == sum(delta["changed_scores"].values()) == 1)
         for label, hits in [("duplicate", [hit, hit]), ("invalid", [dict(hit, score=float("nan"))]),
+                            ("oversized", [dict(hit, lexicalScore=10**400)]),
                             ("incomplete", [{"docId": "a", "score": 1}])]:
             try:
                 measured_rows("search", 0, {"schema": "ee.response.v2", "success": True, "data": dict(
@@ -4918,7 +4974,8 @@ def self_test(ee=None, keep=False):
         for field, value in (("provenance", []), ("provenance", [{}]), ("entityRevision", "r2"),
                              ("memoryId", "mem_extra"), ("rank", 2), ("rank", True),
                              ("why", ""), ("scores", None), ("scores", {"utility": 1}),
-                             ("selectedCount", True), ("candidateCount", 0), ("tokenCost", 2),
+                             ("scores", dict(relevance=-0.01, utility=1)), ("scores", dict(relevance=0, utility=1.01)),
+                             ("selectedCount", True), ("candidateCount", 0), ("candidateCount", 2), ("tokenCost", 2),
                              ("feasible", False), ("budgetLimit", 800), ("budgetUsed", 2)):
             altered = selection([item])
             target = altered["selectionAudit"] if field in altered["selectionAudit"] else altered["items"][0]
@@ -5272,8 +5329,8 @@ def self_test(ee=None, keep=False):
         first_id, repeat_id = "pack_" + "1" * 26, "pack_" + "2" * 26
 
         def pack_receipt(ledger=repeat_id, seconds=0.5, elapsed=500, command="pack", schema="ee.response.v2",
-                         task="task", packed="task", maximum=40):
-            pack = dict(query=packed, hash="same-selection", slo=dict(actuals=dict(elapsedMs=elapsed)))
+                         task="task", packed="task", maximum=40, pack_schema="ee.pack.v2"):
+            pack = dict(schema=pack_schema, query=packed, hash="same-selection", slo=dict(actuals=dict(elapsedMs=elapsed)))
             data = dict(command=command, ledgerPackId=ledger, pack=pack, request=dict(query=task, maxTokens=maximum))
             check_measurement_receipt(["pack", "task", "--max-tokens", "40"], dict(schema=schema, data=data),
                                       seconds, "ws", "corpus", seen_packs)
@@ -5284,7 +5341,8 @@ def self_test(ee=None, keep=False):
             ("missing ledger ID", dict(ledger=None)),
             ("wrong ledger type", dict(ledger=memory)),
             ("overflowing ledger ID", dict(ledger="pack_" + "8" * 26)),
-            ("wrong pack schema", dict(schema="other")),
+            ("wrong response schema", dict(schema="other")),
+            ("wrong pack schema", dict(pack_schema="other")),
             ("wrong pack command", dict(command="context")),
             ("different task requested", dict(task="other")),
             ("different task packed", dict(packed="other")),
