@@ -1545,6 +1545,29 @@ def check_private_export(rows, source_digest):
         raise Harness("private export disagrees with inspected evidence", "recovery_source_mismatch")
 
 
+def recovery_evidence_assets(items, *, receipt):
+    """Index evidence by path across the CLI and manifest field spellings."""
+    if not isinstance(items, list):
+        raise Harness("missing recovery asset list")
+    assets = {}
+    for asset in items:
+        if not isinstance(asset, dict) or not isinstance(asset.get("path"), str):
+            raise Harness("invalid recovery asset")
+        name = asset["path"]
+        if asset.get("kind") != "cass_evidence_spans" and not name.startswith("derived/cass/evidence-spans-"):
+            continue
+        size = asset.get("byteSize" if receipt else "byte_size")
+        captured = asset.get("capturedAt" if receipt else "captured_at")
+        digest = asset.get("hash")
+        if (name in assets or asset.get("kind") != "cass_evidence_spans"
+                or type(size) is not int or size <= 0
+                or not isinstance(captured, str) or not captured
+                or not isinstance(digest, str) or not re.fullmatch(r"blake3:[0-9a-f]{64}", digest)):
+            raise Harness("duplicate or invalid evidence asset")
+        assets[name] = (size, digest, captured)
+    return assets
+
+
 def recovery_spans(backup, workspace):
     """Score only the evidence bytes committed by this backup command."""
     store = pathlib.Path(workspace) / ".ee"
@@ -1575,22 +1598,14 @@ def recovery_spans(backup, workspace):
             or backup.get("redactionLevel") not in ("none", "minimal")
             or manifest.get("redactionLevel") != backup["redactionLevel"]
             or not hmac.compare_digest(recovery_digest(manifest.get("recoveryInventory")),
-                                       recovery_digest(inventory))
-            or not isinstance(manifest.get("derived"), list)):
+                                       recovery_digest(inventory))):
         raise Harness("recovery manifest does not describe the measured backup")
 
     # Use only canonical, locally constructed paths, including when reading
     # the second export made directly from a restored workspace.
-    assets = {}
-    for asset in manifest["derived"]:
-        if not isinstance(asset, dict) or not isinstance(asset.get("path"), str):
-            raise Harness("invalid recovery asset")
-        name = asset["path"]
-        if asset.get("kind") == "cass_evidence_spans" or name.startswith("derived/cass/evidence-spans-"):
-            if (name in assets or asset.get("kind") != "cass_evidence_spans"
-                    or type(asset.get("byte_size")) is not int or asset["byte_size"] <= 0):
-                raise Harness("duplicate or invalid evidence asset")
-            assets[name] = asset
+    assets = recovery_evidence_assets(manifest.get("derived"), receipt=False)
+    if recovery_evidence_assets(backup.get("derived"), receipt=True) != assets:
+        raise Harness("recovery evidence inventory differs from the backup receipt")
     expected = [f"derived/cass/evidence-spans-{index:04}.json" for index in range(len(assets))]
     directory = root / "derived" / "cass"
     assert_no_symlink_component(directory, "recovery evidence")
@@ -1600,7 +1615,8 @@ def recovery_spans(backup, workspace):
     rows = {}
     for index, name in enumerate(expected):
         raw = observation_bytes(root / name)
-        if len(raw) != assets[name]["byte_size"] or "blake3:" + blake3_hex(raw) != assets[name].get("hash"):
+        size, digest, _ = assets[name]
+        if len(raw) != size or "blake3:" + blake3_hex(raw) != digest:
             raise Harness("recovery evidence bytes differ from the manifest")
         chunk = parse_observation(raw)
         if (not isinstance(chunk, dict) or chunk.get("schema") != "ee.backup.derived.cass_evidence_spans.v1"
@@ -4058,6 +4074,8 @@ def self_test(ee=None, keep=False):
         backup_id = "bk_" + "0" * 26
         for name in ("direct", "two-chunks", "duplicate", "linked", "foreign", "wrong-owner", "wrong-index",
                      "wrong-role", "wrong-size", "extra-chunk", "duplicate-asset", "changed-chunk",
+                     "missing-receipt", "empty-receipt", "duplicate-receipt", "receipt-path", "receipt-size",
+                     "receipt-boolean", "receipt-hash", "receipt-role", "receipt-time",
                      "changed-manifest", "wrong-inventory", "wrong-workspace", "wrong-redaction",
                      "unknown-inventory", "wrong-basis", "wrong-scope", "missing-table", "repeated-table",
                      "false-count", "boolean-count", "uncovered-table", "positive-gap", "boolean-gap",
@@ -4081,6 +4099,7 @@ def self_test(ee=None, keep=False):
                 # Preserve size, excerpt hash and admission counts in the substitution control.
                 file.write_bytes((chunk.replace("ev_a", "ev_b") if name == "changed-chunk" else chunk).encode())
             asset = dict(path="derived/cass/" + file.name, hash=excerpt_hash(chunk),
+                         captured_at="2026-05-21T00:00:00Z",
                          byte_size=1 if name == "wrong-size" else len(chunk.encode()),
                          kind="cass_sessions" if name == "wrong-role" else "cass_evidence_spans")
             assets = [asset, asset] if name == "duplicate-asset" else [asset]
@@ -4133,6 +4152,21 @@ def self_test(ee=None, keep=False):
                           manifestHash=digest if name == "changed-manifest" else excerpt_hash(manifest),
                           manifestPath=str(manifest_path), backupPath=str(backup_dir),
                           recoveryInventory=dict(coverage, extra=1) if name == "wrong-inventory" else coverage)
+            # Reverse the receipt order to prove identity is by path, not position.
+            reported = [dict(path=a["path"], kind=a["kind"], hash=a["hash"],
+                             byteSize=a["byte_size"], capturedAt=a["captured_at"]) for a in reversed(assets)]
+            if name != "missing-receipt":
+                backup["derived"] = [] if name == "empty-receipt" else reported
+            if name == "duplicate-receipt":
+                reported.append(reported[0])
+            for case, field, value in (
+                ("receipt-path", "path", "derived/cass/evidence-spans-0001.json"),
+                ("receipt-size", "byteSize", len(chunk.encode()) + 1), ("receipt-boolean", "byteSize", True),
+                ("receipt-hash", "hash", digest), ("receipt-role", "kind", "cass_sessions"),
+                ("receipt-time", "capturedAt", "2026-05-22T00:00:00Z"),
+            ):
+                if name == case:
+                    reported[0][field] = value
             valid = name in ("direct", "two-chunks", "minimal-reduction")
             try:
                 rows = recovery_spans(backup, root if name != "foreign" else pathlib.Path(scratch) / "direct")
