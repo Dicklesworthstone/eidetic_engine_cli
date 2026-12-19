@@ -43,18 +43,26 @@ fixture_label() {
 }
 
 fixture_files() {
-    find "$FIXTURE_DIR" -maxdepth 1 -type f -name '*.json' | sort
-}
-
-fixture_filter_matches() {
-    local code="${1:?code required}"
-    local filter="${FAILURE_MODE_FILTER//,/ }"
-    local item
-    [ -z "$filter" ] && return 0
-    for item in $filter; do
-        [ "$item" = "$code" ] && return 0
-    done
-    return 1
+    if [ -z "$FAILURE_MODE_FILTER" ]; then
+        find "$FIXTURE_DIR" -maxdepth 1 -type f -name '*.json' | sort
+        return
+    fi
+    # Resolve the entire filter before executing anything. A typo alongside
+    # a valid code must not yield a successful partial run.
+    local code filter="${FAILURE_MODE_FILTER//$'\n'/ }"
+    local -a codes
+    read -r -a codes <<<"${filter//,/ }"
+    if [ -z "${codes[0]:-}" ]; then
+        printf 'Expected at least one failure mode.\n' >&2
+        return 1
+    fi
+    for code in "${codes[@]}"; do
+        if [[ ! "$code" =~ ^[A-Za-z0-9_]+$ ]] || [ ! -f "$FIXTURE_DIR/$code.json" ]; then
+            printf 'Unknown failure mode: %s\n' "$code" >&2
+            return 1
+        fi
+        printf '%s\n' "$FIXTURE_DIR/$code.json"
+    done | sort -u
 }
 
 j6_isolated_workspace() {
@@ -70,6 +78,44 @@ ee_in_workspace() {
     local workspace="${1:?workspace required}"
     shift
     e2e_log_command "$EE_BINARY" "$@" --workspace "$workspace"
+}
+
+# Run in command substitution so neither fault changes later fixtures.
+run_j6_l2_fault() {
+    local code="$1" workspace id as_of entry bad
+    workspace="$(mktemp -d "$EPIC_WORKSPACE/j6-$code.XXXXXX")" || return 1
+    ee_isolate_data_dirs "$workspace" --hidden
+    unset EE_AGENT_NAME || return 1
+    export EE_L2_PACK_CACHE_DISABLE=0 EE_L2_PACK_CACHE_BYTES=16777216
+    ee_in_workspace "$workspace" init --json >/dev/null || return 1
+    id="$(ee_in_workspace "$workspace" remember 'Run cargo fmt before release.' \
+        --level procedural --kind rule --no-auto-link --json |
+        jq -er 'select(.success and .data.persisted) | .data.memoryId | strings | select(length > 0)')" || return 1
+    ee_in_workspace "$workspace" index rebuild --json >/dev/null || return 1
+    as_of="$(date -u +%Y-%m-%dT%H:%M:%S.999999999Z)" || return 1
+    local request=(pack 'prepare release' --as-of "$as_of" --source-mode lexical_only --candidate-pool 24)
+    case "$code" in
+        l2_pack_cache_corruption)
+            ee_in_workspace "$workspace" "${request[@]}" --json >/dev/null || return 1
+            entry="$(find "$EE_L2_PACK_CACHE_DIR" -type f -name '*.json')" || return 1
+            test -f "$entry" || return 1
+            bad="$workspace/corrupt/${entry#"$EE_L2_PACK_CACHE_DIR/"}"
+            mkdir -p "$(dirname "$bad")" || return 1
+            printf '{"schema":"wrong"}\n' >"$bad" || return 1
+            export EE_L2_PACK_CACHE_DIR="$workspace/corrupt"
+            ;;
+        l2_pack_cache_unavailable)
+            EE_L2_PACK_CACHE_DIR="$(mktemp "$workspace/l2-cache-root-is-file.XXXXXX")" || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    # Verify fresh recall and pass only this degradation to the catalog.
+    # An unrelated message or repair in the same envelope cannot satisfy it.
+    ee_in_workspace "$workspace" "${request[@]}" --read-only --json |
+        jq -ces --arg id "$id" --arg code "$code" '
+            select(length == 1) | .[0] |
+            select(.success and any(.data.pack.items[]; .memoryId == $id)) |
+            [.degraded[] | select(.code == $code)] | select(length == 1) | .[0]'
 }
 
 remember_j6_memory() {
@@ -952,6 +998,9 @@ run_fixture_scenario() {
                     message: "legacy degraded_context signal is retired; inspect degraded[] concrete signals instead"
                 }
             }')
+            ;;
+        l2_pack_cache_corruption|l2_pack_cache_unavailable)
+            SCENARIO_OUTPUT=$(run_j6_l2_fault "$code") || return 1
             ;;
         pack_assembly_slow)
             local slow_workspace
@@ -2708,13 +2757,13 @@ FIXTURE_COUNT=0
 EXERCISED_COUNT=0
 TODO_COUNT=0
 
-for fixture in $(fixture_files); do
-    code=$(jq -r '.code // empty' "$fixture")
-    if [ -z "$code" ]; then
-        code="$(basename "$fixture" .json)"
-    fi
-    if ! fixture_filter_matches "$code"; then
-        continue
+selected_fixtures=$(fixture_files) || exit 2
+while IFS= read -r fixture <&3; do
+    code="${fixture##*/}"
+    code="${code%.json}"
+    if ! jq -e --arg code "$code" '.code == $code' "$fixture" >/dev/null; then
+        printf 'Invalid failure-mode fixture: %s\n' "$fixture" >&2
+        exit 2
     fi
     FIXTURE_COUNT=$((FIXTURE_COUNT + 1))
     e2e_log_note "j6_fixture_start code=$code path=$fixture"
@@ -2724,6 +2773,9 @@ for fixture in $(fixture_files); do
     else
         TODO_COUNT=$((TODO_COUNT + 1))
     fi
-done
+done 3<<<"$selected_fixtures"
 
 e2e_log_note "failure_mode_catalog fixtures_total=$FIXTURE_COUNT fixtures_exercised=$EXERCISED_COUNT fixtures_todo=$TODO_COUNT"
+if [ "$FIXTURE_COUNT" -eq 0 ] || [ "$TODO_COUNT" -ne 0 ] || [ "$EE_TEST_LOG_ASSERTS_FAIL" -ne 0 ]; then
+    exit 1
+fi

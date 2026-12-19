@@ -206,6 +206,7 @@ fn run_l2_scenario(test_id: &str, required: &[&str]) -> TestResult {
     let script = match test_id {
         "pack_cache_l2" => "scripts/e2e_overhaul/pack_cache_l2.sh",
         "zstd_pack_dictionary" => "scripts/e2e_overhaul/zstd_pack_dictionary.sh",
+        "j6_failure_modes" => "scripts/e2e_overhaul/failure_modes.sh",
         _ => return Err(format!("unknown cache scenario {test_id}")),
     };
     let root = tempfile::Builder::new()
@@ -238,6 +239,10 @@ os.execvp("bash", ["bash", sys.argv[1]])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .env_clear()
         .envs(crate::isolated_ee::driver_environment())
+        .envs((test_id == "j6_failure_modes").then_some((
+            "EE_FAILURE_MODE_FILTER",
+            "l2_pack_cache_corruption,l2_pack_cache_unavailable",
+        )))
         .env("HOME", &root)
         .env("USERPROFILE", &root)
         .env("TMPDIR", &root)
@@ -335,6 +340,24 @@ fn l2_pack_cache_e2e_harness_covers_runtime_contract() -> TestResult {
         "pack_cache_l2_context_alias_writes_no_cache_file",
     ];
     run_l2_scenario("pack_cache_l2", &expected)
+}
+
+#[cfg(unix)]
+#[test]
+fn l2_failure_catalog_exercises_both_private_fallbacks() -> TestResult {
+    run_l2_scenario(
+        "j6_failure_modes",
+        &[
+            "j6_l2_pack_cache_corruption_code_present",
+            "j6_l2_pack_cache_corruption_severity",
+            "j6_l2_pack_cache_corruption_message_contains",
+            "j6_l2_pack_cache_corruption_repair_contains",
+            "j6_l2_pack_cache_unavailable_code_present",
+            "j6_l2_pack_cache_unavailable_severity",
+            "j6_l2_pack_cache_unavailable_message_contains",
+            "j6_l2_pack_cache_unavailable_repair_contains",
+        ],
+    )
 }
 
 #[cfg(unix)]
