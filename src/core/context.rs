@@ -18923,7 +18923,8 @@ fn collect_direct_evidence_pack_candidates_with_probe(
                 row
             }
             None => {
-                let Ok(Some(row)) = connection.get_evidence_span_with_session(&canonical_id, None)
+                let Ok(Some(row)) =
+                    connection.get_evidence_span_for_revalidation(&canonical_id, None)
                 else {
                     rejected_live_admission = rejected_live_admission.saturating_add(1);
                     continue;

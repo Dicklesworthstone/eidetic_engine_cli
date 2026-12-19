@@ -18992,6 +18992,24 @@ impl DbConnection {
         id: &str,
         expected_workspace_id: Option<&str>,
     ) -> Result<Option<HydratedEvidenceSpan>> {
+        let Some(mut row) = self.get_evidence_span_for_revalidation(id, expected_workspace_id)?
+        else {
+            return Ok(None);
+        };
+        if row.session.is_some() && !row.session_excluded {
+            row.recorded_verdict = self.recorded_admission_verdicts(&[id])?.remove(id);
+        }
+        Ok(Some(row))
+    }
+
+    /// Load authoritative inputs without consulting the verdict cache. After
+    /// a failed batch the cache itself may be unreadable. A missing binding
+    /// forces full row validation, while session and exclusion errors propagate.
+    pub(crate) fn get_evidence_span_for_revalidation(
+        &self,
+        id: &str,
+        expected_workspace_id: Option<&str>,
+    ) -> Result<Option<HydratedEvidenceSpan>> {
         let Some(span) = self.get_evidence_span(id)? else {
             return Ok(None);
         };
@@ -19003,15 +19021,10 @@ impl DbConnection {
             Some(session) => self.is_stored_session_excluded(&span.workspace_id, session)?,
             None => self.is_cass_session_excluded(&span.workspace_id, &span.session_id, None)?,
         };
-        let recorded_verdict = if session.is_some() && !session_excluded {
-            self.recorded_admission_verdicts(&[id])?.remove(id)
-        } else {
-            None
-        };
         Ok(Some(HydratedEvidenceSpan {
             span,
             session,
-            recorded_verdict,
+            recorded_verdict: None,
             session_excluded,
         }))
     }

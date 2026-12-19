@@ -18911,7 +18911,7 @@ fn live_admitted_evidence_spans_with_connection(
                 .into_iter()
                 .filter_map(|doc_id| {
                     connection
-                        .get_evidence_span_with_session(doc_id, Some(&workspace_id))
+                        .get_evidence_span_for_revalidation(doc_id, Some(&workspace_id))
                         .ok()?
                         .filter(|row| {
                             row.span.id == doc_id && row.is_search_admitted(&workspace_id)

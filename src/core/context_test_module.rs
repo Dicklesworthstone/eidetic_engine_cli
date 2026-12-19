@@ -5514,9 +5514,9 @@ pub fn unrelated_context() -> u64 {{
                 .any(|entry| { entry.message.contains("malformed memory identifier") })
         );
 
-        // Break only the bulk path's optional cached-verdict read. The real
-        // span and session reads remain usable, with admission re-derived
-        // from the complete live row rather than a cached binding.
+        // Break the cached-verdict read shared by batch and regular point
+        // lookups. Recovery must revalidate the span and live session
+        // without asking the same unavailable cache a second time.
         connection
             .execute_raw(
                 "ALTER TABLE evidence_admission_verdicts RENAME COLUMN verdict_binding TO unavailable_verdict_binding",
@@ -5526,6 +5526,17 @@ pub fn unrelated_context() -> u64 {{
             connection
                 .get_evidence_spans_with_sessions(&id_refs)
                 .is_err()
+        );
+        assert!(
+            connection
+                .get_evidence_span_with_session(&evidence_ids[0], Some(&workspace_id))
+                .is_err()
+        );
+        assert!(
+            connection
+                .get_evidence_span_for_revalidation(&evidence_ids[0], Some("other-workspace"))
+                .map_err(|error| error.to_string())?
+                .is_none()
         );
         resolution_degraded.clear();
         let fallback_batch = super::preload_evidence_pack_hits(
@@ -5579,6 +5590,12 @@ pub fn unrelated_context() -> u64 {{
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "fixture session disappeared".to_owned())?;
         for (index, evidence_id) in evidence_ids.iter().enumerate() {
+            let row = connection
+                .get_evidence_span_for_revalidation(evidence_id, Some(&workspace_id))
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "missing fallback evidence".to_owned())?;
+            assert!(row.recorded_verdict.is_none());
+            assert_eq!(row.is_direct_pack_admitted(&workspace_id), index < 2);
             let span = connection
                 .get_evidence_span(evidence_id)
                 .map_err(|error| error.to_string())?
