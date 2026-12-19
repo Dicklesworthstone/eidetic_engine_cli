@@ -581,14 +581,20 @@ partial, the output must say which capability was missing and what that means.
 
 ### Release Installer Model Smoke
 
+Before packaging, the local DSR release recipe runs
+`bash tests/test_install_sh_resilience.sh` in a fresh home. The suite exercises
+the shipped installer with local fixtures and real minisign signatures.
+It checks rejection paths without downloading models.
+
 Release Unix packaging lanes set `EE_INSTALL_SEMANTIC_SMOKE=require` when invoking
 `install.sh`. That opt-in smoke uses Python 3 to validate the JSON from each
-command in a temporary workspace. It
-downloads the pinned `rerank-default-v1` archive, registers it through the
+command in a temporary workspace. It downloads the pinned
+`rerank-default-v1` archive, registers it through the
 manifest-verifying `ee model fetch --from-file` path, stores five retrieval
 candidates, and rebuilds the index. It requires `ee model status --json` to report
-`data.modelLifecycle.semanticReadiness.state == "available"` and
-`mode == "semantic"`. It then requires `ee search --json` to report five
+`data.modelLifecycle.semanticReadiness.state == "available"`,
+`mode == "semantic"` and a nonempty `selectedModelId`. It then requires
+`ee search --json` to report five
 distinct model-backed results matching the IDs and content of those five
 writes, with `data.rerank.mode == "reranked"`, positive rerank
 scores in the documented unit interval, per-result `scoreKind == "reranked"`,

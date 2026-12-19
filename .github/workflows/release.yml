@@ -128,8 +128,15 @@ jobs:
         with:
           toolchain: nightly-2026-12-02
 
-      - name: Install jq
-        run: sudo apt-get update && sudo apt-get install -y jq
+      - name: Install gate dependencies
+        run: sudo apt-get update && sudo apt-get install -y jq curl minisign python3 xz-utils
+
+      - name: Exercise the Unix installer before packaging
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_home=$(mktemp -d "${TMPDIR:-/tmp}/ee-installer-gate.XXXXXXXX")
+          env -i PATH="$PATH" HOME="$test_home" TMPDIR="$test_home" bash tests/test_install_sh_resilience.sh
 
       - name: Forbidden dependency audit
         run: ./scripts/check-forbidden-deps.sh --strict-fuzz-lock
