@@ -154,7 +154,7 @@ fi
     assert_eq "$HOME" "$SCRATCH_ROOT/prefix/home" "function assignment cannot restore parent HOME"
     assert_eq "$XDG_DATA_HOME" "$SCRATCH_ROOT/prefix/xdg/data" "function assignment cannot restore parent data"
     assert_eq "$EE_EMBED_DOWNLOAD" off "function assignment cannot restore downloads"
-    assert_eq "$EE_L2_PACK_CACHE_DIR" "$XDG_CACHE_HOME/ee/pack-l2" "function assignment cannot redirect pack cache"
+    assert_eq "$(printenv EE_L2_PACK_CACHE_DIR)" "$XDG_CACHE_HOME/ee/pack-l2" "child inherits private pack cache after prefix"
 )
 
 if command -v zsh >/dev/null 2>&1; then
