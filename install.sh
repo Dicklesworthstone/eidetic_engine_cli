@@ -125,7 +125,7 @@ info() {
   if [ "$HAS_GUM" -eq 1 ] && [ "$NO_GUM" -eq 0 ]; then
     gum style --foreground 39 "→ $*"
   else
-    echo -e "\033[0;34m→\033[0m $*"
+    printf '\033[0;34m→\033[0m %s\n' "$*"
   fi
 }
 
@@ -134,7 +134,7 @@ ok() {
   if [ "$HAS_GUM" -eq 1 ] && [ "$NO_GUM" -eq 0 ]; then
     gum style --foreground 42 "✓ $*"
   else
-    echo -e "\033[0;32m✓\033[0m $*"
+    printf '\033[0;32m✓\033[0m %s\n' "$*"
   fi
 }
 
@@ -143,7 +143,7 @@ warn() {
   if [ "$HAS_GUM" -eq 1 ] && [ "$NO_GUM" -eq 0 ]; then
     gum style --foreground 214 "⚠ $*" >&2
   else
-    echo -e "\033[1;33m⚠\033[0m $*" >&2
+    printf '\033[1;33m⚠\033[0m %s\n' "$*" >&2
   fi
 }
 
@@ -151,7 +151,7 @@ err() {
   if [ "$HAS_GUM" -eq 1 ] && [ "$NO_GUM" -eq 0 ]; then
     gum style --foreground 196 "✗ $*" >&2
   else
-    echo -e "\033[0;31m✗\033[0m $*" >&2
+    printf '\033[0;31m✗\033[0m %s\n' "$*" >&2
   fi
 }
 
@@ -500,6 +500,9 @@ while [ $# -gt 0 ]; do
     *) err "Unknown option: $1"; usage; exit 2;;
   esac
 done
+
+# An entry persisted in a startup file must still work in a different cwd.
+if [[ "$DEST" != /* ]]; then DEST="$PWD/$DEST"; fi
 
 # Normalize the legacy "v"-less form: --version 0.1.0 → v0.1.0.
 if [ -n "$VERSION" ]; then
@@ -1044,6 +1047,12 @@ check_installed_version() {
 # PATH and completions
 # ───────────────────────────────────────────────────────────────────────────
 
+is_unlinked_file() {
+  local match
+  [ ! -L "$1" ] && [ -f "$1" ] &&
+    match=$(find "$1" -prune -type f -links 1 -print) && [ -n "$match" ]
+}
+
 maybe_add_path() {
   local path_active=0
   case ":$PATH:" in
@@ -1056,6 +1065,18 @@ maybe_add_path() {
     fi
     return 0
   fi
+
+  # A colon splits one directory into multiple PATH entries. Do not
+  # persist line breaks or allow the destination to expand as shell code.
+  local path_line
+  case "$DEST" in
+    *:*|*$'\n'*|*$'\r'*)
+      warn "Cannot persist a PATH entry containing a colon or line break"
+      return 0 ;;
+    *'$'*|*'`'*|*'"'*|*\\*|*'!'*)
+      printf -v path_line "export PATH=%q:\"\$PATH\"" "$DEST" ;;
+    *) path_line="export PATH=\"$DEST:\$PATH\"" ;;
+  esac
 
   # `--easy-mode` promises persistent integration, so do not return merely
   # because this process inherited DEST on PATH. A transient PATH entry must
@@ -1072,18 +1093,28 @@ maybe_add_path() {
   # sync for users who switch between the two shells.
   if [ -n "$preferred_rc" ] && [ ! -e "$preferred_rc" ] && [ ! -L "$preferred_rc" ] \
      && [ -d "$HOME" ] && [ -w "$HOME" ]; then
-    (umask 077; : > "$preferred_rc") 2>/dev/null || true
+    (umask 077; set -C; : > "$preferred_rc") 2>/dev/null || true
   fi
 
   local appended=0
   local configured=0
-  local path_line="export PATH=\"$DEST:\$PATH\""
-  local rc
+  local rc separator
   for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do
-    if [ -f "$rc" ] && [ -w "$rc" ]; then
-      if grep -F "$DEST" "$rc" >/dev/null 2>&1; then
+    if [ ! -e "$rc" ] && [ ! -L "$rc" ]; then continue; fi
+    if ! is_unlinked_file "$rc"; then
+      warn "Skipping linked or non-regular startup file $rc"
+      continue
+    fi
+    if [ -w "$rc" ] && [ -r "$rc" ]; then
+      # A comment or a longer directory with the same prefix is not
+      # evidence that a new shell will pick up this installation.
+      if grep -Fqx -- "$path_line" "$rc"; then
         configured=1
-      elif printf '%s\n' "$path_line" >> "$rc"; then
+        continue
+      fi
+      separator=""
+      if [ -s "$rc" ] && [ -n "$(tail -c 1 "$rc")" ]; then separator=$'\n'; fi
+      if printf '%s%s\n' "$separator" "$path_line" >> "$rc"; then
         appended=1
         configured=1
       else
@@ -1142,7 +1173,7 @@ install_completions_for_shell() {
   # working completion alone until the child exits successfully.
   local generated
   # A direct redirection would follow a symlink or truncate every hard link.
-  if [ -L "$target" ] || { [ -e "$target" ] && [ -z "$(find "$target" -prune -type f -links 1 -print)" ]; }; then
+  if [ -L "$target" ] || { [ -e "$target" ] && ! is_unlinked_file "$target"; }; then
     warn "Skipping linked or non-regular completion target $target"
     return 1
   fi
@@ -1204,10 +1235,11 @@ run_install_self_test() {
 
 file_sha256() {
   local file="$1"
+  # Reading stdin keeps filename escaping out of the hexadecimal digest.
   if command -v sha256sum &>/dev/null; then
-    sha256sum "$file" | cut -d' ' -f1
+    sha256sum < "$file" | cut -d' ' -f1
   elif command -v shasum &>/dev/null; then
-    shasum -a 256 "$file" | cut -d' ' -f1
+    shasum -a 256 < "$file" | cut -d' ' -f1
   else
     err "No SHA256 tool found. Install sha256sum or shasum; SHA256 verification is required."
     return 1
@@ -1770,8 +1802,8 @@ select_extracted_binary() {
   # emitted only on success, so a partial find cannot select a winner.
   while IFS= read -r -d '' candidate; do
     if [ -z "$candidate" ]; then complete=1; break; fi
-    if [ -L "$candidate" ] || [ ! -f "$candidate" ]; then
-      err "Expected a regular '$BINARY' file in the release archive"
+    if ! is_unlinked_file "$candidate"; then
+      err "Expected a regular '$BINARY' file without links in the release archive"
       return 1
     fi
     all_candidates+=("$candidate")
@@ -2132,6 +2164,7 @@ show_agent_integration
 
 [ "$QUIET" -eq 1 ] && exit 0
 
+printf -v binary_arg '%q' "$DEST/$BINARY"
 echo ""
 if [ "$HAS_GUM" -eq 1 ] && [ "$NO_GUM" -eq 0 ]; then
   {
@@ -2147,14 +2180,14 @@ if [ "$HAS_GUM" -eq 1 ] && [ "$NO_GUM" -eq 0 ]; then
     gum style --foreground 39  "  ee --help"
     echo ""
     gum style --foreground 245 --italic "Inspect health:  ee doctor --json"
-    gum style --foreground 245 --italic "Uninstall:       rm $DEST/$BINARY (config in ~/.ee/ and ~/.local/share/ee/ persists)"
+    gum style --foreground 245 --italic "Uninstall:       rm $binary_arg (config in ~/.ee/ and ~/.local/share/ee/ persists)"
   } | gum style --border normal --border-foreground 42 --padding "1 2"
 else
   echo -e "\033[1;32mee is installed!\033[0m"
   echo ""
-  echo -e "  Binary:        \033[0;36m$DEST/$BINARY\033[0m"
-  [ -n "$VERSION" ] && echo -e "  Version:       \033[0;36m$VERSION\033[0m"
-  echo -e "  Target:        \033[0;36m${TARGET:-source-build}\033[0m"
+  printf '  Binary:        \033[0;36m%s\033[0m\n' "$DEST/$BINARY"
+  [ -n "$VERSION" ] && printf '  Version:       \033[0;36m%s\033[0m\n' "$VERSION"
+  printf '  Target:        \033[0;36m%s\033[0m\n' "${TARGET:-source-build}"
   echo ""
   echo -e "  Get started:"
   echo -e "    \033[0;34mee init --workspace .\033[0m"
@@ -2162,5 +2195,5 @@ else
   echo -e "    \033[0;34mee --help\033[0m"
   echo ""
   echo -e "  \033[0;90mInspect health:  ee doctor --json\033[0m"
-  echo -e "  \033[0;90mUninstall:       rm $DEST/$BINARY  (config in ~/.ee/ and ~/.local/share/ee/ persists)\033[0m"
+  printf '  \033[0;90mUninstall:       rm %s  (config in ~/.ee/ and ~/.local/share/ee/ persists)\033[0m\n' "$binary_arg"
 fi

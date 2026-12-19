@@ -74,19 +74,31 @@ test_payload() (
   esac
   case "$layout" in
     mixed|duplicate|two_plain) printf 'other\n' > "$TMP/extract/ee" || exit 1 ;;
-    partial) find() { printf '%s\0' "$sub/ee"; return 1; } ;;
+    hardlink) ln "$sub/ee" "$TMP/extract/other" || exit 1 ;;
+    partial) find() {
+      if [[ "$1" == "$TMP/extract" ]]; then printf '%s\0' "$sub/ee"; return 1; fi
+      command find "$@"
+    } ;;
   esac
   if [[ "$layout" == duplicate ]]; then chmod 700 "$TMP/extract/ee" || exit 1; fi
   if select_extracted_binary; then
     [[ "$layout" == executable || "$layout" == repair ]] || exit 1
     [[ "$BIN" == "$sub/ee" && -x "$BIN" && "$(cat "$BIN")" == payload ]]
   else
+    if [[ "$layout" == hardlink && -x "$TMP/extract/other" ]]; then exit 1; fi
     [[ "$layout" != executable && "$layout" != repair && -z "$BIN" ]]
   fi
 )
-for layout in executable repair empty missing duplicate mixed two_plain symlink partial; do
+for layout in executable repair empty missing duplicate mixed two_plain symlink hardlink partial; do
   expect_result success "release payload selection: $layout" test_payload "$layout"
 done
+
+test_digest_path() (
+  local artifact="$HARNESS_TMP/"$'nested\narchive\\name'
+  printf 'abc' > "$artifact" || exit 1
+  [[ "$(file_sha256 "$artifact")" == ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad ]]
+)
+expect_result success "archive digest independent of filename escaping" test_digest_path
 
 test_destination() (
   local root="$HARNESS_TMP/destination $1" status=0
@@ -298,6 +310,57 @@ CHILD
 expect_result success "matching version honors a required offline smoke" test_matching_smoke require 1
 expect_result success "matching version warns when the optional smoke is offline" test_matching_smoke warn 0
 expect_result success "matching version skips unrequested smoke" test_matching_smoke 0 0
+
+test_startup_repair() (
+  local scenario="$1" root="$HARNESS_TMP/startup $1"
+  local dir="local bin" rc="$root/home/.bashrc"
+  case "$scenario" in
+    literal) dir="literal \$HOME \"quoted\" \\folder '!" ;;
+    colon) dir="two:entries" ;;
+    newline) dir=$'two\nlines' ;;
+  esac
+  mkdir -p "$root/home" "$root/$dir" || exit 1
+  cat > "$root/$dir/ee" <<'CHILD'
+#!/bin/sh
+[ "$1" = --version ] || exit 2
+echo 'ee 0.20.1'
+CHILD
+  chmod +x "$root/$dir/ee" || exit 1
+  case "$scenario" in
+    mention) printf '# example %s\n' "$root/$dir" > "$rc" ;;
+    prefix) printf "export PATH=\"%s-old:\$PATH\"\n" "$root/$dir" > "$rc" ;;
+    partial) printf 'export EE_TEST_RC=kept' > "$rc" ;;
+    symlink|hardlink)
+      printf '# shared\n' > "$root/shared" || exit 1
+      if [[ "$scenario" == symlink ]]; then
+        ln -s "$root/shared" "$rc" || exit 1
+      else
+        ln "$root/shared" "$rc" || exit 1
+      fi ;;
+  esac
+  cd "$root" || exit 1
+  local pass
+  for pass in 1 2; do
+    env -i PATH="$PATH" HOME="$root/home" TMPDIR="$root" SHELL="$BASH" \
+      EE_INSTALLER_AGENT_VERSIONS=0 "$BASH" "$INSTALL_SH" --version v0.20.1 \
+      --dest "$dir" --easy-mode --offline --no-gum --no-configure > "$root/log-$pass" 2>&1 || exit 1
+    grep -qF "is already installed at $root/$dir/ee" "$root/log-$pass" || exit 1
+  done
+  case "$scenario" in
+    symlink|hardlink) [[ "$(cat "$root/shared")" == '# shared' && "$rc" -ef "$root/shared" ]]; exit $? ;;
+    colon|newline) [[ ! -e "$rc" ]]; exit $? ;;
+  esac
+  # Resolve the executable from a different directory in a fresh shell.
+  cd "$root/home" || exit 1
+  env -i PATH=/usr/bin:/bin HOME="$PWD" "$BASH" --norc --noprofile -s -- "$rc" "$root/$dir" "$scenario" <<'RELOAD'
+    source "$1" || exit 1
+    [[ "$(command -v ee)" == "$2/ee" && "$PATH" != "$2:$2:"* ]] || exit 1
+    [[ "$3" != partial || "$EE_TEST_RC" == kept ]]
+RELOAD
+)
+for scenario in mention prefix partial literal relative symlink hardlink colon newline; do
+  expect_result success "persistent PATH repair ($scenario)" test_startup_repair "$scenario"
+done
 
 test_version_identity() (
   DEST="$HARNESS_TMP/version"
