@@ -1470,6 +1470,22 @@ semantic_smoke_fail_or_warn() {
   return 0
 }
 
+semantic_smoke_ee() {
+  # A workspace flag does not override the caller's database or index path.
+  # Give only the smoke children a fresh environment. Keep explicit model
+  # inputs, download policy and network settings available to the loader.
+  local root="$TMP/semantic-first-use" key
+  local -a inputs=()
+  for key in EE_EMBED_DOWNLOAD EE_EMBED_MODEL_DIR HTTPS_PROXY HTTP_PROXY NO_PROXY \
+             https_proxy http_proxy no_proxy SSL_CERT_FILE SSL_CERT_DIR; do
+    if [ -n "${!key:-}" ]; then inputs+=("$key=${!key}"); fi
+  done
+  env -i PATH="$PATH" HOME="$root/home" USERPROFILE="$root/home" TMPDIR="$root/tmp" \
+    XDG_DATA_HOME="$root/data" XDG_CONFIG_HOME="$root/config" XDG_CACHE_HOME="$root/cache" \
+    XDG_STATE_HOME="$root/state" XDG_RUNTIME_DIR="$root/run" \
+    "${inputs[@]+"${inputs[@]}"}" "$@"
+}
+
 run_semantic_first_use_smoke() {
   local bin="$1"
   semantic_smoke_enabled || return 0
@@ -1480,7 +1496,7 @@ run_semantic_first_use_smoke() {
   smoke_ws="$TMP/semantic-first-use-workspace"
   archive="$TMP/rerank-default-v1.tar.zst"
   rerank_url="${EE_INSTALL_RERANK_MODEL_URL:-https://github.com/Dicklesworthstone/eidetic_engine_cli/releases/download/rerank-default-v1/rerank-default-v1.tar.zst}"
-  if ! mkdir -p "$smoke_ws" 2>/dev/null; then
+  if ! (umask 077 && mkdir -p "$smoke_ws" "$TMP/semantic-first-use"/{home,tmp,data,config,cache,state,run}) 2>/dev/null; then
     semantic_smoke_fail_or_warn "Semantic first-use smoke could not create workspace at $smoke_ws"
     return $?
   fi
@@ -1491,7 +1507,7 @@ run_semantic_first_use_smoke() {
   fi
 
   info "Running semantic + native-reranker first-use smoke (EE_INSTALL_SEMANTIC_SMOKE=$(semantic_smoke_mode))"
-  if ! "$bin" init --workspace "$smoke_ws" --json >/dev/null 2>&1; then
+  if ! semantic_smoke_ee "$bin" init --workspace "$smoke_ws" --json >/dev/null 2>&1; then
     semantic_smoke_fail_or_warn "Semantic first-use smoke failed during ee init"
     return $?
   fi
@@ -1503,7 +1519,9 @@ run_semantic_first_use_smoke() {
   fi
 
   fetch_json="$TMP/rerank-model-fetch.json"
-  if ! "$bin" --workspace "$smoke_ws" \
+  # Register the reranker in the temporary store, even when the embedding
+  # model is being read from an explicitly configured shared cache.
+  if ! EE_EMBED_MODEL_DIR='' semantic_smoke_ee "$bin" --workspace "$smoke_ws" \
         model fetch rerank-default --from-file "$archive" --json \
         >"$fetch_json" 2>&1; then
     semantic_smoke_fail_or_warn "Native-reranker first-use smoke failed during ee model fetch"
@@ -1520,7 +1538,7 @@ run_semantic_first_use_smoke() {
   fi
 
   while IFS='|' read -r level kind content; do
-    if ! "$bin" remember \
+    if ! semantic_smoke_ee "$bin" remember \
           --workspace "$smoke_ws" \
           --level "$level" \
           --kind "$kind" \
@@ -1541,21 +1559,21 @@ semantic|fact|EE_INSTALL_RERANK_NOISE_TWO release installer model bootstrap evid
 semantic|fact|EE_INSTALL_RERANK_NOISE_THREE release installer model bootstrap evidence notes that Rust ownership prevents memory-safety errors.
 EOF_RERANK_SMOKE
 
-  if ! "$bin" index rebuild --workspace "$smoke_ws" --json >/dev/null 2>&1; then
+  if ! semantic_smoke_ee "$bin" index rebuild --workspace "$smoke_ws" --json >/dev/null 2>&1; then
     semantic_smoke_fail_or_warn "Semantic first-use smoke failed during ee index rebuild"
     return $?
   fi
-  if ! "$bin" config set search.rerank_top_k 5 \
+  if ! semantic_smoke_ee "$bin" config set search.rerank_top_k 5 \
         --workspace "$smoke_ws" --json >/dev/null 2>&1; then
     semantic_smoke_fail_or_warn "Native-reranker first-use smoke failed to set rerank_top_k"
     return $?
   fi
-  if ! "$bin" config set search.rerank auto \
+  if ! semantic_smoke_ee "$bin" config set search.rerank auto \
         --workspace "$smoke_ws" --json >/dev/null 2>&1; then
     semantic_smoke_fail_or_warn "Native-reranker first-use smoke failed to enable rerank auto mode"
     return $?
   fi
-  if ! status_json=$("$bin" model status --workspace "$smoke_ws" --json 2>&1); then
+  if ! status_json=$(semantic_smoke_ee "$bin" model status --workspace "$smoke_ws" --json 2>&1); then
     semantic_smoke_fail_or_warn "Semantic first-use smoke failed during ee model status: $status_json"
     return $?
   fi
@@ -1566,7 +1584,7 @@ EOF_RERANK_SMOKE
     return $?
   fi
 
-  if ! search_json=$("$bin" search \
+  if ! search_json=$(semantic_smoke_ee "$bin" search \
         "release installer model bootstrap cargo formatting before publishing" \
         --workspace "$smoke_ws" \
         --limit 5 \

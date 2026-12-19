@@ -7,7 +7,7 @@ set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 INSTALL_SH="$REPO_ROOT/install.sh"
-HARNESS_TMP="$(mktemp -d)"
+HARNESS_TMP="$(mktemp -d "${TMPDIR:-/tmp}/ee-install-tests.XXXXXXXX")" || exit 1
 PASS_COUNT=0
 FAIL_COUNT=0
 CASE_NUMBER=0
@@ -45,12 +45,56 @@ load_real_install_sh_functions() {
   fi
   # Source real definitions and default argument validation, without running
   # top-level installation. This function is always called without arguments.
+  # Bash 3.2 can silently read zero bytes when sourcing a pipe.
+  local definitions="$HARNESS_TMP/installer-functions.sh"
+  if [ ! -f "$definitions" ]; then
+    head -n "$((main_flow_line - 1))" "$INSTALL_SH" > "$definitions" || exit 1
+  fi
   # shellcheck disable=SC1090
-  source <(head -n "$((main_flow_line - 1))" "$INSTALL_SH")
+  source "$definitions" || exit 1
   set +e
 }
 
 load_real_install_sh_functions
+
+echo "=== Semantic smoke isolation ==="
+test_smoke_isolation() (
+  TMP="$HARNESS_TMP/smoke $1"
+  mkdir -p "$TMP" || exit 1
+  export HOME="$TMP/parent" XDG_DATA_HOME="$TMP/parent/data"
+  export EE_DATABASE_PATH="$HOME/parent.db" EE_INDEX_DIR="$HOME/index" EE_MAX_OUTPUT_TOKENS=3
+  export EE_EMBED_MODEL_DIR="$TMP/explicit cache" EE_EMBED_DOWNLOAD=off
+  export EE_INSTALL_SEMANTIC_SMOKE="$1"
+  ee_curl() { return 0; }
+  # Observe the installer child, then deliberately fail the fetch. No model
+  # download or synthetic retrieval success is needed to check the boundary.
+  cat > "$TMP/observe" <<'CHILD'
+#!/usr/bin/env bash
+set -eu
+base=${0%/*}
+for root in "$HOME" "$USERPROFILE" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" \
+            "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$TMPDIR"; do
+  [[ "$root" == "$base/"* && "$root" != "$base/parent"* && -d "$root" ]] || exit 1
+done
+[[ -z "${EE_DATABASE_PATH+set}${EE_INDEX_DIR+set}${EE_MAX_OUTPUT_TOKENS+set}" ]] || exit 1
+[[ "$EE_EMBED_DOWNLOAD" == off ]] || exit 1
+if [[ "$1" == init && "$EE_EMBED_MODEL_DIR" == "$base/explicit cache" ]]; then
+  printf 'init\n' >> "$base/observations"
+elif [[ "$3" == model && "$4" == fetch && -z "${EE_EMBED_MODEL_DIR+set}" ]]; then
+  printf 'fetch\n' >> "$base/observations"
+  exit 1
+else
+  exit 1
+fi
+CHILD
+  chmod +x "$TMP/observe" || exit 1
+  result=0
+  OFFLINE=0 run_semantic_first_use_smoke "$TMP/observe" || result=$?
+  [[ "$result" == "$2" && "$(cat "$TMP/observations")" == $'init\nfetch' &&
+     "$EE_DATABASE_PATH" == "$TMP/parent/parent.db" && ! -e "$TMP/parent" ]]
+)
+expect_result success "required smoke isolates child storage and propagates a fetch failure" test_smoke_isolation require 1
+expect_result success "optional smoke isolates child storage and warns on fetch failure" test_smoke_isolation warn 0
 
 echo "=== Release discovery ==="
 OWNER="Dicklesworthstone"
