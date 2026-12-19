@@ -56,7 +56,8 @@
 #       tool, missing model, neural precondition false).
 #
 # The work directory must be new or empty. It is kept and its path printed
-# on stderr. Use --replay to inspect a previous capture.
+# on stderr. Keep work and output paths outside the model cache.
+# Use --replay to inspect a previous capture.
 
 set -uo pipefail
 umask 077
@@ -140,11 +141,17 @@ print(binary)
 PY
 }
 
-check_model_copy() {
-    # Recursive copies can preserve links to the operator's model files.
-    # Check the actual destination before the first model receipt is written.
-    local unusual
-    [ -d "$1" ] && unusual="$(find "$1" ! -type d ! -type f -print)" && [ -z "$unusual" ]
+copy_probe_model() {
+    python3 -BI - "$SCRIPT_DIR/lib" "$1" "$2" <<'PY'
+from pathlib import Path
+import subprocess, sys
+sys.path.insert(0, sys.argv[1])
+from release_pack_determinism import copy_model
+try:
+    copy_model(Path(sys.argv[2]), Path(sys.argv[3]))
+except (OSError, ValueError, subprocess.SubprocessError) as error:
+    sys.exit(f"release_binary_probe: {error}")
+PY
 }
 
 # --------------------------------------------------------------------------
@@ -196,6 +203,7 @@ capture() {
             XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" \
             XDG_CACHE_HOME="$XDG_CACHE_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" \
             XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" EE_WORKSPACE_REGISTRY="$WORK/workspace-registry.json" \
+            EE_L2_PACK_CACHE_DIR="$XDG_CACHE_HOME/ee/pack-l2" \
             EE_EMBED_DOWNLOAD=off EE_NO_COLOR=1 "${extra[@]+"${extra[@]}"}" \
             "$EE_BIN" "$@"
     ) >"$CAP/$name.json" 2>"$CAP/$name.stderr"
@@ -1562,23 +1570,34 @@ EOF
 
     local fresh payload nested
     fresh="$(prepare_probe_workdir "$root/isolated")" || die_env "cannot set up archive controls"
-    mkdir "$fresh/model" || die_env "cannot set up model controls"
-    ln -s "$fresh/model" "$fresh/alias" || die_env "cannot set up linked model"
-    if ! check_model_copy "$fresh/model" || check_model_copy "$fresh/alias"; then
-        printf '  FAIL  model directory link check\n' >&2
-        failures=$((failures + 1))
-    fi
-    ln -s "$blob" "$fresh/model/receipt" || die_env "cannot set up linked receipt"
-    if check_model_copy "$fresh/model"; then
-        printf '  FAIL  linked model entry reached probe\n' >&2
-        failures=$((failures + 1))
-    fi
     # Observe the very first child of the standalone Python entry point.
     # This executable deliberately fails. It can never supply an ee pass.
     local observer="$root/observe-env" runner="$SCRIPT_DIR/lib/release_pack_determinism.py"
     local models="$root/models" model=potion-multilingual-128M
     mkdir -p "$models/$model" || die_env "cannot prepare private cache control"
     printf 'original\n' >"$models/$model/.verified"
+    reject_invocation cache_work "outside the model cache" --archive "$root/absent" \
+        --model-cache "$models" --workdir "$models/$model/archive-work"
+    reject_invocation cache_output "outside the model cache" --archive "$root/absent" \
+        --model-cache "$models" --workdir "$root/unused" --output "$models/probe.json"
+    if [ -e "$models/$model/archive-work" ] || [ -e "$root/unused" ]; then
+        printf '  FAIL  archive probe wrote before checking cache paths\n' >&2
+        failures=$((failures + 1))
+    fi
+    mkdir "$root/alias-cache" || die_env "cannot prepare linked model control"
+    ln -s "$models/$model" "$root/alias-cache/$model" || die_env "cannot link model"
+    if copy_probe_model "$root/alias-cache" "$fresh/copied-link" 2>"$root/model-link.err" ||
+        [ -e "$fresh/copied-link" ] || ! grep -qF 'invalid near-tie model directory' "$root/model-link.err"; then
+        printf '  FAIL  linked model directory reached copy\n' >&2
+        failures=$((failures + 1))
+    fi
+    chmod 400 "$models/$model/.verified" || die_env "cannot prepare read-only model receipt"
+    copy_probe_model "$models" "$fresh/copied" || die_env "cannot copy model"
+    if ! printf 'updated\n' >"$fresh/copied/$model/.verified" ||
+        [ "$(cat "$models/$model/.verified")" != original ]; then
+        printf '  FAIL  shell model receipt is not independently writable\n' >&2
+        failures=$((failures + 1))
+    fi
     cat >"$observer" <<'OBSERVER'
 #!/bin/sh
 set -eu
@@ -1592,6 +1611,7 @@ for dir in "$HOME" "$USERPROFILE" "$TMPDIR" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
 done
 test -z "${EE_DATABASE_PATH-}${EE_INDEX_DIR-}${EE_PROFILE-}${EE_TEST_LOG_PATH-}${EE_L2_PACK_CACHE_DISABLE-}" || exit 13
 test "$EE_WORKSPACE_REGISTRY" = "$base/workspace-registry.json" || exit 14
+test "$EE_L2_PACK_CACHE_DIR" = "$XDG_CACHE_HOME/ee/pack-l2" || exit 19
 test "$EE_EMBED_DOWNLOAD" = off || exit 15
 if [ "$4" = model_missing ]; then
     test "${EE_EMBED_MODEL_DIR-}" = /nonexistent || exit 17
@@ -1606,6 +1626,40 @@ printf '{"success":false}\n'
 exit 77
 OBSERVER
     chmod u+x "$observer" || die_env "cannot prepare environment observer"
+    local child_work child_captures
+    for name in work captures; do
+        child_work="$root/valid-work"
+        child_captures="$root/valid-captures"
+        if [ "$name" = work ]; then
+            child_work="$models/$model/work"
+        else
+            child_captures="$models/$model/captures"
+        fi
+        python3 -BI "$runner" capture --binary "$observer" --model-cache "$models" \
+            --work "$child_work" --captures "$child_captures" >"$root/$name-cache.out" 2>"$root/$name-cache.err"
+        rc_out=$?
+        if [ "$rc_out" -ne 1 ] || [ -e "$child_work" ] || [ -e "$child_captures" ] ||
+            ! jq -e '.pass == false and (.error | contains("outside the model cache"))' "$root/$name-cache.out" >/dev/null; then
+            printf '  FAIL  near-tie %s polluted a model directory\n' "$name" >&2
+            failures=$((failures + 1))
+        fi
+    done
+    python3 -BI "$runner" capture --binary "$observer" --work "$root/intended" --work "$root/other" \
+        --captures "$root/ignored" >"$root/duplicate.out" 2>"$root/duplicate.err"
+    rc_out=$?
+    if [ "$rc_out" -ne 2 ] || [ -e "$root/intended" ] || [ -e "$root/other" ] ||
+        ! grep -qF 'duplicate --work' "$root/duplicate.err"; then
+        printf '  FAIL  ambiguous near-tie work directory\n' >&2
+        failures=$((failures + 1))
+    fi
+    python3 -BI "$runner" capture --binary "$observer" --work "$root/unused" \
+        --captures "$fresh" >"$root/occupied.out" 2>"$root/occupied.err"
+    rc_out=$?
+    if [ "$rc_out" -ne 1 ] || [ -e "$root/unused" ] ||
+        ! jq -e '.pass == false and .error == "choose a fresh capture directory"' "$root/occupied.out" >/dev/null; then
+        printf '  FAIL  occupied near-tie captures left a partial workspace\n' >&2
+        failures=$((failures + 1))
+    fi
     if ! (
         WORK="$(physical_dir "$root")/shell work"
         CAP="$WORK/capture"
@@ -1636,12 +1690,11 @@ OBSERVER
     python3 -BI "$runner" capture --binary "$observer" --model-cache "$models" \
         --work "$root/link-work" --captures "$root/link-captures" >"$root/link.out" 2>"$root/link.err"
     rc_out=$?
-    if [ "$rc_out" -ne 1 ] || [ -e "$root/link-captures/version.json" ] ||
+    if [ "$rc_out" -ne 1 ] || [ -e "$root/link-captures" ] || [ -e "$root/link-work" ] ||
         ! jq -e '.pass == false and .error == "linked near-tie model entry"' "$root/link.out" >/dev/null; then
         printf '  FAIL  near-tie model link reached a subprocess\n' >&2
         failures=$((failures + 1))
     fi
-    local child_work child_captures
     for name in work captures; do
         child_work="$root/$name-private"
         child_captures="$root/$name-events"
@@ -1961,6 +2014,20 @@ need tar
 need seq
 need python3
 
+if [ -z "$MODEL_CACHE" ]; then
+    MODEL_CACHE="$OPERATOR_HOME/.local/share/ee/models"
+fi
+# Check the temporary parent too, before mktemp can write into the input.
+python3 -BI - "$SCRIPT_DIR/lib" "$MODEL_CACHE" "${WORKDIR:-${TMPDIR:-/tmp}}" "$OUTPUT_FILE" <<'PY' || exit 3
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from release_pack_determinism import check_model_paths
+try:
+    check_model_paths(Path(sys.argv[2]), *(Path(arg) for arg in sys.argv[3:] if arg))
+except (OSError, ValueError) as error:
+    sys.exit(f"release_binary_probe: {error}")
+PY
 if [ -z "$WORKDIR" ]; then
     WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/ee-release-probe.XXXXXX")" || die_env "cannot create a work directory"
 fi
@@ -2011,17 +2078,9 @@ printf '%s\n' "$BINARY_SHA" >"$CAP/binary.sha256" || die_env "cannot record unpa
 ee_isolate_data_dirs "$WORK" || die_env "cannot isolate the release probe"
 mkdir -p "$XDG_DATA_HOME/ee/models" || die_env "cannot prepare the model directory"
 
-if [ -z "$MODEL_CACHE" ]; then
-    MODEL_CACHE="$OPERATOR_HOME/.local/share/ee/models"
-fi
 if [ -d "$MODEL_CACHE/potion-multilingual-128M" ]; then
-    # Clone, never link: the probe must not be able to mutate the operator's cache.
-    cp -RPc "$MODEL_CACHE/potion-multilingual-128M" "$XDG_DATA_HOME/ee/models/" 2>/dev/null ||
-        cp -RP --reflink=auto "$MODEL_CACHE/potion-multilingual-128M" "$XDG_DATA_HOME/ee/models/" 2>/dev/null ||
-        cp -RP "$MODEL_CACHE/potion-multilingual-128M" "$XDG_DATA_HOME/ee/models/" ||
+    copy_probe_model "$MODEL_CACHE" "$XDG_DATA_HOME/ee/models" ||
         die_env "could not clone the model cache from $MODEL_CACHE"
-    check_model_copy "$XDG_DATA_HOME/ee/models/potion-multilingual-128M" ||
-        die_env "expected a private model copy without links or special files"
 else
     printf 'release_binary_probe: no Model2Vec cache at %s; the neural precondition will fail and the verdict will be incomplete\n' \
         "$MODEL_CACHE" >&2

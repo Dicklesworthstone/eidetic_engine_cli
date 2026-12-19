@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -17,6 +18,7 @@ import time
 
 
 STAGE = "pack_near_tie_determinism"
+MODEL = "potion-multilingual-128M"
 QUERY = "release artifact checksum"
 EXPIRY_QUERY = "Lifecycle check for the sentinel compass."
 PHRASES = (
@@ -90,6 +92,62 @@ def capture_path(path):
     return resolved
 
 
+def check_model_paths(cache, *destinations):
+    # Check before even creating the work tree. A capture directory inside
+    # the input would otherwise be copied along with the model it is grading.
+    require(not (cache / MODEL).is_symlink(), "invalid near-tie model directory")
+    cache = cache.resolve()
+    for path in destinations:
+        path = path.resolve()
+        # On a case-insensitive volume different spellings can name one cache.
+        inside = path.is_relative_to(cache) or (cache.exists() and any(
+            parent.exists() and parent.samefile(cache) for parent in (path, *path.parents)
+        ))
+        require(not inside, "choose probe destinations outside the model cache")
+
+
+def check_model_tree(root, *, private=False):
+    # Check both ends of a non-following copy. iterdir propagates I/O errors.
+    pending = [root]
+    while pending:
+        path = pending.pop()
+        info = path.lstat()
+        require(not stat.S_ISLNK(info.st_mode), "linked near-tie model entry")
+        if stat.S_ISDIR(info.st_mode):
+            pending.extend(path.iterdir())
+            mode = 0o700
+        else:
+            require(path != root and stat.S_ISREG(info.st_mode), "invalid near-tie model entry")
+            require(not private or info.st_nlink == 1, "shared near-tie model file")
+            mode = 0o600
+        if private and stat.S_IMODE(info.st_mode) != mode:
+            # 'model fetch' refreshes its receipt even with downloads off.
+            path.chmod(mode)
+
+
+def copy_model(cache, destination):
+    check_model_paths(cache, destination)
+    source = cache.resolve() / MODEL
+    target = destination / MODEL
+    check_model_tree(source)
+    require(not target.exists() and not target.is_symlink(), "model destination already exists")
+    destination.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Clone on APFS and reflink-capable Linux filesystems. Never retry into
+    # a partially populated tree if cp failed partway through the model.
+    cp = shutil.which("cp", path=os.defpath)
+    copied = False
+    if cp and sys.platform in ("darwin", "linux"):
+        flag = "-c" if sys.platform == "darwin" else "--reflink=auto"
+        result = subprocess.run([cp, "-RP", flag, source, target], stderr=subprocess.PIPE, timeout=420)
+        copied = result.returncode == 0
+        if not copied and (target.exists() or target.is_symlink()):
+            raise OSError(result.stderr.decode(errors="replace").strip() or "partial model copy")
+    if not copied:
+        # Some Linux systems ship cp without --reflink.
+        shutil.copytree(source, target, symlinks=True)
+    check_model_tree(target, private=True)
+
+
 def capture_environment(root, model_cache):
     # The capture command is also invoked directly. --workspace alone does
     # not override EE_DATABASE_PATH, the index or user-level configuration.
@@ -105,17 +163,11 @@ def capture_environment(root, model_cache):
         directory.mkdir(mode=0o700)
         env[key] = str(directory)
     env.update(USERPROFILE=env["HOME"], TMP=env["TMPDIR"], TEMP=env["TMPDIR"])
+    # Linux can otherwise select shared memory ahead of the private TMPDIR.
+    env["EE_L2_PACK_CACHE_DIR"] = str(root / "XDG_CACHE_HOME" / "ee" / "pack-l2")
 
     if model_cache is not None:
-        # 'model fetch' refreshes the receipt even offline. Only the private
-        # copy may be changed, including when the model contains a link.
-        model = "potion-multilingual-128M"
-        source = model_cache / model
-        target = Path(env["XDG_DATA_HOME"]) / "ee" / "models" / model
-        require(source.is_dir() and not source.is_symlink()
-                and not target.is_relative_to(source.resolve()), "invalid near-tie model directory")
-        shutil.copytree(source, target, symlinks=True)
-        require(not any(p.is_symlink() for p in target.rglob("*")), "linked near-tie model entry")
+        copy_model(model_cache, Path(env["XDG_DATA_HOME"]) / "ee" / "models")
     return env
 
 
@@ -124,12 +176,21 @@ class Capture:
         self.binary = binary.resolve(strict=True)
         work = capture_path(work)
         self.captures = capture_path(captures)
+        if model_cache is not None:
+            check_model_paths(model_cache, work, self.captures)
+            check_model_tree(model_cache / MODEL)
         self.workspace = work / "workspace"
-        self.workspace.mkdir(mode=0o700, parents=True)
         self.index = work / "index"
+        runtime = work / "runtime"
+        require(not self.captures.exists() and not work.is_relative_to(self.captures),
+                "choose a fresh capture directory")
+        for directory in (self.workspace, self.index, runtime):
+            require(not directory.exists() and not directory.is_symlink()
+                    and not self.captures.is_relative_to(directory), "choose a fresh work directory")
+        self.workspace.mkdir(mode=0o700, parents=True)
         self.index.mkdir(mode=0o700)
-        self.captures.mkdir(mode=0o700)
-        self.env = capture_environment(work / "runtime", model_cache)
+        self.captures.mkdir(mode=0o700, parents=True)
+        self.env = capture_environment(runtime, model_cache)
         self.event_lock = threading.Lock()
 
     def event(self, kind, fields, **details):
@@ -482,17 +543,26 @@ def grade(captures, *, require_complete=True):
     return result
 
 
+class SinglePath(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error(f"duplicate {option_string}")
+        if not values:
+            parser.error(f"{option_string} requires a non-empty path")
+        setattr(namespace, self.dest, Path(values))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="action", required=True)
-    run = modes.add_parser("capture")
-    run.add_argument("--binary", type=Path, required=True)
-    run.add_argument("--work", type=Path, required=True)
-    run.add_argument("--captures", type=Path, required=True)
-    run.add_argument("--model-cache", type=Path,
+    run = modes.add_parser("capture", allow_abbrev=False)
+    run.add_argument("--binary", action=SinglePath, required=True)
+    run.add_argument("--work", action=SinglePath, required=True)
+    run.add_argument("--captures", action=SinglePath, required=True)
+    run.add_argument("--model-cache", action=SinglePath,
                      help="copy the offline Model2Vec model from this models directory into private storage")
-    replay = modes.add_parser("grade")
-    replay.add_argument("--captures", type=Path, required=True)
+    replay = modes.add_parser("grade", allow_abbrev=False)
+    replay.add_argument("--captures", action=SinglePath, required=True)
     args = parser.parse_args()
     capture = None
     try:
@@ -500,7 +570,7 @@ def main():
             capture = Capture(args.binary, args.work, args.captures, args.model_cache)
             capture.execute()
         # Only the writer lacks its own terminal assertion at this point.
-        result = grade(args.captures, require_complete=capture is None)
+        result = grade(capture.captures if capture else args.captures, require_complete=capture is None)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError,
             subprocess.SubprocessError) as error:
         result = {"schema": "ee.release_pack_determinism.v1", "stage": STAGE,
