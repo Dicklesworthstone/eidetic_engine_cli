@@ -3135,7 +3135,7 @@ impl SearchCandidateFilter<'_> {
         options: &SearchOptions,
         hits: &[SearchHit],
     ) -> Option<BTreeSet<String>> {
-        let (connection, pinned_evidence) = match self {
+        let (connection, mut pinned_evidence) = match self {
             Self::Workspace {
                 connection,
                 pinned_evidence,
@@ -3157,13 +3157,14 @@ impl SearchCandidateFilter<'_> {
             hits.to_vec(),
             &mut probe_degraded,
             Some(connection),
-            pinned_evidence,
+            pinned_evidence.as_deref_mut(),
         );
-        let hits = rule_admission::admit_hits(
+        let hits = rule_admission::admit_hits_with_pinned_evidence(
             &admission_options,
             hits,
             &mut probe_degraded,
             Some(connection),
+            pinned_evidence.as_deref(),
         );
         let mut probe_preloaded = BTreeMap::new();
         let hits = apply_tombstone_visibility_collecting(
@@ -12841,8 +12842,7 @@ async fn run_search_inner_with_performance(
                 read_connection,
                 pinned_evidence.as_mut(),
             );
-            drop(pinned_evidence);
-            let raw_hits = rule_admission::admit_hits(
+            let raw_hits = rule_admission::admit_hits_with_pinned_evidence(
                 &SearchOptions {
                     as_of: Some(scoring_reference_time),
                     ..options.clone()
@@ -12850,7 +12850,9 @@ async fn run_search_inner_with_performance(
                 raw_hits,
                 &mut degraded,
                 read_connection,
+                pinned_evidence.as_ref(),
             );
+            drop(pinned_evidence);
             trace.record_elapsed(
                 "search::evidenceLiveAdmissionVisibility",
                 evidence_visibility_start,
@@ -30879,9 +30881,8 @@ mod tests {
             "live admission must resolve the actual canonical workspace row rather than synthesize its id: {initially_admitted:?}"
         );
 
-        // Measure only the final visibility pass. The widening probe also
-        // reads evidence for independent incident-card admission, which
-        // must not be counted as a visibility cache miss.
+        // Count both passes independently. The pinned path should load one
+        // batch for the whole request, including incident-card admission.
         {
             let reader = DbConnection::open_file_read_only(&database_path)
                 .map_err(|error| error.to_string())?;
@@ -30901,10 +30902,19 @@ mod tests {
                     filters: SearchMemoryFilters::default(),
                     pinned_evidence: rows.as_mut(),
                 };
-                let ids = filter
-                    .live_admitted_ids(&initial_options, std::slice::from_ref(&hit))
-                    .expect("workspace admission");
+                let batch_reads = |queries: &[String]| {
+                    queries
+                        .iter()
+                        .filter(|sql| sql.contains("FROM evidence_spans e WHERE e.id IN"))
+                        .count()
+                };
+                let (ids, probe_queries) = crate::db::capture_query_sql_for_test(|| {
+                    filter
+                        .live_admitted_ids(&initial_options, std::slice::from_ref(&hit))
+                        .expect("workspace admission")
+                });
                 assert!(ids.contains(&evidence_id));
+                assert_eq!(batch_reads(&probe_queries), if reuse { 1 } else { 2 });
                 if let Some(rows) = &rows {
                     assert!(rows.contains_key(&evidence_id));
                 }
@@ -30926,11 +30936,20 @@ mod tests {
                 assert_eq!(visible.len(), 1);
                 assert_eq!(visible[0].doc_id, evidence_id);
                 assert!(visible[0].metadata.is_some());
-                let reads = queries
-                    .iter()
-                    .filter(|sql| sql.contains("FROM evidence_spans e WHERE e.id IN"))
-                    .count();
-                assert_eq!(reads, usize::from(!reuse), "pinned row reuse = {reuse}");
+                assert_eq!(batch_reads(&queries), usize::from(!reuse));
+                let (admitted, proof_queries) = crate::db::capture_query_sql_for_test(|| {
+                    rule_admission::admit_hits_with_pinned_evidence(
+                        &initial_options,
+                        visible.clone(),
+                        &mut Vec::new(),
+                        Some(&reader),
+                        rows.as_ref(),
+                    )
+                });
+                assert_eq!(batch_reads(&proof_queries), usize::from(!reuse));
+                assert_eq!(admitted.len(), 1);
+                assert_eq!(admitted[0].doc_id, evidence_id);
+                assert_eq!(admitted[0].metadata, visible[0].metadata);
             }
             snapshot.finish().map_err(|error| error.to_string())?;
         }

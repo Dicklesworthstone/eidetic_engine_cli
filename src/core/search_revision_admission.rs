@@ -405,6 +405,10 @@ impl<'a> RevisionReadSnapshot<'a> {
         Ok(Self { connection, active })
     }
 
+    pub(super) fn owns_transaction(&self) -> bool {
+        self.active
+    }
+
     pub(crate) fn finish(mut self) -> Result<(), DbError> {
         if self.active {
             self.connection.rollback_read_snapshot()?;

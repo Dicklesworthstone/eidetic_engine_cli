@@ -318,8 +318,20 @@ pub(super) fn admit_hits(
     degraded: &mut Vec<SearchDegradation>,
     read_connection: Option<&DbConnection>,
 ) -> Vec<SearchHit> {
+    admit_hits_with_pinned_evidence(options, hits, degraded, read_connection, None)
+}
+
+/// Only the workspace visibility pass holding the same source snapshot can
+/// supply admitted rows. Diagnostics and standalone calls read independently.
+pub(super) fn admit_hits_with_pinned_evidence(
+    options: &SearchOptions,
+    hits: Vec<SearchHit>,
+    degraded: &mut Vec<SearchDegradation>,
+    read_connection: Option<&DbConnection>,
+    pinned: Option<&BTreeMap<String, crate::db::StoredEvidenceSpan>>,
+) -> Vec<SearchHit> {
     let hits = memory_revisions::admit_hits(options, hits, degraded, read_connection);
-    let hits = incident_cards::admit_hits(options, hits, degraded, read_connection);
+    let hits = incident_cards::admit_hits(options, hits, degraded, read_connection, pinned);
     let ids: BTreeSet<&str> = hits
         .iter()
         .filter(|hit| is_rule_hit(hit))

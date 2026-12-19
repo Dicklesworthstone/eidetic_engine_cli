@@ -11,7 +11,7 @@ use super::memory_revisions::RevisionReadSnapshot;
 use super::{DbConnection, SearchDegradation, SearchHit, SearchOptions};
 use crate::core::incident_card::proof::{CardChecks, requires_proof};
 use crate::core::search::{canonical_evidence_search_metadata, evidence_metadata_matches_source};
-use crate::db::{DbError, DbOperation};
+use crate::db::{DbError, DbOperation, StoredEvidenceSpan};
 use crate::models::EvidenceId;
 
 const PAGE_SIZE: usize = 128;
@@ -47,6 +47,7 @@ fn read_projections(
     options: &SearchOptions,
     ids: &BTreeSet<&str>,
     connection: &DbConnection,
+    pinned: Option<&BTreeMap<String, StoredEvidenceSpan>>,
 ) -> Result<Projections, DbError> {
     let Some(workspace) = crate::core::workspace::addressed_workspace_row(
         connection,
@@ -68,28 +69,48 @@ fn read_projections(
     let mut result = Projections::default();
     let mut checks = CardChecks::default();
     let mut card_ids = BTreeSet::new();
+    let mut observe = |span: &StoredEvidenceSpan| -> Result<(), DbError> {
+        if requires_proof(span) {
+            card_ids.insert(span.id.clone());
+            checks.observe(span)?;
+        }
+        let projection = EvidenceProjection {
+            metadata: canonical_evidence_search_metadata(span),
+            revision: span.pack_entity_revision(),
+            content_hash: span.content_hash.clone(),
+        };
+        if result
+            .evidence
+            .insert(span.id.clone(), projection)
+            .is_some()
+        {
+            return Err(source_unavailable());
+        }
+        Ok(())
+    };
     // Bound transient source bodies to one candidate page. Across pages keep
     // public projections and card commitments, not full transcript bodies.
     for page in canonical_ids.chunks(PAGE_SIZE) {
+        if let Some(rows) = pinned {
+            // The preceding visibility pass checked the joined session,
+            // exclusions and policy in this snapshot. Reuse positive rows
+            // only. The addressed workspace and card proofs still apply.
+            for &id in page {
+                if let Some(span) = rows.get(id)
+                    && span.id == id
+                    && span.workspace_id == workspace.id
+                {
+                    observe(span)?;
+                }
+            }
+            continue;
+        }
         for row in connection.get_evidence_spans_with_sessions(page)? {
             if !page.contains(&row.span.id.as_str()) {
                 return Err(source_unavailable());
             }
-            if !row.is_search_admitted(&workspace.id) {
-                continue;
-            }
-            let span = row.span;
-            if requires_proof(&span) {
-                card_ids.insert(span.id.clone());
-                checks.observe(&span)?;
-            }
-            let projection = EvidenceProjection {
-                metadata: canonical_evidence_search_metadata(&span),
-                revision: span.pack_entity_revision(),
-                content_hash: span.content_hash.clone(),
-            };
-            if result.evidence.insert(span.id, projection).is_some() {
-                return Err(source_unavailable());
+            if row.is_search_admitted(&workspace.id) {
+                observe(&row.span)?;
             }
         }
     }
@@ -110,16 +131,19 @@ fn load_projections(
     options: &SearchOptions,
     ids: &BTreeSet<&str>,
     read_connection: Option<&DbConnection>,
+    pinned: Option<&BTreeMap<String, StoredEvidenceSpan>>,
 ) -> Result<Projections, DbError> {
     if let Some(connection) = read_connection {
         let snapshot = RevisionReadSnapshot::begin_or_borrow(connection)?;
-        let result = read_projections(options, ids, connection)?;
+        // A new transaction cannot inherit decisions made before it opened.
+        let pinned = pinned.filter(|_| !snapshot.owns_transaction());
+        let result = read_projections(options, ids, connection, pinned)?;
         snapshot.finish()?;
         return Ok(result);
     }
     let connection = DbConnection::open_file_read_only(&options.resolve_database_path())?;
     let snapshot = RevisionReadSnapshot::begin(&connection)?;
-    let result = read_projections(options, ids, &connection)?;
+    let result = read_projections(options, ids, &connection, None)?;
     snapshot.finish()?;
     Ok(result)
 }
@@ -138,6 +162,7 @@ pub(super) fn admit_hits(
     hits: Vec<SearchHit>,
     degraded: &mut Vec<SearchDegradation>,
     read_connection: Option<&DbConnection>,
+    pinned: Option<&BTreeMap<String, StoredEvidenceSpan>>,
 ) -> Vec<SearchHit> {
     let ids = hits
         .iter()
@@ -147,7 +172,7 @@ pub(super) fn admit_hits(
     if ids.is_empty() {
         return hits;
     }
-    let projections = match load_projections(options, &ids, read_connection) {
+    let projections = match load_projections(options, &ids, read_connection, pinned) {
         Ok(projections) => projections,
         Err(_) => {
             degraded.push(unavailable_degradation(
@@ -341,7 +366,14 @@ mod tests {
             candidate.metadata = Some(metadata);
             let mut degraded = Vec::new();
             assert!(
-                admit_hits(&options, vec![candidate], &mut degraded, Some(&source.db)).is_empty()
+                admit_hits(
+                    &options,
+                    vec![candidate],
+                    &mut degraded,
+                    Some(&source.db),
+                    None
+                )
+                .is_empty()
             );
             assert!(degraded.iter().any(|entry| entry.code == FILTERED));
         }
@@ -350,7 +382,14 @@ mod tests {
             json!({"entity_revision":card.pack_entity_revision(), "content_hash":card.content_hash}),
         );
         assert_eq!(
-            admit_hits(&options, vec![current], &mut Vec::new(), Some(&source.db)).len(),
+            admit_hits(
+                &options,
+                vec![current],
+                &mut Vec::new(),
+                Some(&source.db),
+                None
+            )
+            .len(),
             1
         );
         Ok(())
@@ -389,6 +428,76 @@ mod tests {
             .get_search_admitted_evidence_span(&id, WS)?
             .ok_or("ordinary transcript must be eligible before witness validation")?;
         Ok(id)
+    }
+
+    #[test]
+    fn pinned_admission_preserves_card_proof_and_expires_with_the_snapshot() -> TestResult {
+        for valid in [false, true] {
+            let (_root, source, options) = fixture(valid)?;
+            let card_id = if valid {
+                source.current_card()?.id
+            } else {
+                source.old_card()?
+            };
+            let transcript = admitted_transcript(&source)?;
+            source.db.begin_read_snapshot()?;
+            let mut rows = BTreeMap::new();
+            let visible = crate::core::search::apply_evidence_visibility_with_pinned_rows(
+                &options,
+                vec![hit(&card_id), hit(&transcript)],
+                &mut Vec::new(),
+                Some(&source.db),
+                Some(&mut rows),
+            );
+            assert_eq!(visible.len(), 2);
+            let mut stale = hit(&transcript);
+            stale.metadata = Some(json!({"content_hash": "obsolete"}));
+            let mut inputs = visible.clone();
+            inputs.push(stale);
+            inputs.push(hit(&source.repair)); // absent from the admitted window
+            let mut degraded = Vec::new();
+            let admitted = super::super::admit_hits_with_pinned_evidence(
+                &options,
+                inputs,
+                &mut degraded,
+                Some(&source.db),
+                Some(&rows),
+            );
+            assert_eq!(admitted.len(), 1 + usize::from(valid));
+            assert_eq!(admitted.iter().any(|row| row.doc_id == card_id), valid);
+            let last = admitted.last().ok_or("missing ordinary transcript")?;
+            assert_eq!(last.doc_id, transcript);
+            assert_eq!(last.metadata, visible[1].metadata);
+            assert!(degraded.iter().any(|entry| entry.code == FILTERED));
+
+            let foreign = SearchOptions {
+                workspace_path: std::path::PathBuf::from("/tmp/revalidate-other"),
+                ..options.clone()
+            };
+            assert!(
+                admit_hits(
+                    &foreign,
+                    visible,
+                    &mut Vec::new(),
+                    Some(&source.db),
+                    Some(&rows),
+                )
+                .is_empty()
+            );
+            source.db.rollback_read_snapshot()?;
+            source.db.execute_raw(&format!(
+                "UPDATE evidence_spans SET search_eligibility = 'denied', pack_eligibility = 'denied' WHERE id = '{transcript}'",
+            ))?;
+            let result = admit_hits(
+                &options,
+                vec![hit(&transcript)],
+                &mut Vec::new(),
+                Some(&source.db),
+                Some(&rows),
+            );
+            assert!(result.is_empty(), "a new snapshot must read the denial");
+        }
+        Ok(())
     }
 
     #[test]
@@ -640,7 +749,8 @@ mod tests {
                 &options,
                 vec![hit(&card.id)],
                 &mut Vec::new(),
-                Some(&source.db)
+                Some(&source.db),
+                None,
             )
             .len(),
             1
@@ -667,6 +777,7 @@ mod tests {
             vec![hit(&card.id), hit(&source.repair)],
             &mut Vec::new(),
             Some(&source.db),
+            None,
         );
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].doc_id, source.repair);
@@ -698,7 +809,8 @@ mod tests {
                     &options,
                     vec![hit(&card.id)],
                     &mut Vec::new(),
-                    Some(&source.db)
+                    Some(&source.db),
+                    None,
                 )
                 .is_empty()
             );
@@ -763,6 +875,7 @@ mod tests {
             vec![hit(&id), hit(&card.id)],
             &mut Vec::new(),
             Some(&source.db),
+            None,
         );
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].doc_id, card.id);
@@ -785,6 +898,7 @@ mod tests {
             vec![hit(&card.id), hit(&source.repair)],
             &mut Vec::new(),
             Some(&source.db),
+            None,
         );
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].doc_id, source.repair);
@@ -801,6 +915,7 @@ mod tests {
             (0..300).map(|_| hit(&card.id)).collect(),
             &mut Vec::new(),
             Some(&source.db),
+            None,
         );
         assert_eq!(result.len(), 300);
         assert!(
@@ -821,7 +936,8 @@ mod tests {
                 &options,
                 vec![hit(&card.id)],
                 &mut Vec::new(),
-                Some(&source.db)
+                Some(&source.db),
+                None,
             )
             .len(),
             1
@@ -831,7 +947,16 @@ mod tests {
         source.db.begin_read_snapshot()?;
         let mut invalid = hit(&card.id);
         invalid.doc_id.push_str("\0alias");
-        assert!(admit_hits(&options, vec![invalid], &mut Vec::new(), Some(&source.db)).is_empty());
+        assert!(
+            admit_hits(
+                &options,
+                vec![invalid],
+                &mut Vec::new(),
+                Some(&source.db),
+                None
+            )
+            .is_empty()
+        );
         assert!(source.db.begin_read_snapshot().is_err());
         source.db.rollback_read_snapshot()?;
         Ok(())
@@ -881,7 +1006,7 @@ mod tests {
             options.include_expired = true;
             options.include_future = true;
             options.include_stale = true;
-            let filtered = admit_hits(&options, inputs, &mut Vec::new(), Some(&source.db));
+            let filtered = admit_hits(&options, inputs, &mut Vec::new(), Some(&source.db), None);
             assert_eq!(filtered.len(), 1);
             assert_eq!(filtered[0].doc_id, source.repair);
             let stored = source
@@ -915,6 +1040,7 @@ mod tests {
             vec![hit(&card.id), hit(&source.repair), hit("other-document")],
             &mut degraded,
             Some(&source.db),
+            None,
         );
         assert_eq!(
             result
@@ -943,6 +1069,7 @@ mod tests {
             vec![hit("ordinary-document")],
             &mut degraded,
             None,
+            None,
         );
         assert_eq!(result.len(), 1);
         assert!(degraded.is_empty());
@@ -950,6 +1077,7 @@ mod tests {
             &options,
             vec![hit(&source.repair), hit("ordinary-document")],
             &mut degraded,
+            None,
             None,
         );
         assert_eq!(result.len(), 1);
