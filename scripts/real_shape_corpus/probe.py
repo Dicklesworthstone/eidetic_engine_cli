@@ -1546,6 +1546,26 @@ def rendered_evidence_start(text):
     return start
 
 
+def checked_transcript_uri(item):
+    """Bind the structured citation to the same imported span as the displayed text."""
+    session = item["sessionId"]
+    lines = f"{item['startLine']}-{item['endLine']}"
+    uri = f"cass-session://{session}#L{lines}"
+    # direct_evidence_pack_candidate supplies one citation. A second source
+    # would receive credit in the footer without appearing in the passage.
+    citations = item.get("provenance")
+    if (type(item.get("sourceIndex")) is not int or item["sourceIndex"] != 1
+            or not isinstance(citations, list) or len(citations) != 1 or not isinstance(citations[0], dict)):
+        raise Harness("expected one indexed CASS transcript citation")
+    citation = citations[0]
+    if (citation.get("scheme") != "cass-session" or citation.get("uri") != uri
+            or citation.get("locator") != f"L{lines}"
+            or citation.get("label") != f"cass-session {session}#L{lines}"
+            or citation.get("note") != f"Imported CASS transcript span {item['evidenceSpanId']} lines {lines}"):
+        raise Harness("pack citation does not identify the CASS transcript span")
+    return uri
+
+
 def check_rendered_evidence(pack, items):
     """Verify the Markdown consumed by agent_consume_pack against the scored CASS items."""
     text, digest = pack.get("text"), pack.get("hash")
@@ -1570,7 +1590,7 @@ def check_rendered_evidence(pack, items):
         longest = max((len(run) for run in re.findall(r"`+", content)), default=0)
         fence = "`" * max(3, longest + 1)
         body = content if content.endswith("\n") else content + "\n"
-        uri = f"cass-session://{item['sessionId']}#L{item['startLine']}-{item['endLine']}"
+        uri = checked_transcript_uri(item)
         # Fenced transcript bytes, including embedded backticks, stay literal.
         block = (f"### {item['rank']}. {item['evidenceSpanId']} ({item.get('estimatedTokens')} tokens)\n\n"
                  f"{fence}\n{body}{fence}\n\n"
@@ -2028,11 +2048,7 @@ def check_recovered_evidence(inventory, surface, items):
                 check_search_preview(item, span, uri, text)
                 count += 1
                 continue
-            citations = item.get("provenance")
-            if (not isinstance(citations, list) or len(citations) != 1 or not isinstance(citations[0], dict)
-                    or type(item.get("sourceIndex")) is not int or item["sourceIndex"] != 1
-                    or citations[0].get("scheme") != "cass-session"
-                    or citations[0].get("uri") != uri or citations[0].get("locator") != locator):
+            if checked_transcript_uri(item) != uri:
                 raise Harness("pack citation does not identify the recovered CASS span")
             if item.get("content") != text:
                 identity_error("pack content differs from its cited reader text")
@@ -4574,7 +4590,8 @@ def self_test(ee=None, keep=False):
         arm("unrelated revision with stable admission refused",
             recovery_diff(before, dict(before, a=dict(original, securityPolicyEpoch=2)))[
                 "unexpected_revisions"] == 1)
-        citation = dict(scheme="cass-session", uri="cass-session://test#L1-1", locator="L1-1")
+        citation = dict(scheme="cass-session", uri="cass-session://test#L1-1", locator="L1-1",
+                        label="cass-session test#L1-1", note="Imported CASS transcript span ev_a lines 1-1")
         packed = dict(evidenceSpanId="ev_a", sessionId="test", startLine=1, endLine=1,
                       entityKind="evidence_span", entityRevision=revision, provenance=[citation], sourceIndex=1,
                       content="user: " + message)
@@ -4603,6 +4620,18 @@ def self_test(ee=None, keep=False):
 
         arm("measure rendered passage with fenced text and escaped explanation",
             measure_rendered(markdown, rendered) == [rendered])
+        # Keep the Markdown and aggregate counts correct. Only the structured
+        # citation disagrees, even without a recovery inventory to consult.
+        for field, value in (("uri", "cass-session://other#L1-1"), ("locator", "L1-2"),
+                             ("label", "cass-session other#L1-1"),
+                             ("note", "Imported CASS transcript span ev_b lines 1-1")):
+            altered = dict(rendered, provenance=[dict(citation, **{field: value})])
+            try:
+                measure_rendered(markdown, altered)
+            except Harness:
+                arm("reject contradictory structured citation " + field, True)
+            else:
+                arm("reject contradictory structured citation " + field, False)
         for field, value in (("schema", "ee.response.v1"), ("command", "context"),
                              ("version", "ee.pack.v1"), ("packed", "different task")):
             try:
