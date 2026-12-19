@@ -179,6 +179,16 @@ test_diagnostic_only_fetch() (
 )
 expect_result success "a diagnostic cannot supply the missing model fetch result" test_diagnostic_only_fetch
 
+test_model_status() {
+  local schema="$1" selected="$2"
+  printf '{"schema":"ee.response.v2","success":true,"data":{"schema":"%s","modelLifecycle":{"semanticReadiness":{"state":"available","mode":"semantic","selectedModelId":%s}}}}\n' \
+    "$schema" "$selected" | semantic_smoke_check model
+}
+expect_result success "semantic status identifies a model" test_model_status ee.model.status.v2 '"mdl_fixture"'
+expect_result failure "another command cannot supply model status" test_model_status ee.model.list.v1 '"mdl_fixture"'
+expect_result failure "semantic status without a model" test_model_status ee.model.status.v2 null
+expect_result failure "semantic status with a blank model" test_model_status ee.model.status.v2 '" "'
+
 test_smoke_receipts() (
   local fault="$1" root="$HARNESS_TMP/receipts $1"
   mkdir -p "$root" || exit 1
@@ -229,6 +239,8 @@ elif fault == "fallback":
     data["embed_backend"] = "hash"
 elif fault == "count":
     data["metrics"]["fieldCoverage"]["rerankScoreCount"] = 4
+elif fault == "float_count":
+    data["resultCount"] = 5.0
 elif fault == "degraded":
     data["degraded"] = [dict(code="rerank_model_unavailable")]
 elif fault == "envelope":
@@ -250,7 +262,7 @@ PY
     [[ "$fault" != valid ]]
   fi
 )
-for fault in valid duplicate foreign content misplaced boolean zero nested fallback count degraded trailing \
+for fault in valid duplicate foreign content misplaced boolean zero nested fallback count float_count degraded trailing \
              source score error envelope nonfinite repeated; do
   expect_result success "reranked results match five writes ($fault)" test_smoke_receipts "$fault"
 done

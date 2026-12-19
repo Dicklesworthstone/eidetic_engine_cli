@@ -1519,6 +1519,9 @@ def unique_object(pairs):
 def invalid_number(_):
     raise ValueError("non-finite JSON number")
 
+def seed_count(value):
+    return type(value) is int and value == 5
+
 stage, *args = sys.argv[1:]
 try:
     response = json.load(sys.stdin, object_pairs_hook=unique_object, parse_constant=invalid_number)
@@ -1538,13 +1541,15 @@ try:
         print(json.dumps([memory, data["content"]]))
     elif stage == "index":
         require(data["command"] == "index_rebuild" and data["status"] == "success"
-                and data["dry_run"] is False and data["errors"] == [] and data["memories_indexed"] == 5)
+                and data["dry_run"] is False and data["errors"] == [] and seed_count(data["memories_indexed"]))
     elif stage == "config":
         require(data["command"] == "config set" and data["applied"] is True
                 and [data["key"], data["value"]] == args)
     elif stage == "model":
         readiness = data["modelLifecycle"]["semanticReadiness"]
-        require(readiness["state"] == "available" and readiness["mode"] == "semantic")
+        require(data["schema"] == "ee.model.status.v2" and readiness["state"] == "available"
+                and readiness["mode"] == "semantic" and isinstance(readiness["selectedModelId"], str)
+                and readiness["selectedModelId"].strip())
     elif stage == "search":
         query, receipts = args
         with open(receipts, encoding="utf-8") as stream:
@@ -1556,12 +1561,13 @@ try:
         posture, metrics, hits = data["rerank"], data["metrics"], data["results"]
         require(posture["schema"] == "ee.rerank_posture.v1" and posture["mode"] == "reranked"
                 and posture["configured"] == "auto" and posture["available"] is True
-                and posture["scoreKind"] == "reranked" and posture["topK"] == 5
-                and posture["degradedCode"] is None)
+                and posture["scoreKind"] == "reranked" and posture["degradedCode"] is None)
         for issues in (response["degraded"], data["degraded"]):
             require(isinstance(issues, list) and all(issue["code"] != "rerank_model_unavailable" for issue in issues))
-        require(isinstance(hits, list) and len(hits) == data["resultCount"] == metrics["returnedCount"]
-                == metrics["fieldCoverage"]["rerankScoreCount"] == posture["rerankScoreCount"] == 5)
+        require(isinstance(hits, list) and len(hits) == len(expected))
+        require(all(seed_count(value) for value in (
+            data["resultCount"], metrics["returnedCount"], metrics["fieldCoverage"]["rerankScoreCount"],
+            posture["rerankScoreCount"], posture["topK"])))
         for hit in hits:
             score = hit["rerankScore"]
             require(hit["scoreKind"] == "reranked" and hit["source"] == "reranked")
