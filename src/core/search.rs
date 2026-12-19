@@ -12699,6 +12699,7 @@ async fn run_search_inner_with_performance(
             // Pack already supplements its own pinned source snapshot during
             // assembly. Search needs the historical candidates before ranking
             // and truncation, beside the results from the live generation.
+            let mut had_tombstone_candidates = false;
             let mut added_tombstones = false;
             if !retrieval_only && tombstone_lexical_supplement_allowed(options) {
                 let historical_start = Instant::now();
@@ -12711,6 +12712,7 @@ async fn run_search_inner_with_performance(
                 )
                 .await?;
                 if !historical.is_empty() {
+                    had_tombstone_candidates = true;
                     let indexed_ids = raw_hits
                         .iter()
                         .map(|hit| hit.doc_id.as_str())
@@ -12808,26 +12810,12 @@ async fn run_search_inner_with_performance(
                 raw_hits.extend(global_hits);
                 sort_search_hits_by_score_order(&mut raw_hits);
             }
-            // Check native counts and supplemental hits before visibility,
-            // dedupe, floor and limit can hide a match. A refused or
-            // truncated retrieval cannot establish that the query missed.
-            let empty_retrieval = raw_candidate_count == 0
-                && !global_run.had_candidates
-                && raw_hits.is_empty()
-                && effective_limit > 0
-                && !options.query.trim().is_empty()
-                && !degraded.iter().any(|entry| {
-                    matches!(
-                        entry.code.as_str(),
-                        "index_missing"
-                            | "index_corrupt"
-                            | "index_incompatible"
-                            | "search_live_snapshot_unavailable"
-                            | "global_index_unavailable"
-                            | "scope_strict_excluded_evidence"
-                            | "search_filter_candidate_budget_exhausted"
-                    )
-                });
+            // Use counts from before filtering in each lane. Later visibility,
+            // dedupe, floor and limit decisions can all hide real matches.
+            let no_candidates = raw_candidate_count == 0
+                && !had_tombstone_candidates
+                && !global_run.may_have_candidates
+                && raw_hits.is_empty();
             // bd-search-warm-latency-0bh05: close this span at the dedupe, not
             // three operations later. `record_elapsed` is `start.elapsed()`, so
             // recording it after apply_live_evidence_visibility and
@@ -13103,13 +13091,32 @@ async fn run_search_inner_with_performance(
 
             search_checkpoint(cx)?;
 
-            // bd-l8dn0. These facts used to be built only for the pack path or
-            // for a caller that supplied a write connection, so a plain
-            // `ee search` produced none and recorded nothing. ADR 0071 defines
-            // `never_retrieved` as the ABSENCE of search.returned_mem rows, so a
-            // surface that never writes them makes actively-used memories read as
-            // debt. Always retain them; the caller decides whether to record.
-            // Pack retrieval and audit recording have independent lifecycles.
+            // Check after scope admission, which can itself report a refusal.
+            // An incomplete retrieval cannot establish that the query missed.
+            let empty_retrieval = no_candidates
+                && effective_limit > 0
+                && !options.query.trim().is_empty()
+                && !degraded.iter().any(|entry| {
+                    matches!(
+                        entry.code.as_str(),
+                        "index_missing"
+                            | "index_corrupt"
+                            | "index_incompatible"
+                            | "search_index_degraded"
+                            | "search_live_snapshot_unavailable"
+                            | "search_tombstone_snapshot_unavailable"
+                            | "global_index_unavailable"
+                            | "global_lane_migration_required"
+                            | "scope_metadata_unavailable"
+                            | "scope_strict_excluded_evidence"
+                            | "search_filter_candidate_budget_exhausted"
+                    ) || (options.memory_scope == MemoryScope::Global
+                        && entry.code == super::global_store::GLOBAL_MEMORY_DISABLED_CODE)
+                });
+            // bd-l8dn0. Always retain the facts. The caller decides whether to
+            // record them, since pack retrieval and audit have independent
+            // lifecycles. Missing search.returned_mem rows make active memories
+            // look like retrieval debt under ADR 0071.
             let audit_facts = Some(SearchAuditFacts {
                 floor_counts,
                 empty_retrieval,
@@ -16463,6 +16470,7 @@ pub(crate) fn sort_search_hits_by_score_order(hits: &mut [SearchHit]) {
 struct GlobalStoreSearchSnapshot {
     source: super::global_store::GlobalStoreReadSnapshot,
     retain_anchor_source: bool,
+    filtered_before_scoring: bool,
     generation: Option<u64>,
     memories: Vec<StoredMemory>,
     feedback: GlobalMemoryFeedbackSnapshot,
@@ -16552,6 +16560,7 @@ fn read_global_search_memories(
         harmful_counts: BTreeMap::new(),
         anchor_source: None,
     };
+    let mut filtered_before_scoring = false;
     let memories = source.read_memories_with_observer_at(
         options.include_tombstoned,
         Some(reference_time),
@@ -16559,13 +16568,15 @@ fn read_global_search_memories(
             if memory_filters.is_empty() {
                 return Ok(true);
             }
-            typed_memory_matches(
+            let matches = typed_memory_matches(
                 connection,
                 memory,
                 memory_filters.kind,
                 memory_filters.fields,
             )
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+            filtered_before_scoring |= !matches;
+            Ok(matches)
         },
         |connection, memories| {
             // The DB helper batches the complete owned set. Read failure
@@ -16586,6 +16597,7 @@ fn read_global_search_memories(
     Ok(Some(GlobalStoreSearchSnapshot {
         source,
         retain_anchor_source: false,
+        filtered_before_scoring,
         generation,
         memories,
         feedback,
@@ -16667,7 +16679,7 @@ struct GlobalSearchExecution<'a> {
 #[derive(Default)]
 struct GlobalSearchResult {
     hits: Vec<SearchHit>,
-    had_candidates: bool,
+    may_have_candidates: bool,
     applied: Option<SearchSourceMode>,
 }
 
@@ -16722,11 +16734,18 @@ async fn global_store_frankensearch_hits(
         return GlobalSearchResult::default();
     };
     snapshot.retain_anchor_source = observe_anchor_drift;
+    // Never score excluded bodies to decide whether to record a miss. If
+    // any were withheld before retrieval, absence is unproven.
+    let before_admission = snapshot.memories.len();
     if !admit_global_memories_for_local_snapshot(local_connection, &mut snapshot.memories, degraded)
     {
-        return GlobalSearchResult::default();
+        return GlobalSearchResult {
+            may_have_candidates: snapshot.filtered_before_scoring || before_admission > 0,
+            ..GlobalSearchResult::default()
+        };
     }
-    global_store_snapshot_frankensearch_hits(
+    let withheld = snapshot.filtered_before_scoring || snapshot.memories.len() < before_admission;
+    let mut result = global_store_snapshot_frankensearch_hits(
         cx,
         options,
         &paths,
@@ -16739,7 +16758,9 @@ async fn global_store_frankensearch_hits(
         execution,
         source_only,
     )
-    .await
+    .await;
+    result.may_have_candidates |= withheld;
+    result
 }
 
 async fn global_store_snapshot_frankensearch_hits(
@@ -16758,6 +16779,7 @@ async fn global_store_snapshot_frankensearch_hits(
     let GlobalStoreSearchSnapshot {
         source,
         retain_anchor_source,
+        filtered_before_scoring: _,
         generation,
         memories,
         feedback,
@@ -17143,7 +17165,7 @@ async fn global_store_snapshot_frankensearch_hits(
     supplement_global_tombstone_hits(cx, options, &memories, &mut raw_hits, degraded).await;
     trace.record_elapsed("search::globalTombstoneSnapshotRetrieve", historical_start);
     GlobalSearchResult {
-        had_candidates: raw_candidate_count > 0 || !raw_hits.is_empty(),
+        may_have_candidates: raw_candidate_count > 0 || !raw_hits.is_empty(),
         hits: admit_global_store_search_hits(options, memories, raw_hits, preloaded_memories),
         applied: Some(global_applied),
     }
@@ -17236,7 +17258,7 @@ async fn retrieve_global_store_live_snapshot(
                 repair: None,
             });
             GlobalSearchResult {
-                had_candidates: !hits.is_empty(),
+                may_have_candidates: !hits.is_empty(),
                 hits: admit_global_store_search_hits(options, memories, hits, preloaded_memories),
                 applied: Some(SearchSourceMode::LexicalOnly),
             }
@@ -36420,6 +36442,41 @@ mod tests {
 
     #[cfg(feature = "lexical-bm25")]
     #[test]
+    fn search_query_miss_distinguishes_filtered_global_rows_from_an_empty_store() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let root = temp.path().canonicalize().map_err(|e| e.to_string())?;
+        let paths = crate::core::global_store::GlobalStorePaths::from_data_root(&root);
+        let (writer, workspace) = crate::core::global_store::open_or_create_global_store(&paths)?;
+        let options = fusion_config_test_options(&root);
+        let snapshot = |kind| {
+            read_global_search_memories(
+                &paths,
+                &options,
+                SearchMemoryFilters { kind, fields: &[] },
+                Utc::now(),
+            )?
+            .ok_or_else(|| "expected global store".to_owned())
+        };
+        assert!(!snapshot(Some("decision"))?.filtered_before_scoring);
+        writer
+            .insert_memory(
+                "mem_00000000000000000000000884",
+                &test_memory_input(&workspace, "archivedwidget"),
+            )
+            .map_err(|e| e.to_string())?;
+        writer.close().map_err(|e| e.to_string())?;
+        let filtered = snapshot(Some("decision"))?;
+        assert!(filtered.memories.is_empty());
+        assert!(filtered.filtered_before_scoring);
+        drop(filtered);
+        let admitted = snapshot(Some("rule"))?;
+        assert_eq!(admitted.memories.len(), 1);
+        assert!(!admitted.filtered_before_scoring);
+        Ok(())
+    }
+
+    #[cfg(feature = "lexical-bm25")]
+    #[test]
     fn empty_retrieval_reaches_learning_only_after_three_audited_misses() -> TestResult {
         let workspace = tempfile::tempdir().map_err(|e| e.to_string())?;
         let root = workspace.path().canonicalize().map_err(|e| e.to_string())?;
@@ -36433,6 +36490,13 @@ mod tests {
                 .insert_memory(id, &test_memory_input(&workspace_id, content))
                 .map_err(|e| e.to_string())?;
         }
+        let retired = "mem_00000000000000000000000883";
+        writer
+            .insert_memory(retired, &test_memory_input(&workspace_id, "archivedwidget"))
+            .map_err(|e| e.to_string())?;
+        writer
+            .tombstone_memory(retired)
+            .map_err(|e| e.to_string())?;
         writer.close().map_err(|e| e.to_string())?;
         let database = root.join(".ee/ee.db");
         let index = root.join(".ee/index");
@@ -36470,6 +36534,17 @@ mod tests {
         );
         let filtered =
             run_search_with_filters(&hit, Some("decision"), &[]).map_err(|e| e.to_string())?;
+        assert_eq!(filtered.status, SearchStatus::NoResults);
+        let historical = SearchOptions {
+            query: "archivedwidget".to_owned(),
+            include_tombstoned: true,
+            ..hit.clone()
+        };
+        let recovered = run_search(&historical).map_err(|e| e.to_string())?;
+        assert_eq!(recovered.results.len(), 1);
+        assert_eq!(recovered.results[0].doc_id, retired);
+        let filtered = run_search_with_filters(&historical, Some("decision"), &[])
+            .map_err(|e| e.to_string())?;
         assert_eq!(filtered.status, SearchStatus::NoResults);
         let options = SearchOptions {
             query: "missingnarwhalrecord".to_owned(),
