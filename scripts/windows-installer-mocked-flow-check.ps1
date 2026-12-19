@@ -303,7 +303,8 @@ function Invoke-RealVerificationChecks {
     $parseErrors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($installPath, [ref]$tokens, [ref]$parseErrors)
     if (@($parseErrors).Count -ne 0) { throw "install.ps1 failed to parse" }
-    foreach ($name in @("Test-VersionOutput", "Read-SemanticSmokeResult", "Test-SemanticSmokeHit", "Install-ReleasePayload",
+    foreach ($name in @("Test-VersionOutput", "Test-InstalledVersion", "Assert-InstallFileTarget",
+                        "Read-SemanticSmokeResult", "Test-SemanticSmokeHit", "Install-ReleasePayload",
                         "Test-Sha256", "Get-ReleaseVerifier", "Get-RequiredReleaseProof", "Test-Minisign",
                         "Test-Sigstore", "Test-ReleaseSignature", "Get-ProvenanceField", "Get-ProvenanceString",
                         "Test-ProvenanceDocument", "Test-ReleaseProvenance")) {
@@ -399,6 +400,26 @@ function Invoke-RealVerificationChecks {
     Install-ReleasePayload $single $targetExe
     if ([IO.File]::ReadAllText($targetExe) -cne "release" -or [IO.File]::ReadAllText($otherExe) -cne "other") {
         throw "A nested release must replace only the intended executable"
+    }
+    New-Item -ItemType Directory -Path (Join-Path $single "ee.exe") -ErrorAction Stop | Out-Null
+    $refused = $false
+    try { Install-ReleasePayload $single $targetExe } catch { $refused = $_.Exception.Message -match "exactly one" }
+    if (-not $refused) { throw "A directory and a file named ee.exe are ambiguous" }
+
+    $linked = Join-Path $destination "linked.exe"
+    New-Item -ItemType HardLink -Path $linked -Target $otherExe -ErrorAction Stop | Out-Null
+    foreach ($operation in @("probe", "replace")) {
+        $refused = $false
+        try {
+            if ($operation -eq "probe") {
+                $null = Test-InstalledVersion -BinaryPath $linked -TargetVersion "v0.20.1"
+            } else {
+                Install-ReleasePayload $nested.FullName $linked
+            }
+        } catch { $refused = $_.Exception.Message -match "regular file" }
+        if (-not $refused -or [IO.File]::ReadAllText($otherExe) -cne "other") {
+            throw "A hard-linked executable must be rejected before $operation"
+        }
     }
 
     $secretKey = Join-Path $runRoot "fixture.key"

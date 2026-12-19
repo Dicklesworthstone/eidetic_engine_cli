@@ -619,9 +619,26 @@ function Test-VersionOutput {
     return (-not $TargetVersion -or $installed -ceq ($TargetVersion -creplace '^v', ''))
 }
 
+function Assert-InstallFileTarget {
+    param([string]$Path)
+    # Check before invoking an existing binary as well as before writing.
+    # Copy-Item and Set-Content can otherwise modify a different file via a link.
+    try {
+        $target = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    } catch [System.Management.Automation.ItemNotFoundException] {
+        return
+    }
+    $linkType = $target.PSObject.Properties["LinkType"]
+    if ($target -isnot [IO.FileInfo] -or ($target.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        ($null -ne $linkType -and $linkType.Value)) {
+        throw "Expected a regular file at $Path"
+    }
+}
+
 function Test-InstalledVersion {
     param([string]$BinaryPath, [string]$TargetVersion)
     if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) { return $false }
+    Assert-InstallFileTarget -Path $BinaryPath
     try {
         $versionOutput = @(& $BinaryPath --version 2>$null)
         $versionExitCode = $LASTEXITCODE
@@ -944,16 +961,11 @@ function Install-ReleasePayload {
             throw "Unexpected link in release archive"
         }
     }
-    $binaries = @($entries | Where-Object { -not $_.PSIsContainer -and $_.Name -eq $Script:BinaryName })
-    if ($binaries.Count -ne 1 -or $binaries[0].Length -eq 0) {
+    $binaries = @($entries | Where-Object { $_.Name -eq $Script:BinaryName })
+    if ($binaries.Count -ne 1 -or $binaries[0].PSIsContainer -or $binaries[0].Length -eq 0) {
         throw "Expected exactly one nonempty $Script:BinaryName in release archive"
     }
-    if (Test-Path -LiteralPath $BinaryPath) {
-        $target = Get-Item -LiteralPath $BinaryPath -Force -ErrorAction Stop
-        if ($target.PSIsContainer -or ($target.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "Expected a regular file at $BinaryPath"
-        }
-    }
+    Assert-InstallFileTarget -Path $BinaryPath
     Copy-Item -LiteralPath $binaries[0].FullName -Destination $BinaryPath -Force -ErrorAction Stop
 }
 
@@ -1005,6 +1017,7 @@ function Install-Completions {
             New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
         }
         $target = Join-Path $profileDir "ee-completion.ps1"
+        Assert-InstallFileTarget -Path $target
         Set-Content -LiteralPath $target -Value $generated -Encoding UTF8 -ErrorAction Stop
         Write-Ok "PowerShell completions written to $target"
         Write-Info "Add this to your `$PROFILE: . `"$target`""
@@ -1297,7 +1310,9 @@ function Invoke-FromSource {
         if (-not (Test-Path $built)) {
             Write-ErrorExit "Build produced no $BinaryName at $built"
         }
-        Copy-Item $built (Join-Path $DestDir $BinaryName) -Force
+        $target = Join-Path $DestDir $BinaryName
+        Assert-InstallFileTarget -Path $target
+        Copy-Item -LiteralPath $built -Destination $target -Force -ErrorAction Stop
         Write-Ok "Installed to $DestDir\$BinaryName (built from source)"
     } finally {
         Remove-Item -Recurse -Force $sourceRoot -ErrorAction SilentlyContinue
