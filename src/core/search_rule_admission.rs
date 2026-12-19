@@ -328,7 +328,7 @@ pub(super) fn admit_hits_with_pinned_evidence(
     hits: Vec<SearchHit>,
     degraded: &mut Vec<SearchDegradation>,
     read_connection: Option<&DbConnection>,
-    pinned: Option<&BTreeMap<String, crate::db::StoredEvidenceSpan>>,
+    pinned: Option<&super::AdmittedEvidenceRows>,
 ) -> Vec<SearchHit> {
     let hits = memory_revisions::admit_hits(options, hits, degraded, read_connection);
     let hits = incident_cards::admit_hits(options, hits, degraded, read_connection, pinned);

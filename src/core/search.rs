@@ -3077,6 +3077,10 @@ fn retain_global_memories_without_local_owners(
     Ok(())
 }
 
+/// Positive source rows for the current read transaction. Keep the joined
+/// session and verdict so pack can apply its own stricter admission policy.
+pub(crate) type AdmittedEvidenceRows = BTreeMap<String, crate::db::HydratedEvidenceSpan>;
+
 /// Authoritative admission for a bounded indexed search. Both lanes use the
 /// same widening policy: the workspace predicate reads the held DB snapshot,
 /// while global membership was resolved from its own admitted source rows.
@@ -3085,7 +3089,7 @@ enum SearchCandidateFilter<'a> {
     Workspace {
         connection: &'a DbConnection,
         filters: SearchMemoryFilters<'a>,
-        pinned_evidence: Option<&'a mut BTreeMap<String, crate::db::StoredEvidenceSpan>>,
+        pinned_evidence: Option<&'a mut AdmittedEvidenceRows>,
     },
     Orientation(&'a DbConnection),
     Global(&'a BTreeSet<String>),
@@ -10484,7 +10488,7 @@ pub(crate) async fn run_context_search_with_prepared_generation(
     rerank_seed: Deterministic<Seed>,
     fast_embedder_override: Option<Arc<dyn crate::search::Embedder>>,
     prepared_generation: Option<PreparedSearchGeneration>,
-    pool_probe: Option<&mut CandidatePoolProbe>,
+    outputs: Option<PackSearchOutputs<'_>>,
 ) -> Result<ContextSearchReport, SearchError> {
     run_context_candidate_search(
         cx,
@@ -10495,7 +10499,7 @@ pub(crate) async fn run_context_search_with_prepared_generation(
         rerank_seed,
         fast_embedder_override,
         prepared_generation,
-        SearchSelection::Candidates(pool_probe),
+        SearchSelection::Candidates(outputs),
     )
     .await
 }
@@ -11737,9 +11741,16 @@ pub(crate) struct CandidatePoolProbe {
     pub below_floor: Option<f32>,
 }
 
+/// Only the local pack caller can take joined rows out of search. Neither
+/// the public search report nor a daemon handoff carries these source bodies.
+pub(crate) struct PackSearchOutputs<'a> {
+    pub probe: Option<&'a mut CandidatePoolProbe>,
+    pub evidence: Option<&'a mut AdmittedEvidenceRows>,
+}
+
 enum SearchSelection<'a> {
     Page,
-    Candidates(Option<&'a mut CandidatePoolProbe>),
+    Candidates(Option<PackSearchOutputs<'a>>),
     Orientation,
 }
 
@@ -11752,9 +11763,16 @@ impl SearchSelection<'_> {
         }
     }
 
-    fn select(self, hits: &mut Vec<SearchHit>, limit: u32, query: &str) {
+    fn probe(&mut self) -> Option<&mut CandidatePoolProbe> {
+        match self {
+            Self::Candidates(Some(outputs)) => outputs.probe.as_deref_mut(),
+            _ => None,
+        }
+    }
+
+    fn select(mut self, hits: &mut Vec<SearchHit>, limit: u32, query: &str) {
         prioritize_corroborated_evidence(hits, limit as usize, query);
-        if let Self::Candidates(Some(probe)) = self {
+        if let Some(probe) = self.probe() {
             probe.cutoff = hits
                 .iter()
                 .position(|hit| hit.doc_id == probe.target)
@@ -12852,7 +12870,22 @@ async fn run_search_inner_with_performance(
                 read_connection,
                 pinned_evidence.as_ref(),
             );
-            drop(pinned_evidence);
+            // A transaction opened here ends before pack assembly. Only
+            // transfer rows if we borrowed the pack caller's existing pin.
+            if let Some(mut rows) = pinned_evidence
+                && !rows.is_empty()
+                && let SearchSelection::Candidates(Some(outputs)) = &mut selection
+                && let Some(destination) = outputs.evidence.as_deref_mut()
+                && source_snapshot
+                    .as_ref()
+                    .is_some_and(|pin| !pin.owns_transaction())
+            {
+                for hit in &raw_hits {
+                    if let Some((id, row)) = rows.remove_entry(&hit.doc_id) {
+                        destination.insert(id, row);
+                    }
+                }
+            }
             trace.record_elapsed(
                 "search::evidenceLiveAdmissionVisibility",
                 evidence_visibility_start,
@@ -12924,7 +12957,7 @@ async fn run_search_inner_with_performance(
             // Observe the actual rejection, before the hit is discarded.
             // Only an explicit threshold and a finite admission score can
             // establish this cause. Visibility is checked by the pack probe.
-            if let SearchSelection::Candidates(Some(probe)) = &mut selection {
+            if let Some(probe) = selection.probe() {
                 probe.below_floor = user_floor_override.and_then(|floor| {
                     let hit = below_floor.iter().find(|hit| hit.doc_id == probe.target)?;
                     let score = calibrated_relevance_lower_bound(hit)
@@ -18706,7 +18739,7 @@ fn apply_evidence_visibility_with_pinned_rows(
     mut hits: Vec<SearchHit>,
     degraded: &mut Vec<SearchDegradation>,
     read_connection: Option<&DbConnection>,
-    pinned_rows: Option<&mut BTreeMap<String, crate::db::StoredEvidenceSpan>>,
+    pinned_rows: Option<&mut AdmittedEvidenceRows>,
 ) -> Vec<SearchHit> {
     let mut evidence_ids = hits
         .iter()
@@ -18739,10 +18772,11 @@ fn apply_evidence_visibility_with_pinned_rows(
                 return Some(hit);
             }
 
-            let Some(span) = admitted.get(hit.doc_id.as_str()) else {
+            let Some(row) = admitted.get(hit.doc_id.as_str()) else {
                 filtered = filtered.saturating_add(1);
                 return None;
             };
+            let span = &row.span;
             // Check the retrieved identity before replacing its metadata. A
             // current local row cannot certify scores from an obsolete source
             // revision or turn a mesh-origin candidate into local evidence.
@@ -18811,7 +18845,7 @@ fn live_admitted_evidence_spans(
     options: &SearchOptions,
     evidence_ids: &BTreeSet<String>,
     read_connection: Option<&DbConnection>,
-) -> BTreeMap<String, crate::db::StoredEvidenceSpan> {
+) -> AdmittedEvidenceRows {
     if let Some(connection) = read_connection {
         return live_admitted_evidence_spans_with_connection(options, evidence_ids, connection);
     }
@@ -18827,7 +18861,7 @@ fn live_admitted_evidence_spans_with_connection(
     options: &SearchOptions,
     evidence_ids: &BTreeSet<String>,
     connection: &DbConnection,
-) -> BTreeMap<String, crate::db::StoredEvidenceSpan> {
+) -> AdmittedEvidenceRows {
     let canonical_workspace = default_workspace_root(&options.workspace_path);
     let requested = crate::core::curate::stable_workspace_id(&canonical_workspace);
     let Some(workspace_id) = crate::core::workspace::select_existing_workspace_row(
@@ -18858,7 +18892,7 @@ fn live_admitted_evidence_spans_with_connection(
             .filter(|row| {
                 evidence_ids.contains(&row.span.id) && row.is_search_admitted(&workspace_id)
             })
-            .map(|row| (row.span.id.clone(), row.span))
+            .map(|row| (row.span.id.clone(), row))
             .collect(),
         Err(error) => {
             tracing::warn!(
@@ -18870,9 +18904,12 @@ fn live_admitted_evidence_spans_with_connection(
                 .into_iter()
                 .filter_map(|doc_id| {
                     connection
-                        .get_search_admitted_evidence_span(doc_id, &workspace_id)
+                        .get_evidence_span_with_session(doc_id, Some(&workspace_id))
                         .ok()?
-                        .map(|span| (doc_id.to_owned(), span))
+                        .filter(|row| {
+                            row.span.id == doc_id && row.is_search_admitted(&workspace_id)
+                        })
+                        .map(|row| (doc_id.to_owned(), row))
                 })
                 .collect()
         }
@@ -18911,22 +18948,22 @@ fn apply_live_evidence_visibility_to_diag(
     // retrieval metadata too, including candidates absent from the final
     // pool, before any current-source projection can erase that witness.
     for (id, metadata) in &diag.candidate_metadata {
-        if let Some(span) = admitted.get(id)
+        if let Some(row) = admitted.get(id)
             && !evidence_metadata_matches_source(
                 Some(metadata),
-                &span.pack_entity_revision(),
-                &span.content_hash,
+                &row.span.pack_entity_revision(),
+                &row.span.content_hash,
             )
         {
             admitted.remove(id);
         }
     }
     for hit in &diag.final_hits {
-        if let Some(span) = admitted.get(&hit.doc_id)
+        if let Some(row) = admitted.get(&hit.doc_id)
             && !evidence_metadata_matches_source(
                 hit.metadata.as_ref(),
-                &span.pack_entity_revision(),
-                &span.content_hash,
+                &row.span.pack_entity_revision(),
+                &row.span.content_hash,
             )
         {
             admitted.remove(&hit.doc_id);
@@ -18947,10 +18984,10 @@ fn apply_live_evidence_visibility_to_diag(
         .retain(|hit| is_visible(&hit.doc_id));
     diag.final_hits.retain(|hit| is_visible(&hit.doc_id));
     for hit in &mut diag.final_hits {
-        if let Some(span) = admitted.get(&hit.doc_id) {
+        if let Some(row) = admitted.get(&hit.doc_id) {
             // Match canonical search: the admitted source projection, not a
             // stale lexical body, supplies evidence content and provenance.
-            hit.metadata = Some(canonical_evidence_search_metadata(span));
+            hit.metadata = Some(canonical_evidence_search_metadata(&row.span));
         }
     }
 
@@ -33105,7 +33142,11 @@ mod tests {
             let mut pool = repeated_question_candidates();
             let mut baseline = repeated_question_candidates();
             SearchSelection::Candidates(None).select(&mut baseline, 3, "settings loader");
-            SearchSelection::Candidates(Some(&mut probe)).select(&mut pool, 3, "settings loader");
+            SearchSelection::Candidates(Some(PackSearchOutputs {
+                probe: Some(&mut probe),
+                evidence: None,
+            }))
+            .select(&mut pool, 3, "settings loader");
             for results in [&page, &baseline, &pool] {
                 let ids: Vec<_> = results.iter().map(|hit| hit.doc_id.as_str()).collect();
                 assert_eq!(ids, ["ev_1", "ev_2", "ev_6"]);
@@ -33125,7 +33166,11 @@ mod tests {
             cutoff: None,
             below_floor: None,
         };
-        SearchSelection::Candidates(Some(&mut probe)).select(&mut pool, 3, "settings loader");
+        SearchSelection::Candidates(Some(PackSearchOutputs {
+            probe: Some(&mut probe),
+            evidence: None,
+        }))
+        .select(&mut pool, 3, "settings loader");
         assert_eq!(pool.last().map(|hit| hit.doc_id.as_str()), Some("ev_3"));
         assert_eq!(
             probe.cutoff,

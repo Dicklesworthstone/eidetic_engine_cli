@@ -10,7 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::memory_revisions::RevisionReadSnapshot;
 use super::{DbConnection, SearchDegradation, SearchHit, SearchOptions};
 use crate::core::incident_card::proof::{CardChecks, requires_proof};
-use crate::core::search::{canonical_evidence_search_metadata, evidence_metadata_matches_source};
+use crate::core::search::{
+    AdmittedEvidenceRows, canonical_evidence_search_metadata, evidence_metadata_matches_source,
+};
 use crate::db::{DbError, DbOperation, StoredEvidenceSpan};
 use crate::models::EvidenceId;
 
@@ -47,7 +49,7 @@ fn read_projections(
     options: &SearchOptions,
     ids: &BTreeSet<&str>,
     connection: &DbConnection,
-    pinned: Option<&BTreeMap<String, StoredEvidenceSpan>>,
+    pinned: Option<&AdmittedEvidenceRows>,
 ) -> Result<Projections, DbError> {
     let Some(workspace) = crate::core::workspace::addressed_workspace_row(
         connection,
@@ -96,11 +98,11 @@ fn read_projections(
             // exclusions and policy in this snapshot. Reuse positive rows
             // only. The addressed workspace and card proofs still apply.
             for &id in page {
-                if let Some(span) = rows.get(id)
-                    && span.id == id
-                    && span.workspace_id == workspace.id
+                if let Some(row) = rows.get(id)
+                    && row.span.id == id
+                    && row.span.workspace_id == workspace.id
                 {
-                    observe(span)?;
+                    observe(&row.span)?;
                 }
             }
             continue;
@@ -131,7 +133,7 @@ fn load_projections(
     options: &SearchOptions,
     ids: &BTreeSet<&str>,
     read_connection: Option<&DbConnection>,
-    pinned: Option<&BTreeMap<String, StoredEvidenceSpan>>,
+    pinned: Option<&AdmittedEvidenceRows>,
 ) -> Result<Projections, DbError> {
     if let Some(connection) = read_connection {
         let snapshot = RevisionReadSnapshot::begin_or_borrow(connection)?;
@@ -162,7 +164,7 @@ pub(super) fn admit_hits(
     hits: Vec<SearchHit>,
     degraded: &mut Vec<SearchDegradation>,
     read_connection: Option<&DbConnection>,
-    pinned: Option<&BTreeMap<String, StoredEvidenceSpan>>,
+    pinned: Option<&AdmittedEvidenceRows>,
 ) -> Vec<SearchHit> {
     let ids = hits
         .iter()

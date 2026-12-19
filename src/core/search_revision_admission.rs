@@ -405,7 +405,7 @@ impl<'a> RevisionReadSnapshot<'a> {
         Ok(Self { connection, active })
     }
 
-    pub(super) fn owns_transaction(&self) -> bool {
+    pub(in crate::core::search) fn owns_transaction(&self) -> bool {
         self.active
     }
 

@@ -4027,6 +4027,7 @@ async fn run_context_pack_attempt_inner(
     let search_start = Instant::now();
     let read_connection = checked_context_read_snapshot(&read_pool, &read_snapshot)?;
     let mut search_preloaded_memories = BTreeMap::new();
+    let mut search_evidence = BTreeMap::new();
     let mut search_calibration_identity = None;
     let mut search_fusion_weights = None;
     let mut search_audit_facts = None;
@@ -4068,7 +4069,10 @@ async fn run_context_pack_attempt_inner(
                     .map(|preparation| Arc::clone(&preparation.fast_embedder))
             }),
             prepared_generation,
-            pool_probe.as_mut(),
+            Some(crate::core::search::PackSearchOutputs {
+                probe: pool_probe.as_mut(),
+                evidence: read_snapshot.is_pinned().then_some(&mut search_evidence),
+            }),
         )
         .await
         {
@@ -4488,10 +4492,11 @@ async fn run_context_pack_attempt_inner(
     // Memory-linked routing and native evidence selection share the exact
     // same hydrated source rows. Retain this batch only inside the held read
     // snapshot, then move its bodies into the direct-evidence lane below.
-    let evidence_batch = preload_evidence_pack_hits(
+    let evidence_batch = preload_evidence_pack_hits_with_rows(
         read_connection,
         &options.workspace_path,
         &search_report,
+        search_evidence,
         &mut degraded,
     );
     let mut direct_rule_hits = Vec::new();
@@ -19834,6 +19839,22 @@ fn preload_evidence_pack_hits(
     search_report: &crate::core::search::SearchReport,
     degraded: &mut Vec<ContextResponseDegradation>,
 ) -> EvidencePackHitBatch {
+    preload_evidence_pack_hits_with_rows(
+        connection,
+        workspace_path,
+        search_report,
+        BTreeMap::new(),
+        degraded,
+    )
+}
+
+fn preload_evidence_pack_hits_with_rows(
+    connection: &DbConnection,
+    workspace_path: &Path,
+    search_report: &crate::core::search::SearchReport,
+    mut rows: crate::core::search::AdmittedEvidenceRows,
+    degraded: &mut Vec<ContextResponseDegradation>,
+) -> EvidencePackHitBatch {
     let ids = search_report
         .results
         .iter()
@@ -19854,13 +19875,26 @@ fn preload_evidence_pack_hits(
     }
 
     let workspace_ids = context_workspace_ids(connection, workspace_path, degraded);
-    let id_refs = ids.iter().map(String::as_str).collect::<Vec<_>>();
+    // Search can supply only positive rows from this same held view.
+    // Fallback and daemon hits still need live hydration, and both candidate
+    // lanes below still check workspace, session and pack admission.
+    rows.retain(|id, row| ids.contains(id) && row.span.id == *id);
+    let id_refs = ids
+        .iter()
+        .filter(|id| !rows.contains_key(*id))
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    if id_refs.is_empty() {
+        return EvidencePackHitBatch {
+            workspace_ids,
+            rows: Some(rows),
+        };
+    }
     let rows = match connection.get_evidence_spans_with_sessions(&id_refs) {
-        Ok(rows) => Some(
-            rows.into_iter()
-                .map(|row| (row.span.id.clone(), row))
-                .collect(),
-        ),
+        Ok(loaded) => {
+            rows.extend(loaded.into_iter().map(|row| (row.span.id.clone(), row)));
+            Some(rows)
+        }
         Err(_) => {
             push_degradation(
                 degraded,

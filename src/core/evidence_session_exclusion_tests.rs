@@ -665,6 +665,44 @@ fn acceptance_1_similar_sessions_durable_exclusion_survives_restart_reimport_ext
             || pack_dump.contains("beta-pulsar-extended-ok")
     );
 
+    // Compare the same read-only request with and without the outer pack
+    // transaction. Search always holds its own view during admission. Only
+    // a borrowed view can still authorize reuse when packing begins.
+    let mut options = test_pack_options(
+        &workspace,
+        &database,
+        &index_dir,
+        "release checkpoint pulsar quasar",
+    );
+    options.persist_pack = false;
+    options.as_of = Some(Utc::now() + chrono::Duration::minutes(1));
+    let read_pack = || -> Result<_, crate::core::context::ContextPackError> {
+        let (response, queries) =
+            crate::db::capture_query_sql_for_test(|| run_context_pack(&options));
+        let batches = queries
+            .iter()
+            .filter(|sql| sql.contains("FROM evidence_spans e WHERE e.id IN"))
+            .count();
+        Ok((response?, batches))
+    };
+    let (pinned, pinned_batches) = read_pack()?;
+    {
+        use std::io::Write;
+        let mut config = fs::File::create_new(workspace.join(".ee/config.toml"))?;
+        config.write_all(b"[storage.read_pool]\npin_snapshot = false\n")?;
+    }
+    let (unpinned, unpinned_batches) = read_pack()?;
+    assert_eq!((pinned_batches, unpinned_batches), (1, 2));
+    assert!(pinned.data.pack.hash.is_some());
+    assert_eq!(pinned.data.pack.hash, unpinned.data.pack.hash);
+    assert_eq!(pinned.data.pack.items, unpinned.data.pack.items);
+    for response in [&pinned, &unpinned] {
+        let dump = context_response_dump(response);
+        assert!(dump.contains("beta-pulsar-companion") || dump.contains("beta-pulsar-extended-ok"));
+        assert!(!dump.contains("alpha-quasar-sentinel"));
+        assert!(!dump.contains("alpha-quasar-extended-canary"));
+    }
+
     Ok(())
 }
 
