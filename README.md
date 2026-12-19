@@ -1914,7 +1914,7 @@ base retrieval signal dominant.
 | Command | Purpose |
 |---|---|
 | `ee export [--output-dir <dir>] [--redaction standard]` | Export redacted JSONL records as a portable side-path artifact |
-| `ee backup create [--label <name>] [--include-graph-cache[=bool]]` | Create a hashed portable backup and report exact migrated-table recovery coverage; graph-cache derived assets are included by default |
+| `ee backup create [--label <name>] [--include-graph-cache[=bool]]` | Create a hashed portable backup and report recovery coverage for each migrated table. Graph caches are included by default when memory IDs are preserved. |
 | `ee backup list` / `verify <id>` / `inspect <id>` | Audit artifact integrity and the manifest `recoveryInventory` |
 | `ee backup restore <backup-id> --side-path <path>` | Restore into an isolated side path |
 | `ee backup keys export --output-dir <new-dir> --passphrase-stdin` | Encrypt current and retired store-authentication keys into a separate recovery artifact |
@@ -3050,12 +3050,16 @@ ee backup inspect bk_01HQ4… --json
 ee backup restore bk_01HQ4… --side-path ~/ee-restored/
 ```
 
-Backups preserve identifiers by default. With `--redaction standard`,
-restore assigns new identifiers. Review the archive before sharing it.
+Backups preserve identifiers by default. With `--redaction standard` or
+`--redaction paranoid`, restore assigns new memory IDs. These backups omit
+graph caches because the nodes would still refer to the original IDs.
 
 **Keep archives with raw files private.** In 0.20.1, `--include-derived` could
 copy `derived/shards/*.db`, `derived/index/`, and `derived/lab/episode_files/`
 even with `--redaction paranoid`. Lab files could come from other workspaces.
+In that release, `derived/graph/` could also contain original memory IDs
+even **without** `--include-derived`. Restore skips incompatible graphs
+but leaves the original archive intact.
 For sharing, make a fresh redacted backup without `--include-derived` and review it.
 For private lab replay, use [`--include-derived --redaction none`](docs/redaction_levels.md#cli-examples).
 
@@ -3189,12 +3193,16 @@ explanation path: current matching score, rank, provenance, up to five ranked
 alternatives, and an explicit no-match result when applicable. Without `--task`,
 the explanation describes stored instructions and evidence only.
 
-By default, `ee backup create` also includes graph-cache derived assets: graph
-snapshots, graph algorithm witnesses, and graph algorithm result-cache rows.
-Use `--include-graph-cache=false` when those rebuildable assets are unnecessary,
-and use `ee backup restore --skip-graph-cache` when restore should leave that
-cache cold and re-warm it on first use. Missing index manifests are reported as
-degraded. `ee backup verify <backup-path> --workspace <source-workspace>`
+For backups that preserve memory IDs, `ee backup create` includes graph
+snapshots, algorithm witnesses and cached results by default. Restore preserves
+each snapshot's status and timestamps. Archived snapshots stay archived and
+cached results keep their original expiry. Use `--include-graph-cache=false`
+to omit these files or `ee backup restore --skip-graph-cache` to skip replay.
+To rebuild snapshots, run `ee graph snapshot refresh --graph all` in the
+restored workspace.
+
+Missing index manifests are reported as degraded.
+`ee backup verify <backup-path> --workspace <source-workspace>`
 authenticates the complete manifest and checks every listed artifact's hash.
 The selected workspace supplies the trusted keys; the manifest cannot choose
 them. Restore uses the same check and validates copied records before import.

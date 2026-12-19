@@ -134,10 +134,16 @@ For private replay, use `ee backup create --include-derived --redaction none`.
 Current builds include frozen captures with valid names and episode hashes
 and raw index metadata only from the selected store. Redacted backups omit
 these files. Durable task episodes follow the database export policy.
-Use `--include-graph-cache=false` to exclude graph caches independently.
+
+Graph snapshots and algorithm caches can contain original memory IDs.
+Version 0.20.1 could include them in `derived/graph/` even without
+`--include-derived`. Keep these older archives private. Current builds
+omit graph files under `standard` and `paranoid`, even if explicitly
+requested, and report `graph_cache_identifiers_redacted`. For levels that
+preserve IDs, use `--include-graph-cache=false` to omit these files.
 
 When verifying an older backup, `backup_private_companion_skipped` identifies
-raw files that restore will leave out. The files remain in the source archive
+incompatible files that restore will leave out. The files remain in the source archive
 and must still pass integrity checks. See [shard backup and restore](architecture/shard-fanout.md#backup-and-restore)
 for the separate rules on raw database copies.
 

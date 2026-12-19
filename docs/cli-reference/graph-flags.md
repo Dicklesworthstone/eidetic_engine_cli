@@ -295,14 +295,20 @@ ee graph neighborhood mem_release_policy --workspace . --direction incoming \
 
 ## Backup And Restore Graph-Cache Flags
 
-Backups include graph-derived cache artifacts by default so restored workspaces
-can keep graph snapshots, algorithm witnesses, and result-cache rows warm when
-the source manifest proves them. Use the explicit graph-cache flags when you
-need a source-only backup or a cold-cache restore.
+Backups that preserve memory IDs include graph snapshots, algorithm witnesses
+and cached results by default. Restore keeps snapshot status and the original
+creation, recording and computation times. Restoring a result does not restart
+its TTL.
+
+With `--redaction standard` or `--redaction paranoid`, restored memories get new
+IDs. Backup omits graph files even when explicitly requested and reports
+`graphCache.included` as false. Restore skips incompatible graph files in older
+archives. Run `ee graph snapshot refresh --graph all` in the restored workspace
+to build graphs using the new IDs.
 
 | Command | Flag | Values | Default | Use |
 | --- | --- | --- | --- | --- |
-| `ee backup create` | `--include-graph-cache[=BOOL]` | optional boolean | `true` | Includes graph snapshot, witness, and result-cache assets in the backup manifest. Pass `--include-graph-cache=false` for a source-only archive. |
+| `ee backup create` | `--include-graph-cache[=BOOL]` | optional boolean | `true` | Include graph files when memory IDs survive restore. Pass `--include-graph-cache=false` to omit them independently of other derived files. |
 | `ee backup restore <BACKUP_ID_OR_PATH>` | `--skip-graph-cache` | boolean | false | Restores durable records while leaving graph-cache assets cold for later rebuild. |
 
 Example:
