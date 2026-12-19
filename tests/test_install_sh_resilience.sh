@@ -197,13 +197,14 @@ for n in range(5):
     write = dict(command="remember", memoryId=memory, content=content, level="semantic", kind="fact",
                  persisted=True, dry_run=False, indexStatus="indexed")
     (root / str(n)).write_text(json.dumps(dict(schema="ee.response.v2", success=True, data=write)))
-    hits.append(dict(memoryId=memory, docId=memory, content=content, scoreKind="reranked", rerankScore=1 - n / 10))
+    hits.append(dict(memoryId=memory, docId=memory, content=content, source="reranked",
+                     scoreKind="reranked", score=1 - n / 10, rerankScore=1 - n / 10))
 posture = dict(schema="ee.rerank_posture.v1", mode="reranked", configured="auto", available=True,
                scoreKind="reranked", topK=5, rerankScoreCount=5, degradedCode=None)
 data = dict(command="search", query="query", status="success", embed_backend="neural_local", errors=[],
             resultCount=5, results=hits, rerank=posture, degraded=[],
             metrics=dict(returnedCount=5, fieldCoverage=dict(rerankScoreCount=5)))
-response = dict(schema="ee.response.v2", success=True, data=data)
+response = dict(schema="ee.response.v2", success=True, data=data, degraded=[])
 if fault == "duplicate":
     hits[-1] = hits[0]
 elif fault == "foreign":
@@ -215,7 +216,13 @@ elif fault == "misplaced":
 elif fault == "boolean":
     hits[0]["rerankScore"] = True
 elif fault == "zero":
-    hits[0]["rerankScore"] = 0
+    hits[0]["score"] = hits[0]["rerankScore"] = 0
+elif fault == "source":
+    hits[0]["source"] = "lexical"
+elif fault == "score":
+    hits[0]["score"] = 0.5
+elif fault == "error":
+    response["error"] = dict(code="bad_config")
 elif fault == "nested":
     response["success"], data["success"] = False, True
 elif fault == "fallback":
@@ -224,7 +231,14 @@ elif fault == "count":
     data["metrics"]["fieldCoverage"]["rerankScoreCount"] = 4
 elif fault == "degraded":
     data["degraded"] = [dict(code="rerank_model_unavailable")]
-(root / "search").write_text(json.dumps(response) + (" extra" if fault == "trailing" else ""))
+elif fault == "envelope":
+    response["degraded"] = [dict(code="rerank_model_unavailable")]
+elif fault == "nonfinite":
+    data["elapsedMs"] = float("nan")
+text = json.dumps(response)
+if fault == "repeated":
+    text = '{"success": false, ' + text[1:]
+(root / "search").write_text(text + (" extra" if fault == "trailing" else ""))
 PY
   local n
   for n in 0 1 2 3 4; do
@@ -236,7 +250,8 @@ PY
     [[ "$fault" != valid ]]
   fi
 )
-for fault in valid duplicate foreign content misplaced boolean zero nested fallback count degraded trailing; do
+for fault in valid duplicate foreign content misplaced boolean zero nested fallback count degraded trailing \
+             source score error envelope nonfinite repeated; do
   expect_result success "reranked results match five writes ($fault)" test_smoke_receipts "$fault"
 done
 

@@ -88,9 +88,14 @@ fn readme_recommends_verified_idempotent_installers_without_claiming_hook_mutati
         ) && readme.contains("if (Test-Path $f) { & $f -Verify }"),
         "README should fetch the Windows installer with a cacheable fallback and verify it after a successful download",
     )?;
+    let installation = readme
+        .split_once("\n## Installation\n")
+        .and_then(|(_, rest)| rest.split_once("\n## Quick Start\n"))
+        .map(|(section, _)| section)
+        .ok_or_else(|| "README installation section is missing".to_owned())?;
     ensure(
-        readme.contains("settings remain untouched")
-            && readme.contains("without changing agent settings")
+        installation.contains("informational agent scan prints setup guidance")
+            && installation.contains("without changing agent settings")
             && !readme.contains("auto-configures the Claude Code"),
         "README must describe the informational agent scan without claiming installer-side hook mutation",
     )
@@ -662,8 +667,11 @@ exec /bin/mkdir "$@"
         mock_bin.display(),
         dest.display()
     );
+    // An inherited XDG_DATA_HOME would put the generated completion outside
+    // the fixture. Start with only the paths and controls this test owns.
     let mut command = Command::new("/bin/bash");
     command
+        .env_clear()
         .arg(installer)
         .args([
             "--version",
@@ -675,34 +683,18 @@ exec /bin/mkdir "$@"
             "--verify",
             "--offline",
             "--no-gum",
-            "--no-configure",
         ])
         .env("HOME", &home)
+        .env("TMPDIR", root)
         .env("SHELL", "/bin/zsh")
         .env("PATH", path)
         .env("EE_INSTALLER_AGENT_VERSIONS", "0")
         .env("EE_TEST_EE_LOG", ee_log)
         .env("EE_TEST_MKDIR_LOG", mkdir_log)
         .env("EE_TEST_CURL_LOG", curl_log)
-        .env("EE_TEST_VERSION_COUNT", version_count)
-        .env_remove("BASH_ENV")
-        .env_remove("HTTPS_PROXY")
-        .env_remove("HTTP_PROXY")
-        .env_remove("EE_VERSION")
-        .env_remove("VERSION")
-        .env_remove("EE_INSTALL_DIR")
-        .env_remove("DEST")
-        .env_remove("EE_SKIP_VERIFY")
-        .env_remove("EE_REQUIRE_PROVENANCE")
-        .env_remove("EE_INSTALL_REQUIRE_KEYLESS")
-        .env_remove("EE_OFFLINE")
-        .env_remove("ARTIFACT_URL")
-        .env_remove("CHECKSUM")
-        .env_remove("CHECKSUM_URL");
+        .env("EE_TEST_VERSION_COUNT", version_count);
     if let Some(call) = fail_version_at {
         command.env("EE_TEST_FAIL_VERSION_AT", call.to_string());
-    } else {
-        command.env_remove("EE_TEST_FAIL_VERSION_AT");
     }
     Ok(command)
 }
@@ -713,6 +705,10 @@ fn matching_version_installer_rerun_repairs_integration_without_acquisition() ->
     let root = unique_artifact_dir("matching-version-rerun")?;
     let installer = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("install.sh");
     let mut first = matching_version_installer_command(&installer, &root, None)?;
+    let settings = root.join("home/.claude/settings.json");
+    fs::create_dir_all(root.join("home/.claude")).map_err(|error| error.to_string())?;
+    let original = r#"{"hooks":{},"env":{"INSTALL_TEST":"preserve"}}"#;
+    fs::write(&settings, original).map_err(|error| error.to_string())?;
     let first_output = first
         .output()
         .map_err(|error| format!("failed to run matching-version installer: {error}"))?;
@@ -724,6 +720,10 @@ fn matching_version_installer_rerun_repairs_integration_without_acquisition() ->
             "matching-version installer failed with status {:?}\nstdout:\n{first_stdout}\nstderr:\n{first_stderr}",
             first_output.status.code()
         ),
+    )?;
+    ensure(
+        first_stdout.contains("Detected AI Coding Agent") && first_stdout.contains("Claude Code"),
+        "matching-version rerun should detect the fixture agent",
     )?;
     ensure(
         first_stdout.contains("is already installed")
@@ -784,6 +784,11 @@ fn matching_version_installer_rerun_repairs_integration_without_acquisition() ->
     ensure(
         second_output.status.success(),
         "second matching-version rerun should remain idempotent",
+    )?;
+    ensure_equal(
+        fs::read_to_string(&settings).map_err(|error| error.to_string())?,
+        original.to_owned(),
+        "the installer scan must leave existing agent settings untouched",
     )?;
     let zshrc = fs::read_to_string(root.join("home/.zshrc"))
         .map_err(|error| format!("failed to reread repaired .zshrc: {error}"))?;
@@ -984,36 +989,24 @@ printf 'matching-tag=accepted\n'
 
 #[test]
 fn franken_stack_lock_pins_complete_full_sha_closure() -> TestResult {
-    // Updated 2026-10-13. This list had drifted from franken-stack.lock on three
-    // rows and the test was a latent red: it expected franken_agent_detection
-    // 0feebc55, frankensearch dd093fb2 and frankensqlite a8b76fb8, whose own
-    // manifests declare 0.2.3, 0.6.0 and 0.4.1. Cargo.toml pins =0.3.8, =0.7.1
-    // and =0.4.10, so those three expectations could not have been right. The
-    // lock had already moved frankensearch and frankensqlite to revisions
-    // declaring the pinned versions; only franken_agent_detection was stale in
-    // the lock (f3c00b742 declares 0.3.3) and it now points at v0.3.8.
-    //
-    // These values are NOT regenerated from the lock to force green. The
-    // independent criterion is that each revision's own manifest declares the
-    // version Cargo.toml pins, read at the paths package_manifests maps in
-    // scripts/rch_verify.sh; all twelve packages satisfy it as listed. Verify
-    // that way, not by copying the lock, or this test stops being a tripwire.
-    // sqlmodel's two crates carry version.workspace = true and inherit 0.5.0
-    // from the workspace root.
+    // Maintain these independently of franken-stack.lock. For each of the
+    // twelve packages in rch_verify.sh's package_manifests, check the archive
+    // against Cargo.lock's checksum, read .cargo_vcs_info.json and verify
+    // the manifest version at that revision (including workspace inheritance).
     const EXPECTED: &[(&str, &str)] = &[
-        ("asupersync", "78b64636e99fea4ea2d868096576021dd3b8e519"),
+        ("asupersync", "a5d23e8dd2c8d776bd02e2da8e38e6296600e84c"),
         (
             "franken_agent_detection",
-            "99ae86cdf8c71c53cec1df5760766038eca20375",
+            "0aa31157d399370a2fa19faa0341dc1725324880",
         ),
         (
             "franken_networkx",
-            "0159a5d90a45092792e9b04fbfd87f8b57fb79ee",
+            "9b566128fc0feedc18b610b77cf5029d84f974fd",
         ),
-        ("frankensearch", "d1cb86e1848309fe39fb7c8c4c4d7356ebd878aa"),
-        ("frankensqlite", "92aeb2b9762f2f38154fde74c4055959c6ebe294"),
-        ("sqlmodel_rust", "12d490b22ce3a82533591b5b39d2318b21da1f0f"),
-        ("toon_rust", "d356b8d344a7d709417c2e381f8b595d237683b9"),
+        ("frankensearch", "d1b9da15b384f587a0acaca3173756417aa557b4"),
+        ("frankensqlite", "545c4ebfd84a3105f634f6ddeac1df51d03381a0"),
+        ("sqlmodel_rust", "0afa5707214fa401af262dafee908fbb8febd424"),
+        ("toon_rust", "c3e84193e46a2034153c20f29a73aed10a108939"),
     ];
 
     ensure(

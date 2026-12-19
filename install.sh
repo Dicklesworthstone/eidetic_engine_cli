@@ -1516,10 +1516,13 @@ def unique_object(pairs):
     require(len(obj) == len(pairs))
     return obj
 
+def invalid_number(_):
+    raise ValueError("non-finite JSON number")
+
 stage, *args = sys.argv[1:]
 try:
-    response = json.load(sys.stdin, object_pairs_hook=unique_object)
-    require(response["schema"] == "ee.response.v2" and response["success"] is True)
+    response = json.load(sys.stdin, object_pairs_hook=unique_object, parse_constant=invalid_number)
+    require(response["schema"] == "ee.response.v2" and response["success"] is True and "error" not in response)
     data = response["data"]
     if stage == "init":
         require(data["command"] == "init" and data["status"] == "created"
@@ -1554,13 +1557,16 @@ try:
         require(posture["schema"] == "ee.rerank_posture.v1" and posture["mode"] == "reranked"
                 and posture["configured"] == "auto" and posture["available"] is True
                 and posture["scoreKind"] == "reranked" and posture["topK"] == 5
-                and posture["degradedCode"] is None and isinstance(data["degraded"], list)
-                and all(issue["code"] != "rerank_model_unavailable" for issue in data["degraded"]))
+                and posture["degradedCode"] is None)
+        for issues in (response["degraded"], data["degraded"]):
+            require(isinstance(issues, list) and all(issue["code"] != "rerank_model_unavailable" for issue in issues))
         require(isinstance(hits, list) and len(hits) == data["resultCount"] == metrics["returnedCount"]
                 == metrics["fieldCoverage"]["rerankScoreCount"] == posture["rerankScoreCount"] == 5)
         for hit in hits:
             score = hit["rerankScore"]
-            require(hit["scoreKind"] == "reranked" and type(score) in (float, int) and 0 < score <= 1)
+            require(hit["scoreKind"] == "reranked" and hit["source"] == "reranked")
+            require(type(score) in (float, int) and 0 < score <= 1
+                    and type(hit["score"]) in (float, int) and hit["score"] == score)
             require(hit["docId"] == hit["memoryId"] and expected.pop(hit["memoryId"]) == hit["content"])
     else:
         raise SystemExit(1)
