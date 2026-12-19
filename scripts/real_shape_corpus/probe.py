@@ -70,6 +70,7 @@ import datetime
 import functools
 import hashlib
 import hmac
+import html
 import importlib
 import json
 import math
@@ -1426,6 +1427,7 @@ def checked_ask_citations(payload, question):
             span = row.get("span") if isinstance(row, dict) else None
             if (not isinstance(span, dict) or type(row.get("index")) is not int or row["index"] != index
                     or not isinstance(row.get("text"), str) or not row["text"].strip()
+                    or re.search(r"[\ud800-\udfff]", row["text"])
                     or type(span.get("byteStart")) is not int or span["byteStart"] < 0
                     or type(span.get("byteEnd")) is not int
                     or span["byteEnd"] - span["byteStart"] != len(row["text"].encode())):
@@ -1459,11 +1461,54 @@ def measured_rows(command, code, payload, err):
         keys = {(row.get("memoryId"), row.get("ruleId"), row.get("evidenceSpanId")) for row in items}
         if len(keys) != len(items):
             raise Harness("duplicate identity in pack selection")
+        check_rendered_evidence(data["pack"], items)
         return items
     if not search_outcome_ok(payload):
         raise Harness("inconsistent or unavailable search result")
     checked_search(data)
     return data["results"]
+
+
+def check_rendered_evidence(pack, items):
+    """Verify the Markdown consumed by agent_consume_pack against the scored CASS items."""
+    text, digest = pack.get("text"), pack.get("hash")
+    if (not isinstance(text, str) or not isinstance(digest, str)
+            or not re.fullmatch(r"blake3:[0-9a-f]{64}", digest)
+            or not text.endswith(f"\n<!-- pack.hash: {digest} -->\n<!-- pack.schema: ee.response.v2 -->\n")):
+        raise Harness("missing or inconsistent rendered pack identity")
+
+    # Walk the evidence section in order. A copy in the task, another
+    # ranked item or an omission must never stand in for the cited body.
+    evidence = [item for item in items if item.get("entityKind") == "evidence_span"]
+    marker = "\n## Evidence\n\n"
+    start = text.find(marker)
+    if (start >= 0) != bool(evidence):
+        raise Harness("rendered evidence section disagrees with the selection")
+    if not evidence:
+        return
+    offset = start + len(marker)
+    for item in evidence:
+        if (item["section"] != "evidence" or item.get("trust") != {
+                "class": "cass_evidence", "subclass": "imported_transcript_excerpt", "posture": "advisory"}):
+            raise Harness("unexpected section or trust for imported CASS evidence")
+        content = item["content"]
+        longest = max((len(run) for run in re.findall(r"`+", content)), default=0)
+        fence = "`" * max(3, longest + 1)
+        body = content if content.endswith("\n") else content + "\n"
+        uri = f"cass-session://{item['sessionId']}#L{item['startLine']}-{item['endLine']}"
+        # The authored tasks need HTML escaping in explanations (AsRef<str>).
+        # Fenced transcript bytes, including embedded backticks, stay literal.
+        block = (f"### {item['rank']}. {item['evidenceSpanId']} ({item.get('estimatedTokens')} tokens)\n\n"
+                 f"{fence}\n{body}{fence}\n\n"
+                 f"**Why:** {html.escape(item['why'], quote=False)}\n\n"
+                 "**Trust:** `cass_evidence` / `advisory`\n\n"
+                 f"**Provenance:**\n- `{uri}` (cass-session)\n\n")
+        if not text.startswith(block, offset):
+            raise Harness("rendered evidence differs from its ranked selection")
+        offset += len(block)
+    if (not text.startswith(("## Omitted\n", "## Peripheral Index\n", "## Degradations\n", "---\n"), offset)
+            or text.find(marker, offset - 1) >= 0):
+        raise Harness("unexpected content after rendered evidence")
 
 
 def checked_pack_items(pack):
@@ -1815,8 +1860,9 @@ def check_recovered_evidence(inventory, surface, items):
                 "canonicalProvenanceRevision": metadata.get("canonical_provenance_revision"),
             }
         span = inventory.get(key) if isinstance(key, str) else None
-        stage = "pack" if surface == "citation" else surface
-        if not span or span[stage + "Eligibility"] != "admitted":
+        # Ask visits search-admitted rows, then requires direct pack admission.
+        stages = ("search", "pack") if surface == "citation" else (surface,)
+        if not span or any(span.get(stage + "Eligibility") != "admitted" for stage in stages):
             raise Harness(f"{surface} returned unknown or ineligible evidence")
         provenance, epoch = span.get("canonicalProvenanceRevision"), span.get("securityPolicyEpoch")
         digest = span.get("contentHash")
@@ -1837,6 +1883,11 @@ def check_recovered_evidence(inventory, surface, items):
         if span["producerKind"] == "cass_import":
             locator = f"L{span['startLine']}-{span['endLine']}"
             uri = f"cass-session://{span['sessionId']}#{locator}"
+            # Check the store's copy even when Ask also checks the original
+            # authored record on disk. Neither can vouch for the other.
+            excerpt = span.get("excerpt")
+            if not isinstance(excerpt, str) or excerpt_hash(excerpt) != digest:
+                identity_error("reader record differs from admitted evidence")
             if surface == "citation":
                 if item.get("provenanceUri") != uri:
                     raise Harness("citation locator disagrees with its source")
@@ -1844,18 +1895,16 @@ def check_recovered_evidence(inventory, surface, items):
                 continue
             # Import can redact either the message or its envelope. Rebuild
             # the full reader text from this store's canonical record.
-            excerpt = span.get("excerpt")
-            if not isinstance(excerpt, str) or excerpt_hash(excerpt) != digest:
-                identity_error("reader record differs from admitted evidence")
             text = reader_text(parse_observation(excerpt))
             if surface == "search":
-                check_search_preview(metadata, span, uri, text)
+                check_search_preview(item, span, uri, text)
                 count += 1
                 continue
             citations = item.get("provenance")
-            if (not isinstance(citations, list) or not any(
-                    isinstance(c, dict) and c.get("scheme") == "cass-session"
-                    and c.get("uri") == uri and c.get("locator") == locator for c in citations)):
+            if (not isinstance(citations, list) or len(citations) != 1 or not isinstance(citations[0], dict)
+                    or type(item.get("sourceIndex")) is not int or item["sourceIndex"] != 1
+                    or citations[0].get("scheme") != "cass-session"
+                    or citations[0].get("uri") != uri or citations[0].get("locator") != locator):
                 raise Harness("pack citation does not identify the recovered CASS span")
             if item.get("content") != text:
                 identity_error("pack content differs from its cited reader text")
@@ -1863,8 +1912,9 @@ def check_recovered_evidence(inventory, surface, items):
     return count
 
 
-def check_search_preview(metadata, span, uri, text):
+def check_search_preview(hit, span, uri, text):
     """Bind the text and grouping keys used by the five-slot search replay."""
+    metadata = hit["metadata"]
     # Evidence documents use search::content_preview_with_flag. Its limit
     # counts Unicode scalar values and the suffix is three ASCII periods.
     truncated = len(text) > 240
@@ -1879,6 +1929,16 @@ def check_search_preview(metadata, span, uri, text):
             or metadata.get("content_truncated") is not truncated
             or any(not isinstance(v, str) or not v or metadata.get(k) != v for k, v in expected.items())):
         identity_error("search preview or policy differs from its cited evidence")
+    # SearchReport renders the public metadata a second time. It collapses
+    # whitespace before applying its own limit and emits a single ellipsis.
+    visible = " ".join(expected["content"].split())
+    elided = len(visible) > 240
+    if (hit.get("content") != visible[:240] + ("…" if elided else "")
+            or ("content_truncated" in hit) != elided
+            or (elided and hit["content_truncated"] is not True)
+            or hit.get("provenance") != [dict(kind="provenance_uri", uri=uri),
+                                         dict(kind="search_document", docId=hit["docId"])]):
+        identity_error("displayed search result differs from its cited evidence")
 
 
 def observed_locations(surface, items, inventory, path_by_session, record_counts):
@@ -2610,6 +2670,7 @@ def compare_recovery(ee, workspace, env, queries, report, *, source_digest, path
                 if "ledgerPackId" in data:
                     raise Harness("read-only recovery pack returned a persisted receipt")
                 selection = recovery_selection(data.get("pack"))
+                check_rendered_evidence(data["pack"], data["pack"]["items"])
                 count = check_recovered_evidence(inventories[name], "pack", data["pack"]["items"])
                 checked[name]["pack"] += count
                 if attempt == 2 and (selections[name] != selection or evidence[name] != count):
@@ -4377,8 +4438,47 @@ def self_test(ee=None, keep=False):
                 "unexpected_revisions"] == 1)
         citation = dict(scheme="cass-session", uri="cass-session://test#L1-1", locator="L1-1")
         packed = dict(evidenceSpanId="ev_a", sessionId="test", startLine=1, endLine=1,
-                      entityKind="evidence_span", entityRevision=revision, provenance=[citation],
+                      entityKind="evidence_span", entityRevision=revision, provenance=[citation], sourceIndex=1,
                       content="user: " + message)
+        rendered = dict(packed, rank=1, section="evidence", estimatedTokens=8,
+                        content="user: literal ```\n", why="compare <versions>",
+                        scores=dict(relevance=1, utility=1),
+                        trust={"class": "cass_evidence", "subclass": "imported_transcript_excerpt",
+                               "posture": "advisory"})
+        passage = ("### 1. ev_a (8 tokens)\n\n"
+                   "````\nuser: literal ```\n````\n\n"
+                   "**Why:** compare &lt;versions&gt;\n\n"
+                   "**Trust:** `cass_evidence` / `advisory`\n\n"
+                   "**Provenance:**\n- `cass-session://test#L1-1` (cass-session)\n\n")
+        markdown = ("# Context Pack: compare\n\n## Evidence\n\n" + passage
+                    + f"---\n\n<!-- pack.hash: {digest} -->\n<!-- pack.schema: ee.response.v2 -->\n")
+
+        def measure_rendered(text, item):
+            pack = dict(text=text, hash=digest, items=[item], skipped=[], skippedTotal=0,
+                        selectionAudit=dict(selectedCount=1, candidateCount=1))
+            return measured_rows("pack", 0, dict(success=True, data=dict(pack=pack)), "")
+
+        arm("measure rendered passage with fenced text and escaped explanation",
+            measure_rendered(markdown, rendered) == [rendered])
+        for label, text, item in (
+            ("missing", None, rendered),
+            ("passage echoed outside the section", passage + markdown.replace("literal", "changed"), rendered),
+            ("short fence", markdown.replace("````", "```"), rendered),
+            ("rank", markdown.replace("1. ev_a", "2. ev_a"), rendered),
+            ("identity", markdown.replace("ev_a", "ev_b"), rendered),
+            ("citation", markdown.replace("#L1-1", "#L1-2"), rendered),
+            ("extra passage", markdown.replace(passage, passage * 2), rendered),
+            ("extra section", markdown.replace("---\n", "---\n## Evidence\n\n" + passage), rendered),
+            ("footer", markdown.replace(digest, "blake3:" + "0" * 64), rendered),
+            ("section", markdown, dict(rendered, section="core")),
+            ("trust", markdown, dict(rendered, trust=dict(rendered["trust"], posture="trusted"))),
+        ):
+            try:
+                measure_rendered(text, item)
+            except Harness:
+                arm("reject rendered pack " + label, True)
+            else:
+                arm("reject rendered pack " + label, False)
         for label, source, text in (
             ("substitution past preview", original, packed["content"][:-1] + "!"),
             ("missing role", original, message),
@@ -4394,13 +4494,28 @@ def self_test(ee=None, keep=False):
                 arm("reject packed " + label, False)
         cited = dict(entityKind="evidence_span", entityId="ev_a", evidenceId="ev_a",
                      entityRevision=revision, provenanceUri=citation["uri"])
-        searched = dict(docId="ev_a", metadata=dict(
+        provenance = [dict(kind="provenance_uri", uri=citation["uri"]), dict(kind="search_document", docId="ev_a")]
+        searched = dict(docId="ev_a", content=packed["content"], provenance=provenance, metadata=dict(
             session_id="test", start_line="1", end_line="1", content_hash=digest,
             kind="evidence_span", producer_kind="cass_import", provenance_uri=citation["uri"],
             span_kind="message", role="user", screening_version="1", instruction_risk="none",
             secret_redaction_status="clean", search_eligibility="admitted", pack_eligibility="admitted",
             content=packed["content"], content_truncated=False,
             security_policy_epoch="7", canonical_provenance_revision="3"))
+        for label, changed in (
+            ("wrong visible text", dict(searched, content="other")),
+            ("absent visible text", {k: v for k, v in searched.items() if k != "content"}),
+            ("spurious truncation", dict(searched, content_truncated=True)),
+            ("missing sources", dict(searched, provenance=[])),
+            ("foreign document", dict(searched, provenance=[provenance[0], dict(provenance[1], docId="ev_b")])),
+            ("additional source", dict(searched, provenance=provenance + [provenance[0]])),
+        ):
+            try:
+                check_recovered_evidence({"ev_a": original}, "search", [changed])
+            except Harness as exc:
+                arm("reject search " + label, exc.code == IDENTITY_ERROR)
+            else:
+                arm("reject search " + label, False)
         for key, value in (("content", "other"), ("content_truncated", 0), ("role", "assistant"),
                            ("producer_kind", "other"), ("span_kind", "summary"), ("screening_version", "2"),
                            ("secret_redaction_status", "redacted"), ("instruction_risk", "high"),
@@ -4419,19 +4534,32 @@ def self_test(ee=None, keep=False):
             digest_at_limit = excerpt_hash(record)
             span = dict(original, excerpt=record, contentHash=digest_at_limit, canonicalExcerptHash=digest_at_limit)
             preview = "user: " + "é" * 234 + ("..." if length == 241 else "")
-            hit = dict(searched, metadata=dict(searched["metadata"], content=preview,
+            hit = dict(searched, content=preview[:240] + ("…" if length == 241 else ""),
+                       metadata=dict(searched["metadata"], content=preview,
                        content_hash=digest_at_limit, content_truncated=length == 241))
+            if length == 241:
+                hit["content_truncated"] = True
             arm(f"search preview at {length} Unicode characters",
                 check_recovered_evidence({"ev_a": span}, "search", [hit]) == 1)
+        spaced = "user: a\n" + " " * 232 + "long tail"
+        record = json.dumps(dict(type="user", message=dict(role="user", content=spaced.removeprefix("user: "))))
+        folded_digest = excerpt_hash(record)
+        span = dict(original, excerpt=record, contentHash=folded_digest, canonicalExcerptHash=folded_digest)
+        folded = dict(searched, content="user: a ...", metadata=dict(
+            searched["metadata"], content=spaced[:240] + "...", content_truncated=True, content_hash=folded_digest))
+        arm("visible preview can fit after collapsing a truncated metadata preview",
+            check_recovered_evidence({"ev_a": span}, "search", [folded]) == 1)
         for surface, malformed in (("pack", dict(packed, startLine="1")),
                                    ("pack", dict(packed, endLine=True)),
+                                   ("pack", dict(packed, sourceIndex=True)),
+                                   ("pack", dict(packed, sourceIndex=2)),
                                    ("search", dict(searched, metadata=dict(searched["metadata"], start_line=1)))):
             try:
                 check_recovered_evidence({"ev_a": original}, surface, [malformed])
             except Harness:
-                arm(f"{surface} rejects wrong coordinate type", True)
+                arm(f"{surface} rejects invalid source coordinates", True)
             else:
-                arm(f"{surface} rejects wrong coordinate type", False)
+                arm(f"{surface} rejects invalid source coordinates", False)
         for surface, hit in [
             ("pack", packed),
             ("citation", cited),
@@ -4462,6 +4590,7 @@ def self_test(ee=None, keep=False):
             else:
                 arm(f"{surface} rejects a well-formed foreign revision", False)
         for label, citations in [("empty", []), ("malformed", ["citation"]),
+                                 ("duplicate", [citation, citation]),
                                  ("wrong lines", [dict(citation, locator="L2-3")]),
                                  ("wrong session", [dict(citation, uri="cass-session://other#L1-1")])]:
             try:
@@ -4512,8 +4641,9 @@ def self_test(ee=None, keep=False):
         items = [lost, retained, memory, retained]
         try:
             measured_rows("pack", 0, {"success": True, "data": {"pack": selection(items)}}, "")
-        except Harness:
-            arm("duplicate identity cannot inflate pack precision", True)
+        except Harness as exc:
+            arm("duplicate identity cannot inflate pack precision",
+                str(exc) == "duplicate identity in pack selection")
         else:
             arm("duplicate identity cannot inflate pack precision", False)
         inventory = {"ev_a": denied, "ev_b": original}
@@ -5344,15 +5474,17 @@ def self_test(ee=None, keep=False):
         ]
         path = pathlib.Path(scratch) / filename
         generate.write_jsonl(path, records)
-        digests = [excerpt_hash(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        record_lines = path.read_text(encoding="utf-8").splitlines()
+        digests = [excerpt_hash(line) for line in record_lines]
 
-        def replay_quote(line, offset, text, source_digest=None):
+        def replay_quote(line, offset, text, changes=None):
             key = f"ev_{line:026d}"
-            content = source_digest or digests[line - 1]
+            content = digests[line - 1]
             source = dict(original, sessionId=sid, startLine=line, endLine=line,
-                          contentHash=content, canonicalExcerptHash=content)
+                          excerpt=record_lines[line - 1], contentHash=content, canonicalExcerptHash=content)
+            source.update(changes or {})
             row = dict(cited, index=1, evidenceId=key, entityId=key, text=text,
-                       entityRevision=evidence_revision(key, content, 3, 7),
+                       entityRevision=evidence_revision(key, source["contentHash"], 3, 7),
                        provenanceUri=f"cass-session://{sid}#L{line}-{line}",
                        span=dict(byteStart=offset, byteEnd=offset + len(text.encode())))
             reply = ask_record(answerText="[1] " + text, citations=[row])
@@ -5364,7 +5496,11 @@ def self_test(ee=None, keep=False):
                 replay_quote(line, offset, text) == [(filename, line, line)])
         for label, args in [("same-length substitution", (1, 9, "latte")),
                             ("shifted range", (1, 8, "café")),
-                            ("changed source digest", (1, 9, "café", digests[1])),
+                            ("search denied", (1, 9, "café", dict(searchEligibility="denied"))),
+                            ("pack denied", (1, 9, "café", dict(packEligibility="denied"))),
+                            ("changed stored excerpt", (1, 9, "café", dict(excerpt=record_lines[1]))),
+                            ("changed authored digest", (1, 9, "café", dict(
+                                excerpt=record_lines[1], contentHash=digests[1], canonicalExcerptHash=digests[1]))),
                             ("reasoning record", (4, 0, "private"))]:
             try:
                 replay_quote(*args)
@@ -5375,6 +5511,7 @@ def self_test(ee=None, keep=False):
         for label, record in (
             ("wrong question", ask_record(**answer, question="other")),
             ("uncited answer", ask_record()),
+            ("invalid Unicode", ask_record(answerText="[1] \ud800", citations=[dict(quote, text="\ud800")])),
             ("answer changed", ask_record(answerText="[1] tea", citations=[quote])),
             ("character offsets", ask_record(answerText="[1] café", citations=[
                 dict(quote, span=dict(byteStart=2, byteEnd=6))])),
