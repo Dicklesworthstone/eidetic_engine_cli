@@ -993,12 +993,15 @@ def write_workload(index):
     return f"Probe write-cost sample {index}: rotate the staging bucket credentials monthly."
 
 
+MEMORY_ID_RE = re.compile(r"mem_[0-7][0-9A-HJKMNP-TV-Z]{25}")
+
+
 def indexed_memory_id(data):
     memory = data.get("memoryId")
     if (data.get("persisted") is not True or data.get("dry_run") is not False
             or data.get("indexStatus") != "indexed" or data.get("index_status") != "indexed"
             or not isinstance(memory, str) or data.get("memory_id") != memory
-            or not re.fullmatch(r"mem_[0-7][0-9A-HJKMNP-TV-Z]{25}", memory)):
+            or not MEMORY_ID_RE.fullmatch(memory)):
         raise Harness("write did not persist and index a memory")
     return memory
 
@@ -1587,6 +1590,35 @@ def finite_score(value):
     return type(value) in (int, float) and -sys.float_info.max <= value <= sys.float_info.max
 
 
+def check_pack_omissions(pack, omitted_count, selected):
+    # Only memory omissions are listed, capped at 50. The audit also
+    # counts omitted native rules and evidence.
+    total, omitted = pack.get("skippedTotal"), pack.get("skipped")
+    if (type(total) is not int or not 0 <= total <= omitted_count or not isinstance(omitted, list)
+            or len(omitted) != min(total, 50)):
+        raise Harness("missing or inconsistent pack omissions")
+    seen = set()
+    for row in omitted:
+        if not isinstance(row, dict):
+            raise Harness("invalid skipped memory")
+        memory, reason = row.get("memoryId"), row.get("reason")
+        if (not isinstance(memory, str) or not MEMORY_ID_RE.fullmatch(memory)
+                or reason not in ("token_budget_exceeded", "redundant_candidate", "below_relevance_floor",
+                                  "excluded_by_policy", "excluded_by_filter", "contradiction_suppressed")
+                or row.get("rejectedAt") not in ("candidate_filter", "selection")
+                or row.get("feasible") is not (reason == "contradiction_suppressed")
+                or type(row.get("tokens")) is not int or not 0 <= row["tokens"] < 2**32
+                or ("couldFitWithBudget" in row and (type(row["couldFitWithBudget"]) is not int
+                                                     or not 0 <= row["couldFitWithBudget"] < 2**32))):
+            raise Harness("invalid skipped memory")
+        # The packer can select one candidate and reject another with
+        # the same ID as redundant (assemble_draft_never_selects_same_memory_id_twice).
+        if reason != "redundant_candidate":
+            if memory in selected or memory in seen:
+                raise Harness("conflicting skipped memory")
+            seen.add(memory)
+
+
 def checked_pack_items(pack):
     """Verify the public selection before using it as evidence for either store."""
     items = pack.get("items") if isinstance(pack, dict) else None
@@ -1597,16 +1629,16 @@ def checked_pack_items(pack):
             or type(audit.get("candidateCount")) is not int
             or audit["candidateCount"] != len(items) + audit["omittedCount"]):
         raise Harness("incomplete pack selection or inconsistent audit counts")
-    # skippedTotal covers memories. The audit also includes omitted native
-    # rules and evidence. The CLI caps the visible memory list at 50.
-    total, omitted = pack.get("skippedTotal"), pack.get("skipped")
-    if (type(total) is not int or not 0 <= total <= audit["omittedCount"] or not isinstance(omitted, list)
-            or len(omitted) != min(total, 50) or not all(isinstance(row, dict) for row in omitted)):
-        raise Harness("missing or inconsistent pack omissions")
+    memories, schemes = set(), set()
+    source_count = 0
     for rank, row in enumerate(items, 1):
         if (not isinstance(row, dict) or not item_identity(row)
                 or type(row.get("rank")) is not int or row["rank"] != rank):
             raise Harness("invalid pack identity, revision or rank")
+        if "memoryId" in row:
+            if not MEMORY_ID_RE.fullmatch(row["memoryId"]):
+                raise Harness("invalid selected memory ID")
+            memories.add(row["memoryId"])
         scores = row.get("scores")
         if (not isinstance(scores, dict) or not {"relevance", "utility"} <= scores.keys()
                 or not all(finite_score(v) for v in scores.values())
@@ -1615,9 +1647,26 @@ def checked_pack_items(pack):
         sources = row.get("provenance")
         if (not all(isinstance(row.get(k), str) and row[k].strip() for k in ("content", "why", "section"))
                 or not isinstance(sources, list) or not sources
-                or not all(isinstance(c, dict) and isinstance(c.get("uri"), str)
-                           and c["uri"].strip() for c in sources)):
+                or not all(isinstance(c, dict) and isinstance(c.get(k), str) and c[k].strip()
+                           for c in sources for k in ("uri", "scheme"))):
             raise Harness("pack item lacks content, explanation or citation")
+        if type(row.get("sourceIndex")) is not int or not 1 <= row["sourceIndex"] <= len(sources):
+            raise Harness("invalid pack citation index")
+        source_count += len(sources)
+        schemes.update(c["scheme"] for c in sources)
+    footer = pack.get("provenanceFooter")
+    if not isinstance(footer, dict) or footer.get("schemes") != sorted(schemes):
+        raise Harness("missing or inconsistent pack provenance footer")
+    counts = dict(memoryCount=len(memories), sourceCount=source_count,
+                  evidenceCount=sum("evidenceSpanId" in row for row in items),
+                  ruleCount=sum("ruleId" in row for row in items))
+    for key, count in counts.items():
+        # The renderer elides only zero native counts.
+        if key in ("evidenceCount", "ruleCount") and count == 0 and key not in footer:
+            continue
+        if type(footer.get(key)) is not int or footer[key] != count:
+            raise Harness("inconsistent pack provenance " + key)
+    check_pack_omissions(pack, audit["omittedCount"], memories)
     return items
 
 
@@ -2316,7 +2365,7 @@ def recovery_selection(pack):
     for row in items:
         identity = row.get("evidenceSpanId") or row.get("memoryId") or row.get("ruleId")
         ranked.append(recovery_digest([identity, row.get("entityRevision"), row["section"], row["content"]]))
-        citations.append(recovery_digest(row["provenance"]))
+        citations.append(recovery_digest([row["sourceIndex"], row["provenance"]]))
         scores.append(recovery_digest(row["scores"]))
         versions.extend(recovery_versions(row["content"]))
     return {"ranked": ranked, "scores": scores, "citations": citations,
@@ -4548,6 +4597,7 @@ def self_test(ee=None, keep=False):
 
         def measure_rendered(text, item, **changes):
             pack = dict(text=text, hash=digest, items=[item], skipped=[], skippedTotal=0,
+                        provenanceFooter=dict(memoryCount=0, evidenceCount=1, sourceCount=1, schemes=["cass-session"]),
                         selectionAudit=dict(selectedCount=1, candidateCount=1, omittedCount=0))
             return measured_rows("pack", 0, pack_response(pack, **changes), "")
 
@@ -4727,8 +4777,13 @@ def self_test(ee=None, keep=False):
             else:
                 arm(f"reject {label} recovery citation", False)
         def selection(rows):
-            return {"items": [dict(row, rank=i, tokenCost=1, estimatedTokens=1, feasible=True)
+            sources = [source for row in rows for source in row["provenance"]]
+            return {"items": [dict(row, rank=i, tokenCost=1, estimatedTokens=1, feasible=True, sourceIndex=1)
                               for i, row in enumerate(rows, 1)],
+                    "provenanceFooter": dict(memoryCount=len({r["memoryId"] for r in rows if "memoryId" in r}),
+                                             evidenceCount=sum("evidenceSpanId" in r for r in rows),
+                                             ruleCount=sum("ruleId" in r for r in rows),
+                                             sourceCount=len(sources), schemes=sorted({s["scheme"] for s in sources})),
                     "budget": dict(maxTokens=1600, usedTokens=len(rows)),
                     "selectionAudit": dict(selectedCount=len(rows), candidateCount=len(rows), omittedCount=0,
                                            budgetLimit=1600, budgetUsed=len(rows)),
@@ -4739,7 +4794,9 @@ def self_test(ee=None, keep=False):
         item = pack["items"][0]
         selected = recovery_selection(pack)
         audit = pack["selectionAudit"]
-        capped = dict(pack, skippedTotal=51, skipped=[dict(reason="budget") for _ in range(50)],
+        skips = [dict(memoryId=f"mem_{i:026d}", reason="token_budget_exceeded", rejectedAt="selection",
+                      feasible=False, tokens=1) for i in range(50)]
+        capped = dict(pack, skippedTotal=51, skipped=skips,
                       selectionAudit=dict(audit, candidateCount=52, omittedCount=51))
         arm("recovery binds capped omissions", recovery_selection(capped)["omissions"] != selected["omissions"])
         native = dict(pack, selectionAudit=dict(audit, candidateCount=2, omittedCount=1))
@@ -4748,13 +4805,38 @@ def self_test(ee=None, keep=False):
         empty_pack["selectionAudit"].update(candidateCount=49, omittedCount=49)
         empty_pack.update(skippedTotal=3, skipped=capped["skipped"][:3])
         arm("all candidates can be omitted", recovery_selection(empty_pack)["ranked"] == [])
+        memory = dict(fields, memoryId=skips[0]["memoryId"], content="note",
+                      provenance=[dict(uri="ee-mem://note", scheme="ee-mem")])
+        one = dict(selection([memory]), skippedTotal=1, selectionAudit=native["selectionAudit"])
+        redundant = dict(skips[0], reason="redundant_candidate")
+        arm("redundant variant of a selected memory", checked_pack_items(dict(one, skipped=[redundant])) == one["items"])
+        suppressed = dict(skips[1], reason="contradiction_suppressed", feasible=True)
+        arm("suppressed candidate can be feasible", checked_pack_items(dict(one, skipped=[suppressed])) == one["items"])
+        for field, value in (("memoryId", "m"), ("tokens", False), ("tokens", -1), ("reason", "unknown"),
+                             ("rejectedAt", []), ("feasible", True), ("couldFitWithBudget", 2**32)):
+            try:
+                checked_pack_items(dict(one, skipped=[dict(skips[1], **{field: value})]))
+            except Harness:
+                arm("reject malformed skipped " + field + "=" + str(value), True)
+            else:
+                arm("reject malformed skipped " + field + "=" + str(value), False)
+        footer = pack["provenanceFooter"]
         for label, altered in (
             ("absent total", {k: v for k, v in pack.items() if k != "skippedTotal"}),
             ("boolean total", dict(pack, skippedTotal=False)),
             ("missing list", dict(pack, skipped=None)),
             ("truncated list", dict(capped, skipped=capped["skipped"][:-1])),
             ("malformed list", dict(native, skippedTotal=1, skipped=[None])),
-            ("more skipped memories than omissions", dict(pack, skippedTotal=1, skipped=[{}])),
+            ("more skipped memories than omissions", dict(pack, skippedTotal=1, skipped=skips[:1])),
+            ("empty skip", dict(one, skipped=[{}])),
+            ("selected and over budget", dict(one, skipped=skips[:1])),
+            ("repeated budget omission", dict(capped, skipped=[skips[1], *skips[1:]])),
+            ("missing footer", {k: v for k, v in pack.items() if k != "provenanceFooter"}),
+            ("missing count", dict(pack, provenanceFooter={k: v for k, v in footer.items() if k != "sourceCount"})),
+            ("false count", dict(pack, provenanceFooter=dict(footer, memoryCount=False))),
+            ("wrong evidence count", dict(pack, provenanceFooter=dict(footer, evidenceCount=0))),
+            ("wrong rule count", dict(pack, provenanceFooter=dict(footer, ruleCount=1))),
+            ("wrong schemes", dict(pack, provenanceFooter=dict(footer, schemes=[]))),
             ("absent omissions", dict(pack, selectionAudit={k: v for k, v in audit.items() if k != "omittedCount"})),
             ("negative omissions", dict(pack, selectionAudit=dict(audit, candidateCount=0, omittedCount=-1))),
             ("boolean omissions", dict(pack, selectionAudit=dict(audit, omittedCount=False))),
@@ -4777,7 +4859,6 @@ def self_test(ee=None, keep=False):
                 (before_version["versions"] != after_version["versions"]) == expected)
         lost = dict(item, content="use 0.8.4")
         retained = dict(item, evidenceSpanId="ev_b", content="use 0.9.0")
-        memory = dict(fields, memoryId="m", content="note", provenance=[{"uri": "memory://m"}])
         items = [lost, retained, memory, retained]
         try:
             measured_rows("pack", 0, pack_response(selection(items)), "")
@@ -4820,7 +4901,7 @@ def self_test(ee=None, keep=False):
                            source_search_rank=None, restored_search_rank=None)])
         picked = recovery_selected_ranks(checked_pack_items(selection(items)))
         arm("duplicate selections preserve the first rank of each typed identity",
-            picked == {("evidence_span", "ev_a"): 1, ("evidence_span", "ev_b"): 2, ("memory", "m"): 3})
+            picked == {("evidence_span", "ev_a"): 1, ("evidence_span", "ev_b"): 2, ("memory", memory["memoryId"]): 3})
         why = dict(schema="ee.why_not_selected.v2", entity={"kind": "evidence_span", "id": "ev_c"},
                    taskHash="a" * 64, selected=False, tokenBudgetFrontier=dict(maxTokens=1600, usedTokens=130),
                    primaryReason="represented_by_other_item", retrievalStageReached="selection",
@@ -4965,14 +5046,20 @@ def self_test(ee=None, keep=False):
                 arm(f"recovery search rejects {label} results", True)
             else:
                 arm(f"recovery search rejects {label} results", False)
+        multiple = selection([dict(memory, provenance=[*memory["provenance"], citation])])
+        first_source = recovery_selection(multiple)
+        multiple["items"][0]["sourceIndex"] = 2
+        arm("recovery distinguishes citation indices", first_source["citations"] != recovery_selection(multiple)["citations"])
         for field, value, component in (("entityRevision", "blake3:" + "b" * 64, "ranked"),
                                         ("content", "use version 2", "ranked"),
                                         ("section", "other", "ranked"),
-                                        ("provenance", [{"uri": "other"}], "citations")):
+                                        ("provenance", [dict(citation, uri="cass-session://other#L1-1")], "citations")):
             altered = recovery_selection(dict(pack, items=[dict(item, **{field: value})]))
             arm(f"selection distinguishes {field}", altered[component] != selected[component])
         for field, value in (("provenance", []), ("provenance", [{}]), ("entityRevision", "r2"),
                              ("memoryId", "mem_extra"), ("rank", 2), ("rank", True),
+                             ("sourceIndex", True), ("sourceIndex", 0), ("sourceIndex", 2),
+                             ("provenance", [dict(citation, scheme="")]),
                              ("why", ""), ("scores", None), ("scores", {"utility": 1}),
                              ("scores", dict(relevance=-0.01, utility=1)), ("scores", dict(relevance=0, utility=1.01)),
                              ("selectedCount", True), ("candidateCount", 0), ("candidateCount", 2), ("tokenCost", 2),
