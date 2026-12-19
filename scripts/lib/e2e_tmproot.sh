@@ -49,6 +49,9 @@ e2e_temp_root() {
 # a parent's value on return from HOME=... ee_isolate_data_dirs.
 # Tests that select a pack profile, remote embeddings or downloads opt in
 # after setup. An inherited EE_PROFILE can even make a default pack fail.
+# Reset renderer_requested_by_env and token limits too. A parent shell can
+# otherwise turn a human-output assertion into JSON or truncate a successful
+# response before the test sees it. Tests can opt in after isolation.
 # Keep explicit local model directories and fixtures available.
 ee_clear_storage_overrides() {
     local key
@@ -68,6 +71,8 @@ ee_clear_storage_overrides() {
         EE_EMBED_REMOTE_API_KEY EE_EMBED_REMOTE_URL \
         EE_EMBED_REMOTE_MODEL EE_EMBED_REMOTE_DIMENSION \
         EE_WORKSPACE EE_DATABASE_PATH EE_INDEX_DIR EE_WORKSPACE_REGISTRY EE_SHARDS_DIR EE_PROFILE \
+        EE_JSON EE_AGENT_MODE EE_HOOK_MODE EE_OUTPUT_FORMAT EE_FORMAT TOON_DEFAULT_FORMAT \
+        EE_DISABLE_TOON EE_MAX_OUTPUT_TOKENS EE_MAX_TOKENS \
         EE_DEMO_EVIDENCE_ROOT EE_SHARD_FANOUT_ENABLED EE_SCIENCE_BACKEND_PATH \
         EE_MESH_ENABLED EE_MESH_MODE EE_TAILSCALE_BINARY_OVERRIDE EE_TAILSCALE_PROBE_SOCKET_OVERRIDE \
         EE_ALLOW_TRACKED_STORE EE_REFLECTION_HMAC_KEY_PATH EE_REFLECTION_HMAC_KEY_ID \

@@ -60,6 +60,8 @@ printf 'ok fresh shell isolates storage despite an inherited source guard\n'
 (
     export EE_WORKSPACE="$SCRATCH_ROOT/parent" USERPROFILE="$SCRATCH_ROOT/parent-home"
     export EE_PROFILE=invalid-parent-profile
+    export EE_JSON=1 EE_AGENT_MODE=1 EE_HOOK_MODE=1 EE_OUTPUT_FORMAT=json EE_FORMAT=json
+    export TOON_DEFAULT_FORMAT=json EE_DISABLE_TOON=1 EE_MAX_OUTPUT_TOKENS=3 EE_MAX_TOKENS=invalid
     export CASS_DATA_DIR="$SCRATCH_ROOT/parent-cass" CASS_DB_PATH="$SCRATCH_ROOT/parent-cass.db"
     export EE_CASS_BINARY="$SCRATCH_ROOT/parent-bin/cass"
     export CODEX_HOME="$SCRATCH_ROOT/parent-codex" CLAUDE_CONFIG_DIR="$SCRATCH_ROOT/parent-claude"
@@ -87,6 +89,8 @@ printf 'ok fresh shell isolates storage despite an inherited source guard\n'
         [[ "$dir" == "$SCRATCH_ROOT/child/"* && -d "$dir" ]] || exit 1
     done
     for var in EE_PROFILE EE_WORKSPACE EE_DATABASE_PATH EE_INDEX_DIR EE_WORKSPACE_REGISTRY EE_SHARDS_DIR \
+        EE_JSON EE_AGENT_MODE EE_HOOK_MODE EE_OUTPUT_FORMAT EE_FORMAT TOON_DEFAULT_FORMAT \
+        EE_DISABLE_TOON EE_MAX_OUTPUT_TOKENS EE_MAX_TOKENS \
         EE_DEMO_EVIDENCE_ROOT EE_SHARD_FANOUT_ENABLED EE_SCIENCE_BACKEND_PATH \
         EE_MESH_ENABLED EE_MESH_MODE EE_TAILSCALE_BINARY_OVERRIDE EE_TAILSCALE_PROBE_SOCKET_OVERRIDE \
         CASS_DATA_DIR CASS_DB_PATH EE_CASS_BINARY CODEX_HOME CLAUDE_CONFIG_DIR \
@@ -104,6 +108,11 @@ printf 'ok fresh shell isolates storage despite an inherited source guard\n'
     CASS_DATA_DIR="$SCRATCH_ROOT/child/cass" EE_CASS_BINARY="$SCRATCH_ROOT/bin/cass" \
         bash -c '[[ "$CASS_DATA_DIR" == "$1/child/cass" && "$EE_CASS_BINARY" == "$1/bin/cass" ]]' _ "$SCRATCH_ROOT"
     assert_eq "$EE_EMBED_DOWNLOAD" off "ignore host download policy"
+    EE_OUTPUT_FORMAT=toon EE_MAX_OUTPUT_TOKENS=500 "$BASH" -su <<'BASH'
+[[ "$EE_OUTPUT_FORMAT" == toon && "$EE_MAX_OUTPUT_TOKENS" == 500 &&
+   -z "${EE_DISABLE_TOON+set}" && -z "${EE_JSON+set}" ]]
+BASH
+    printf 'ok output format and budget can be selected after isolation\n'
     EE_EMBED_MODEL_PATH="$SCRATCH_ROOT/child/missing" \
         bash -c '[[ "$EE_EMBED_MODEL_PATH" == "$1" ]]' _ "$SCRATCH_ROOT/child/missing"
     export EE_EMBED_MODEL_DIR="$SCRATCH_ROOT/explicit"
@@ -156,6 +165,8 @@ if command -v zsh >/dev/null 2>&1; then
 fi
 
 for var in HOME USERPROFILE XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME EE_WORKSPACE EE_DATABASE_PATH EE_INDEX_DIR \
+    EE_JSON EE_AGENT_MODE EE_HOOK_MODE EE_OUTPUT_FORMAT EE_FORMAT TOON_DEFAULT_FORMAT \
+    EE_DISABLE_TOON EE_MAX_OUTPUT_TOKENS EE_MAX_TOKENS \
     EE_DEMO_EVIDENCE_ROOT EE_SHARD_FANOUT_ENABLED EE_SCIENCE_BACKEND_PATH \
     EE_MESH_ENABLED EE_MESH_MODE EE_TAILSCALE_BINARY_OVERRIDE EE_TAILSCALE_PROBE_SOCKET_OVERRIDE \
     CASS_DATA_DIR CASS_DB_PATH EE_CASS_BINARY CODEX_HOME CLAUDE_CONFIG_DIR \
