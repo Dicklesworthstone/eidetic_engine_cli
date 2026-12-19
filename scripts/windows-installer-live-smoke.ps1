@@ -30,13 +30,22 @@ New-Item -ItemType Directory -Force -Path $ArtifactRoot | Out-Null
 New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
 
 $originalProcessEnv = @{}
-foreach ($name in @("APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "USERPROFILE", "PATH", "CARGO_HOME", "RUSTUP_HOME", "NO_COLOR", "EE_INSTALL_SEMANTIC_SMOKE", "EE_SKIP_VERIFY", "EE_REQUIRE_PROVENANCE", "EE_INSTALL_REQUIRE_KEYLESS")) {
+# The published installer and the subsequent CLI calls must both use the
+# sandbox, even if the caller has selected a database, index or workspace.
+$inheritedOverrides = @([Environment]::GetEnvironmentVariables("Process").Keys | Where-Object {
+    $_ -match '^(EE_|CASS_|XDG_)' -and $_ -notin @("EE_EMBED_MODEL_DIR", "EE_EMBED_DOWNLOAD")
+})
+foreach ($name in $inheritedOverrides + @("APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR", "USERPROFILE", "HOME", "PATH", "CARGO_HOME", "RUSTUP_HOME", "NO_COLOR", "EE_INSTALL_SEMANTIC_SMOKE")) {
     $originalProcessEnv[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
 }
 
 function Restore-ProcessEnv {
     foreach ($entry in $originalProcessEnv.GetEnumerator()) {
-        [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, "Process")
+        if ($null -eq $entry.Value) {
+            [Environment]::SetEnvironmentVariable($entry.Key, [NullString]::Value, "Process")
+        } else {
+            [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, "Process")
+        }
     }
 }
 
@@ -144,17 +153,19 @@ try {
     foreach ($dir in @($sandboxUserProfile, $sandboxLocalAppData, $sandboxAppData, $sandboxTemp)) {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
     }
+    foreach ($name in $inheritedOverrides) {
+        [Environment]::SetEnvironmentVariable($name, [NullString]::Value, "Process")
+    }
+    $env:HOME = $sandboxUserProfile
     $env:USERPROFILE = $sandboxUserProfile
     $env:LOCALAPPDATA = $sandboxLocalAppData
     $env:APPDATA = $sandboxAppData
     $env:TEMP = $sandboxTemp
     $env:TMP = $sandboxTemp
+    $env:TMPDIR = $sandboxTemp
     $env:CARGO_HOME = Join-Path $ArtifactRoot "cargo-home-disabled"
     $env:RUSTUP_HOME = Join-Path $ArtifactRoot "rustup-home-disabled"
     $env:NO_COLOR = "1"
-    $env:EE_SKIP_VERIFY = $null
-    $env:EE_REQUIRE_PROVENANCE = $null
-    $env:EE_INSTALL_REQUIRE_KEYLESS = $null
     Remove-RustFromProcessPath
 
     Write-LiveSmokeEvent -Phase "preflight" -Result "pass" -Details @{
@@ -250,10 +261,11 @@ try {
         Fail-Smoke -Phase "verify_binary_version" -Diagnosis "installed ee.exe was not found at $(ConvertTo-DisplayPath -Path $InstalledBinary)"
     }
     $expectedVersion = $ResolvedTag.TrimStart("v")
-    $versionOutput = @(& $InstalledBinary --version 2>&1)
+    $versionOutput = @(& $InstalledBinary --version 2>$null)
     $versionExitCode = $LASTEXITCODE
     $versionText = ($versionOutput -join "`n")
-    if ($versionExitCode -ne 0 -or $versionText.IndexOf($expectedVersion, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+    $expectedPattern = '^\s*ee\s+v?' + [regex]::Escape($expectedVersion) + '\s*$'
+    if ($versionExitCode -ne 0 -or $versionText -cnotmatch $expectedPattern) {
         Fail-Smoke -Phase "verify_binary_version" -Diagnosis "ee --version did not report $expectedVersion; exit=$versionExitCode output=$versionText" -Details @{
             exit_code = $versionExitCode
             output = $versionText
@@ -264,7 +276,8 @@ try {
         output = $versionText
     }
 
-    $doctorOutput = @(& $InstalledBinary doctor --json 2>&1)
+    $doctorStderr = Join-Path $ArtifactRoot "doctor.stderr.txt"
+    $doctorOutput = @(& $InstalledBinary doctor --json 2> $doctorStderr)
     $doctorExitCode = $LASTEXITCODE
     $doctorText = ($doctorOutput -join "`n")
     if ($doctorExitCode -ne 0) {
@@ -301,7 +314,8 @@ try {
         Fail-Smoke -Phase "semantic_first_use_rebuild" -Diagnosis "ee index rebuild failed for semantic first-use workspace"
     }
 
-    $modelOutput = @(& $InstalledBinary model status --workspace $semanticWorkspace --json 2>&1)
+    $modelStderr = Join-Path $ArtifactRoot "model-status.stderr.txt"
+    $modelOutput = @(& $InstalledBinary model status --workspace $semanticWorkspace --json 2> $modelStderr)
     $modelExitCode = $LASTEXITCODE
     $modelText = ($modelOutput -join "`n")
     if ($modelExitCode -ne 0) {
@@ -318,7 +332,8 @@ try {
             output = $modelText
         }
     }
-    if ([string] $readiness.state -ne "available" -or [string] $readiness.mode -ne "semantic") {
+    if ($modelJson.schema -cne "ee.response.v2" -or $modelJson.success -isnot [bool] -or
+        -not $modelJson.success -or $readiness.state -cne "available" -or $readiness.mode -cne "semantic") {
         Fail-Smoke -Phase "semantic_model_status" -Diagnosis "semantic first-use smoke did not reach available/semantic readiness" -Details @{
             state = [string] $readiness.state
             mode = [string] $readiness.mode

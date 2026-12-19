@@ -475,7 +475,7 @@ function Test-DiskSpace {
 
 function Test-WritePermission {
     param([string]$Dir)
-    if (-not (Test-Path $Dir)) {
+    if (-not (Test-Path -LiteralPath $Dir)) {
         try {
             New-Item -ItemType Directory -Path $Dir -Force -ErrorAction Stop | Out-Null
         } catch {
@@ -483,9 +483,12 @@ function Test-WritePermission {
         }
     }
     try {
-        $probe = Join-Path $Dir ".ee-install-probe"
-        Set-Content -Path $probe -Value "ok" -ErrorAction Stop
-        Remove-Item $probe -ErrorAction SilentlyContinue
+        # Never truncate an existing file in a user-selected directory.
+        $directory = (Get-Item -LiteralPath $Dir -ErrorAction Stop).FullName
+        $probe = Join-Path $directory ([IO.Path]::GetRandomFileName())
+        $stream = [IO.File]::Open($probe, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        $stream.Dispose()
+        Remove-Item -LiteralPath $probe -ErrorAction SilentlyContinue
     } catch {
         Write-ErrorExit "No write permission to ${Dir}: $_"
     }
@@ -601,20 +604,18 @@ function Lock-Release {
 
 function Test-InstalledVersion {
     param([string]$BinaryPath, [string]$TargetVersion)
-    if (-not (Test-Path $BinaryPath)) { return $false }
+    if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) { return $false }
     try {
         $versionOutput = @(& $BinaryPath --version 2>$null)
         $versionExitCode = $LASTEXITCODE
         if ($versionExitCode -ne 0) { return $false }
-        $raw = ($versionOutput | Select-Object -First 1)
-        if (-not $raw) { return $false }
-        if ($raw -match '([0-9]+\.[0-9]+\.[0-9]+)') {
-            $installed = $Matches[1]
-        } else {
+        # A prerelease must never satisfy a request for the stable version.
+        if ($versionOutput.Count -ne 1 -or
+            $versionOutput[0] -cnotmatch '^\s*(?:ee\s+)?v?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?)\s*$') {
             return $false
         }
-        $target = $TargetVersion.TrimStart('v')
-        return ($installed -eq $target)
+        $installed = $Matches[1]
+        return ($installed -ceq ($TargetVersion -creplace '^v', ''))
     } catch {
         return $false
     }
@@ -1032,43 +1033,74 @@ function Invoke-SemanticFirstUseSmoke {
     param([string]$BinaryPath, [string]$SmokeRoot)
     if (-not (Test-InstallSemanticSmokeEnabled)) { return }
 
-    $workspace = Join-Path $SmokeRoot "semantic-first-use-workspace"
-    New-Item -ItemType Directory -Force -Path $workspace | Out-Null
     Write-Info "Running semantic first-use smoke (EE_INSTALL_SEMANTIC_SMOKE=$(Get-InstallSemanticSmokeMode))"
-
-    & $BinaryPath init --workspace $workspace --json 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Complete-SemanticSmokeFailure "Semantic first-use smoke failed during ee init"
-        return
-    }
-
-    & $BinaryPath remember --workspace $workspace --level semantic --kind fact --tags "install-smoke,semantic" --json "Release installer semantic first-use smoke memory for bundled model2vec retrieval." 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Complete-SemanticSmokeFailure "Semantic first-use smoke failed during ee remember"
-        return
-    }
-
-    & $BinaryPath index rebuild --workspace $workspace --json 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Complete-SemanticSmokeFailure "Semantic first-use smoke failed during ee index rebuild"
-        return
-    }
-
-    $statusOutput = @(& $BinaryPath model status --workspace $workspace --json 2>&1)
-    if ($LASTEXITCODE -ne 0) {
-        Complete-SemanticSmokeFailure "Semantic first-use smoke failed during ee model status: $($statusOutput -join ' ')"
-        return
-    }
+    $stage = "workspace setup"
     try {
-        $statusJson = ($statusOutput -join "`n") | ConvertFrom-Json
-        $readiness = $statusJson.data.modelLifecycle.semanticReadiness
-        if ([string] $readiness.state -eq "available" -and [string] $readiness.mode -eq "semantic") {
-            Write-Ok "Semantic first-use smoke: model status is semantic/available"
-            return
+        # Explicit database and index settings override --workspace. Give only
+        # the child a private profile and retain deliberate model inputs.
+        $workspace = Join-Path $SmokeRoot "semantic-first-use-workspace"
+        $info = [Diagnostics.ProcessStartInfo]::new()
+        $info.FileName = (Get-Item -LiteralPath $BinaryPath -ErrorAction Stop).FullName
+        $info.WorkingDirectory = (New-Item -ItemType Directory -Path $workspace -ErrorAction Stop).FullName
+        $info.UseShellExecute = $false
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $info.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $info.EnvironmentVariables.Clear()
+        foreach ($key in @("PATH", "SystemRoot", "WINDIR", "SystemDrive", "ComSpec", "PATHEXT",
+                           "EE_EMBED_DOWNLOAD", "HTTPS_PROXY", "HTTP_PROXY",
+                           "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR")) {
+            $value = [Environment]::GetEnvironmentVariable($key)
+            if ($value) { $info.EnvironmentVariables[$key] = $value }
         }
-        Complete-SemanticSmokeFailure "Semantic first-use smoke did not reach semanticReadiness.state=available mode=semantic"
+        if ($env:EE_EMBED_MODEL_DIR) {
+            # Resolve a relative cache before the child changes directory.
+            $info.EnvironmentVariables["EE_EMBED_MODEL_DIR"] = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:EE_EMBED_MODEL_DIR)
+        }
+        foreach ($key in @("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "XDG_DATA_HOME",
+                           "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR")) {
+            $dir = Join-Path $SmokeRoot $key
+            $info.EnvironmentVariables[$key] = (New-Item -ItemType Directory -Path $dir -ErrorAction Stop).FullName
+        }
+        $info.EnvironmentVariables["HOME"] = $info.EnvironmentVariables["USERPROFILE"]
+        $info.EnvironmentVariables["TMP"] = $info.EnvironmentVariables["TEMP"]
+        $info.EnvironmentVariables["TMPDIR"] = $info.EnvironmentVariables["TEMP"]
+
+        # All arguments are constants. Paths with spaces stay out of the
+        # command line, including on Windows PowerShell 5.1.
+        foreach ($command in @(
+            'init --workspace . --json',
+            'remember --workspace . --level semantic --kind fact --tags "install-smoke,semantic" --json "Release installer semantic first-use smoke memory for bundled model2vec retrieval."',
+            'index rebuild --workspace . --json',
+            'model status --workspace . --json'
+        )) {
+            $stage = "ee " + ($command -split ' --', 2)[0]
+            $info.Arguments = $command
+            $child = [Diagnostics.Process]::Start($info)
+            try {
+                # Drain both pipes concurrently. Diagnostics never enter JSON.
+                $drain = $child.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+                $body = $child.StandardOutput.ReadToEnd()
+                $child.WaitForExit()
+                $null = $drain.GetAwaiter().GetResult()
+                if ($child.ExitCode -ne 0) { throw "exit $($child.ExitCode)" }
+            } finally {
+                $child.Dispose()
+            }
+        }
+        $stage = "ee model status JSON validation"
+        $statusJson = $body | ConvertFrom-Json -ErrorAction Stop
+        $readiness = $statusJson.data.modelLifecycle.semanticReadiness
+        $ready = $statusJson.schema -ceq "ee.response.v2" -and $statusJson.success -is [bool] -and
+            $statusJson.success -and $readiness.state -ceq "available" -and $readiness.mode -ceq "semantic"
     } catch {
-        Complete-SemanticSmokeFailure "Semantic first-use smoke model status was not parseable JSON: $_"
+        Complete-SemanticSmokeFailure "Semantic first-use smoke failed during $stage"
+        return
+    }
+    if ($ready) {
+        Write-Ok "Semantic first-use smoke: model status is semantic/available"
+    } else {
+        Complete-SemanticSmokeFailure "Semantic first-use smoke did not reach semanticReadiness.state=available mode=semantic"
     }
 }
 
@@ -1309,32 +1341,45 @@ function Main {
         $null
     }
 
-    # Preflight.
-    Write-Info "Running preflight checks"
-    Test-DiskSpace -Path $InstallDir -MinMb 20
-    Test-WritePermission -Dir $InstallDir
-    Test-Network -Url $effectiveUrl
-
     $binaryPath = Join-Path $InstallDir $Script:BinaryName
 
     # Already-installed short-circuit. Acquisition and locking stay skipped,
     # but idempotent shell integration and explicit verification still run.
-    if (-not $FromSource -and -not $Force -and -not $RequireProvenance -and -not $Script:RequireHistoricalKeyless -and $Version -and (Test-InstalledVersion -BinaryPath $binaryPath -TargetVersion $Version)) {
+    $reuse = -not $FromSource -and -not $Force -and -not $RequireProvenance -and
+        -not $Script:RequireHistoricalKeyless -and $Version -and
+        (Test-InstalledVersion -BinaryPath $binaryPath -TargetVersion $Version)
+    if ($reuse) {
         Write-Ok "$Script:ProjectName $Version is already installed at $binaryPath"
         Write-Info "Use -Force to reinstall"
         Update-UserPath -Dir $InstallDir
         Install-Completions -BinaryPath $binaryPath
         if ($Verify) { Invoke-SelfTest -BinaryPath $binaryPath }
-        return
+        if (-not (Test-InstallSemanticSmokeEnabled)) { return }
     }
 
     # Lock.
-    Lock-Acquire
+    if (-not $reuse) {
+        Write-Info "Running preflight checks"
+        Test-DiskSpace -Path $InstallDir -MinMb 20
+        Test-WritePermission -Dir $InstallDir
+        Test-Network -Url $effectiveUrl
+        Lock-Acquire
+    }
     try {
-        $tempDir = Join-Path $env:TEMP "ee-install-$([guid]::NewGuid().ToString('N'))"
-        New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+        try {
+            $tempDir = Join-Path $env:TEMP "ee-install-$([guid]::NewGuid().ToString('N'))"
+            New-Item -ItemType Directory -Path $tempDir -ErrorAction Stop | Out-Null
+        } catch {
+            if (-not $reuse) { throw }
+            Complete-SemanticSmokeFailure "Semantic first-use smoke could not create a temporary directory"
+            return
+        }
 
         try {
+            if ($reuse) {
+                Invoke-SemanticFirstUseSmoke -BinaryPath $binaryPath -SmokeRoot $tempDir
+                return
+            }
             if ($FromSource) {
                 Invoke-FromSource -DestDir $InstallDir -BinaryName $Script:BinaryName -VersionTag $Version
             } else {
@@ -1392,11 +1437,11 @@ function Main {
             Show-Summary -BinaryPath $binaryPath -VersionTag $Version -Target $target
         }
         finally {
-            Remove-Item -Recurse -Force $tempDir -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
     finally {
-        Lock-Release
+        if (-not $reuse) { Lock-Release }
     }
 }
 

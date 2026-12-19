@@ -1008,14 +1008,6 @@ check_network() {
   fi
 }
 
-preflight_checks() {
-  info "Running preflight checks"
-  check_disk_space
-  check_write_permissions
-  check_existing_install
-  check_network
-}
-
 # ───────────────────────────────────────────────────────────────────────────
 # Already-installed detection
 # ───────────────────────────────────────────────────────────────────────────
@@ -1024,22 +1016,12 @@ check_installed_version() {
   local target="$1"
   [ -x "$DEST/$BINARY" ] || return 1
   local version_output=""
-  local installed
   if ! version_output=$("$DEST/$BINARY" --version 2>/dev/null); then
     return 1
   fi
-  # BSD sed (macOS) treats `\+` as literal `+`, not the GNU "one or more"
-  # quantifier — so the prior regex silently failed to match on macOS,
-  # making check_installed_version always return 1 (broken short-circuit,
-  # benign re-install). Use portable POSIX BRE: `[[:space:]][[:space:]]*`.
-  installed=$(printf '%s\n' "$version_output" | head -1 \
-    | sed -n -e 's/.*ee[[:space:]][[:space:]]*v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' \
-             -e 's/^[[:space:]]*v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)[[:space:]]*$/\1/p' \
-    | head -1)
-  [ -z "$installed" ] && return 1
-  local clean_target="${target#v}"
-  local clean_installed="${installed#v}"
-  [ "$clean_target" = "$clean_installed" ]
+  # Compare the complete release, including any prerelease or build suffix.
+  local pattern='^[[:space:]]*(ee[[:space:]]+)?v?([0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?)[[:space:]]*$'
+  [[ "$version_output" =~ $pattern ]] && [ "${BASH_REMATCH[2]}" = "${target#v}" ]
 }
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -1490,6 +1472,20 @@ run_semantic_first_use_smoke() {
   local bin="$1"
   semantic_smoke_enabled || return 0
 
+  if [ "$OFFLINE" = "1" ]; then
+    semantic_smoke_fail_or_warn "Semantic first-use smoke requires network access; --offline was requested"
+    return $?
+  fi
+  # Matching-version runs have no download directory. The same exit trap
+  # owns scratch for both paths, and only a fresh install takes the lock.
+  if [ -z "$TMP" ]; then
+    local scratch
+    if ! scratch=$(mktemp -d "${TMPDIR:-/tmp}/ee-install-smoke.XXXXXXXX"); then
+      semantic_smoke_fail_or_warn "Semantic first-use smoke could not create a temporary directory"
+      return $?
+    fi
+    TMP="$scratch"
+  fi
   local smoke_ws archive rerank_url fetch_json status_json search_json compact
   local rerank_score_matches reranked_kind_matches
   local observed_rerank_scores observed_reranked_kinds
@@ -1498,11 +1494,6 @@ run_semantic_first_use_smoke() {
   rerank_url="${EE_INSTALL_RERANK_MODEL_URL:-https://github.com/Dicklesworthstone/eidetic_engine_cli/releases/download/rerank-default-v1/rerank-default-v1.tar.zst}"
   if ! (umask 077 && mkdir -p "$smoke_ws" "$TMP/semantic-first-use"/{home,tmp,data,config,cache,state,run}) 2>/dev/null; then
     semantic_smoke_fail_or_warn "Semantic first-use smoke could not create workspace at $smoke_ws"
-    return $?
-  fi
-
-  if [ "$OFFLINE" = "1" ]; then
-    semantic_smoke_fail_or_warn "Semantic first-use smoke requires network access; --offline was requested"
     return $?
   fi
 
@@ -1520,10 +1511,11 @@ run_semantic_first_use_smoke() {
 
   fetch_json="$TMP/rerank-model-fetch.json"
   # Register the reranker in the temporary store, even when the embedding
-  # model is being read from an explicitly configured shared cache.
+  # model is being read from an explicitly configured shared cache. Only
+  # stdout can supply machine results. Diagnostics may also contain JSON.
   if ! EE_EMBED_MODEL_DIR='' semantic_smoke_ee "$bin" --workspace "$smoke_ws" \
         model fetch rerank-default --from-file "$archive" --json \
-        >"$fetch_json" 2>&1; then
+        >"$fetch_json" 2>/dev/null; then
     semantic_smoke_fail_or_warn "Native-reranker first-use smoke failed during ee model fetch"
     return $?
   fi
@@ -1573,13 +1565,15 @@ EOF_RERANK_SMOKE
     semantic_smoke_fail_or_warn "Native-reranker first-use smoke failed to enable rerank auto mode"
     return $?
   fi
-  if ! status_json=$(semantic_smoke_ee "$bin" model status --workspace "$smoke_ws" --json 2>&1); then
-    semantic_smoke_fail_or_warn "Semantic first-use smoke failed during ee model status: $status_json"
+  if ! status_json=$(semantic_smoke_ee "$bin" model status --workspace "$smoke_ws" --json 2>/dev/null); then
+    semantic_smoke_fail_or_warn "Semantic first-use smoke failed during ee model status"
     return $?
   fi
 
   compact=$(printf '%s' "$status_json" | tr -d '\n')
-  if ! printf '%s' "$compact" | grep -Eq '"semanticReadiness"[[:space:]]*:[[:space:]]*\{[^}]*"state"[[:space:]]*:[[:space:]]*"available"[^}]*"mode"[[:space:]]*:[[:space:]]*"semantic"'; then
+  if ! printf '%s' "$compact" | grep -Eq '"success"[[:space:]]*:[[:space:]]*true' \
+     || ! printf '%s' "$compact" | grep -Eq '"schema"[[:space:]]*:[[:space:]]*"ee.response.v2"' \
+     || ! printf '%s' "$compact" | grep -Eq '"semanticReadiness"[[:space:]]*:[[:space:]]*\{[^}]*"state"[[:space:]]*:[[:space:]]*"available"[^}]*"mode"[[:space:]]*:[[:space:]]*"semantic"'; then
     semantic_smoke_fail_or_warn "Semantic first-use smoke did not reach semanticReadiness.state=available mode=semantic"
     return $?
   fi
@@ -1590,7 +1584,7 @@ EOF_RERANK_SMOKE
         --limit 5 \
         --relevance-floor 0 \
         --explain \
-        --json 2>&1); then
+        --json 2>/dev/null); then
     semantic_smoke_fail_or_warn "Native-reranker first-use smoke failed during ee search"
     return $?
   fi
@@ -1790,25 +1784,7 @@ if [ "$REQUIRE_KEYLESS" = "1" ]; then
   fi
 fi
 
-# Ensure the destination dir exists before write-perm check.
-mkdir -p "$DEST" 2>/dev/null || true
-
-preflight_checks
-
-# A normal no-op install may reuse the existing binary. Strict provenance
-# and historical keyless requests must verify fresh release bytes.
-if [ "$FROM_SOURCE" -eq 0 ] && [ "$FORCE_INSTALL" -eq 0 ] && [ -n "$VERSION" ] \
-   && [ "$REQUIRE_PROVENANCE" = "0" ] && [ "$REQUIRE_KEYLESS" = "0" ] \
-   && check_installed_version "$VERSION"; then
-  ok "$PROJECT_LABEL $VERSION is already installed at $DEST/$BINARY"
-  info "Use --force to reinstall"
-  maybe_add_path
-  maybe_install_completions
-  if [ "$VERIFY" -eq 1 ]; then
-    run_install_self_test || exit 1
-  fi
-  exit 0
-fi
+check_existing_install
 
 # Install the cleanup trap BEFORE acquiring resources. The previous order
 # (acquire lock → mktemp → set trap) had a window where a failure between
@@ -1826,6 +1802,28 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+
+# A normal no-op install may reuse the existing binary. Strict provenance
+# and historical keyless requests must verify fresh release bytes.
+if [ "$FROM_SOURCE" -eq 0 ] && [ "$FORCE_INSTALL" -eq 0 ] && [ -n "$VERSION" ] \
+   && [ "$REQUIRE_PROVENANCE" = "0" ] && [ "$REQUIRE_KEYLESS" = "0" ] \
+   && check_installed_version "$VERSION"; then
+  ok "$PROJECT_LABEL $VERSION is already installed at $DEST/$BINARY"
+  info "Use --force to reinstall"
+  maybe_add_path
+  maybe_install_completions
+  if [ "$VERIFY" -eq 1 ]; then
+    run_install_self_test || exit 1
+  fi
+  run_semantic_first_use_smoke "$DEST/$BINARY"
+  exit 0
+fi
+
+# Only replacement needs a writable destination and space for an archive.
+info "Running preflight checks"
+check_write_permissions
+check_disk_space
+check_network
 
 # Cross-platform locking via mkdir (atomic on every POSIX FS).
 LOCK_DIR="${LOCK_FILE}.d"

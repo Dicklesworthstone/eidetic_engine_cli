@@ -96,6 +96,78 @@ CHILD
 expect_result success "required smoke isolates child storage and propagates a fetch failure" test_smoke_isolation require 1
 expect_result success "optional smoke isolates child storage and warns on fetch failure" test_smoke_isolation warn 0
 
+test_diagnostic_only_fetch() (
+  TMP="$HARNESS_TMP/diagnostic-only"
+  mkdir -p "$TMP" || exit 1
+  ee_curl() { return 0; }
+  semantic_smoke_ee() {
+    case "$2" in
+      init) return 0 ;;
+      --workspace)
+        echo '{"success":false}'
+        echo '{"success":true,"schema":"ee.model_fetch.v2","modelId":"rerank-default-v1","modelPurpose":"reranker","registryEntry":{"status":"available"}}' >&2 ;;
+      *) return 1 ;;
+    esac
+  }
+  local status=0
+  OFFLINE=0 EE_INSTALL_SEMANTIC_SMOKE=require run_semantic_first_use_smoke ee > "$TMP/log" 2>&1 || status=$?
+  cat "$TMP/log"
+  [[ "$status" == 1 ]] && grep -qF 'model fetch did not return an available reranker' "$TMP/log"
+)
+expect_result success "a diagnostic cannot supply the missing model fetch result" test_diagnostic_only_fetch
+
+test_matching_smoke() (
+  local mode="$1" expected="$2" root="$HARNESS_TMP/matching $1" status=0
+  mkdir -p "$root/bin" "$root/home" || exit 1
+  cat > "$root/bin/ee" <<'CHILD'
+#!/usr/bin/env bash
+case "$1" in
+  --version) echo "ee 0.20.1" ;;
+  completion) echo "# completion" ;;
+  *) exit 1 ;;
+esac
+CHILD
+  chmod +x "$root/bin/ee" || exit 1
+  # A user can verify an admin-installed copy without replacing it.
+  chmod a-w "$root/bin" || exit 1
+  env -i PATH="$root/bin:$PATH" HOME="$root/home" TMPDIR="$root" \
+    EE_INSTALLER_AGENT_VERSIONS=0 EE_INSTALL_SEMANTIC_SMOKE="$mode" \
+    "$BASH" "$INSTALL_SH" --version v0.20.1 --dest "$root/bin" --offline --no-gum --no-configure \
+    > "$root/log" 2>&1 || status=$?
+  chmod u+w "$root/bin" || exit 1
+  cat "$root/log"
+  [[ "$status" == "$expected" ]] || exit 1
+  grep -qF "is already installed at $root/bin/ee" "$root/log" || exit 1
+  if [[ "$mode" == 0 ]]; then
+    ! grep -qF 'Semantic first-use smoke' "$root/log"
+  else
+    grep -qF 'Semantic first-use smoke requires network access' "$root/log"
+  fi
+)
+expect_result success "matching version honors a required offline smoke" test_matching_smoke require 1
+expect_result success "matching version warns when the optional smoke is offline" test_matching_smoke warn 0
+expect_result success "matching version skips unrequested smoke" test_matching_smoke 0 0
+
+test_version_identity() (
+  DEST="$HARNESS_TMP/version"
+  BINARY=ee
+  mkdir -p "$DEST" || exit 1
+  cat > "$DEST/$BINARY" <<'CHILD'
+#!/usr/bin/env bash
+printf '%s\n' "$TEST_VERSION"
+CHILD
+  chmod +x "$DEST/$BINARY" || exit 1
+  export TEST_VERSION
+  for TEST_VERSION in 'ee 0.20.1' 'v0.20.1' '0.20.1'; do
+    check_installed_version v0.20.1 || exit 1
+  done
+  for TEST_VERSION in 'ee 0.20.10' 'ee 0.20.1+dev' 'tree 0.20.1' 'ee 0.20.1-beta'; do
+    if check_installed_version v0.20.1; then exit 1; fi
+  done
+  TEST_VERSION='ee 0.20.1-beta' check_installed_version v0.20.1-beta
+)
+expect_result success "reruns require the exact installed version and executable" test_version_identity
+
 echo "=== Release discovery ==="
 OWNER="Dicklesworthstone"
 REPO="eidetic_engine_cli"

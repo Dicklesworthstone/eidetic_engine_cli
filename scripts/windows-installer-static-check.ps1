@@ -344,6 +344,9 @@ if (Test-Path $installPath) {
     $pathRepairIndex = $mainFunctionText.IndexOf('Update-UserPath -Dir $InstallDir', [Math]::Max(0, $shortCircuitStart))
     $completionIndex = $mainFunctionText.IndexOf('Install-Completions -BinaryPath $binaryPath', [Math]::Max(0, $shortCircuitStart))
     $verifyIndex = $mainFunctionText.IndexOf('if ($Verify) { Invoke-SelfTest -BinaryPath $binaryPath }', [Math]::Max(0, $shortCircuitStart))
+    $smokeGate = $mainFunctionText.IndexOf('if (-not (Test-InstallSemanticSmokeEnabled)) { return }', [Math]::Max(0, $verifyIndex))
+    $smokeCall = $mainFunctionText.IndexOf('Invoke-SemanticFirstUseSmoke -BinaryPath $binaryPath', [Math]::Max(0, $shortCircuitEnd))
+    $acquire = $mainFunctionText.IndexOf('if ($FromSource)', [Math]::Max(0, $shortCircuitEnd))
     Assert-True `
         -Assertion "matching_version_short_circuit_repairs_integration_and_verifies" `
         -Condition (
@@ -352,9 +355,30 @@ if (Test-Path $installPath) {
             $pathRepairIndex -gt $shortCircuitStart -and
             $completionIndex -gt $pathRepairIndex -and
             $verifyIndex -gt $completionIndex -and
-            $verifyIndex -lt $shortCircuitEnd
+            $smokeGate -gt $verifyIndex -and
+            $smokeGate -lt $shortCircuitEnd -and
+            $smokeCall -gt $shortCircuitEnd -and
+            $smokeCall -lt $acquire
         ) `
-        -Diagnosis "The matching-version branch must repair user PATH, regenerate completions, and honor -Verify before the installer lock"
+        -Diagnosis "A matching version must repair PATH and completions, honor -Verify and run any requested smoke before acquisition"
+
+    $smokeFunction = $ast.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -eq "Invoke-SemanticFirstUseSmoke"
+    }, $true)
+    $smokeText = if ($null -eq $smokeFunction) { "" } else { $smokeFunction.Extent.Text }
+    Assert-True `
+        -Assertion "semantic_smoke_child_storage_and_json_are_isolated" `
+        -Condition (
+            $smokeText.Contains('.EnvironmentVariables.Clear()') -and
+            $smokeText.Contains('.WorkingDirectory') -and
+            $smokeText.Contains('EE_EMBED_MODEL_DIR') -and
+            $smokeText -notmatch 'EE_DATABASE_PATH|EE_INDEX_DIR|2>&1' -and
+            $smokeText.Contains('.StandardOutput.ReadToEnd()') -and
+            $smokeText.Contains('.StandardError.BaseStream.CopyToAsync')
+        ) `
+        -Diagnosis "The installer smoke must isolate the child from parent storage and keep diagnostics out of JSON"
 
     Assert-True `
         -Assertion "install_ps1_semantic_smoke_warn_require_contract" `
