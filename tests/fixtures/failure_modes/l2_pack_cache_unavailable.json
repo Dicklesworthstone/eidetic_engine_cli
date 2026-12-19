@@ -9,11 +9,14 @@
     "description": "ee pack is configured to use the L2 pack cache, but the cache key or cache directory cannot be read or written. The command assembles a fresh context pack instead of failing.",
     "setup_commands": [
       "ee init --workspace .",
-      "ee remember 'Run cargo fmt before release.' --workspace . --level procedural --kind rule",
-      "printf 'not a directory\\n' > \"$PWD/.ee/l2-cache-root-is-file\"",
-      "export EE_L2_PACK_CACHE_DIR=\"$PWD/.ee/l2-cache-root-is-file\"; export EE_L2_PACK_CACHE_DISABLE=0"
+      "ee remember 'Run cargo fmt before release.' --workspace . --level procedural --kind rule --no-auto-link",
+      "ee index rebuild --workspace .",
+      "unset EE_AGENT_NAME; export EE_L2_PACK_CACHE_DISABLE=0 EE_L2_PACK_CACHE_BYTES=16777216",
+      "PACK_AS_OF=\"$(date -u +%Y-%m-%dT%H:%M:%S.999999999Z)\"",
+      "EE_L2_PACK_CACHE_DIR=\"$(mktemp \"$PWD/.ee/l2-cache-root-is-file.XXXXXX\")\"",
+      "export EE_L2_PACK_CACHE_DIR"
     ],
-    "invocation": "ee pack 'prepare release' --workspace . --json"
+    "invocation": "ee pack 'prepare release' --workspace . --as-of \"$PACK_AS_OF\" --source-mode lexical_only --read-only --json"
   },
   "expected_emission": {
     "code": "l2_pack_cache_unavailable",

@@ -58,7 +58,6 @@ scripts/e2e_overhaul/g8_skyline.sh | tests/e2e_graph_logging_scripts.rs | J1 log
 scripts/e2e_overhaul/g9_load_bearing.sh | tests/e2e_graph_logging_scripts.rs | J1 logging contract only. 30/30 green on the 2026-10-20 dispatch -- the positive control for the whole family -- but still no committed root runs it
 scripts/e2e_overhaul/g10_hits.sh | tests/e2e_graph_logging_scripts.rs | J1 logging contract only. 44 passed / 23 failed on the 2026-10-20 dispatch; 16 are bd-maisx (no hits block in `ee why`) and 7 bd-ol177 (hub/authority do not differentiate)
 scripts/e2e_overhaul/host_calibration.sh | tests/contracts/host_calibration_freshness_contract.rs | the test asserts the script's text carries EE_TEST_LOG_PATH and its event fields; despite its name it never runs the script, so neither the calibration nor the no-destructive-cleanup claim is executed
-scripts/e2e_overhaul/pack_cache_l2.sh | tests/l2_pack_cache_perf_gate.rs | runtime-contract text asserted; the L2 cache perf gate is never measured
 scripts/e2e_overhaul/peer_discovery_policy.sh | tests/contracts/auto_enroll_verify_gate_coverage.rs | listed as pending wiring; the discovery policy is never evaluated
 scripts/e2e_overhaul/qos_lanes.sh | tests/contracts/qos_lanes_e2e_contract.rs | each assertion is a `not found in {DRIVER_PATH}` text check; no lane is ever driven
 scripts/e2e_overhaul/zstd_pack_dictionary.sh | tests/l2_pack_cache_perf_gate.rs | dictionary-contract text asserted; no pack is ever compressed with the dictionary

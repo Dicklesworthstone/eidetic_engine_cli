@@ -9,13 +9,20 @@
     "description": "ee pack finds an L2 cache entry for the canonical pack key, but the entry payload is malformed, has the wrong schema, mismatches the key, or fails body-hash validation. The corrupt entry is ignored and fresh pack assembly proceeds.",
     "setup_commands": [
       "ee init --workspace .",
-      "ee remember 'Run cargo fmt before release.' --workspace . --level procedural --kind rule",
-      "export EE_L2_PACK_CACHE_DIR=\"$PWD/.ee/test-l2-corrupt-cache\"; export EE_L2_PACK_CACHE_DISABLE=0",
-      "ee pack 'prepare release' --workspace . --json >/dev/null",
-      "CACHE_ENTRY=\"$(find \"$EE_L2_PACK_CACHE_DIR\" -type f -name '*.json' 2>/dev/null | LC_ALL=C sort | sed -n '1p')\"; test -n \"$CACHE_ENTRY\"",
-      "printf '{\"schema\":\"wrong\"}' > \"$CACHE_ENTRY\""
+      "ee remember 'Run cargo fmt before release.' --workspace . --level procedural --kind rule --no-auto-link",
+      "ee index rebuild --workspace .",
+      "unset EE_AGENT_NAME; export EE_L2_PACK_CACHE_DISABLE=0 EE_L2_PACK_CACHE_BYTES=16777216",
+      "PACK_AS_OF=\"$(date -u +%Y-%m-%dT%H:%M:%S.999999999Z)\"",
+      "CACHE_ROOT=\"$(mktemp -d \"$PWD/.ee/test-l2.XXXXXX\")\"",
+      "export EE_L2_PACK_CACHE_DIR=\"$CACHE_ROOT/seed\"",
+      "ee pack 'prepare release' --workspace . --as-of \"$PACK_AS_OF\" --source-mode lexical_only --json >/dev/null",
+      "CACHE_ENTRY=\"$(find \"$EE_L2_PACK_CACHE_DIR\" -type f -name '*.json')\"; test -f \"$CACHE_ENTRY\"",
+      "CORRUPT_PATH=\"$CACHE_ROOT/corrupt/${CACHE_ENTRY#\"$EE_L2_PACK_CACHE_DIR/\"}\"",
+      "mkdir -p \"$(dirname \"$CORRUPT_PATH\")\"",
+      "printf '{\"schema\":\"wrong\"}' > \"$CORRUPT_PATH\"",
+      "export EE_L2_PACK_CACHE_DIR=\"$CACHE_ROOT/corrupt\""
     ],
-    "invocation": "ee pack 'prepare release' --workspace . --json"
+    "invocation": "ee pack 'prepare release' --workspace . --as-of \"$PACK_AS_OF\" --source-mode lexical_only --read-only --json"
   },
   "expected_emission": {
     "code": "l2_pack_cache_corruption",

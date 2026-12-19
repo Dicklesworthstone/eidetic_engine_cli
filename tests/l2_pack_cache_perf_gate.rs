@@ -53,9 +53,11 @@ fn canonical_pack_failure_fixture_setup(source: &str, label: &str) -> TestResult
         .get("invocation")
         .and_then(Value::as_str)
         .ok_or_else(|| format!("{label} trigger must declare invocation"))?;
-    if !invocation.starts_with("ee pack ") || invocation.contains("ee context ") {
+    if invocation
+        != "ee pack 'prepare release' --workspace . --as-of \"$PACK_AS_OF\" --source-mode lexical_only --read-only --json"
+    {
         return Err(format!(
-            "{label} must invoke canonical ee pack, got `{invocation}`"
+            "{label} must read the pinned lexical pack, got {invocation:?}"
         ));
     }
 
@@ -158,32 +160,104 @@ fn arena_workspace_reuse_context_benchmark_is_registered() -> TestResult {
     Ok(())
 }
 
+// L2 needs Unix file identity. Other platforms deliberately bypass replay.
+#[cfg(unix)]
 #[test]
 fn l2_pack_cache_e2e_harness_covers_runtime_contract() -> TestResult {
-    for expected in [
-        "pack_cache_l2",
-        "EE_L2_PACK_CACHE_DIR",
-        "EE_L2_PACK_CACHE_BYTES",
-        "SEED_JSON_PATH",
-        "ee_workspace pack \"$QUERY\"",
-        "\"$EE_BINARY\" pack \"$QUERY\"",
-        "for index in 1 2 3",
-        "cmp -s \"$SEED_JSON_PATH\" \"$HIT_PATH\"",
-        "l2_pack_cache_corruption",
-        "l2_pack_cache_unavailable",
-        "ALIAS_CACHE_ROOT",
-        "deprecated_alias",
-        "pack_cache_l2_context_alias_pack_hash_parity",
-        "pack_cache_l2_context_alias_writes_no_cache_file",
-        "pack_cache_l2_summary",
-    ] {
-        if !E2E_SCRIPT.contains(expected) {
-            return Err(format!(
-                "scripts/e2e_overhaul/pack_cache_l2.sh missing `{expected}`"
-            ));
-        }
+    use std::{collections::BTreeSet, fs, process::Command};
+
+    let root = tempfile::Builder::new()
+        .prefix("ee-pack-l2-")
+        .tempdir()
+        .map_err(|error| error.to_string())?
+        .keep()
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let log = root.join("events.jsonl");
+    let witness = root.join("binary");
+    let caller = root.join("caller");
+    let binary = env!("CARGO_BIN_EXE_ee");
+    let output = Command::new("bash")
+        .arg("scripts/e2e_overhaul/pack_cache_l2.sh")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env_clear()
+        .envs(crate::isolated_ee::driver_environment())
+        .env("HOME", &root)
+        .env("USERPROFILE", &root)
+        .env("TMPDIR", &root)
+        .env("EE_AGENT_BUILD_ROOT", root.join("unused"))
+        .env("EE_E2E_TMPDIR", &root)
+        .env("EE_E2E_KEEP_WORKSPACE", "1")
+        .env("EE_E2E_INIT_TIMEOUT_SECONDS", "180")
+        .env("EE_EMBED_DOWNLOAD", "off")
+        .env("EE_BINARY", binary)
+        .env("EE_BINARY_WITNESS", &witness)
+        .env("EE_TEST_LOG_PATH", &log)
+        .env("EE_AGENT_NAME", "unrelated-agent")
+        .env("EE_DATABASE_PATH", caller.join("db"))
+        .env("EE_L2_PACK_CACHE_DIR", caller.join("cache"))
+        .env("EE_L2_PACK_CACHE_DISABLE", "invalid")
+        .env("EE_L2_PACK_CACHE_BYTES", "invalid")
+        .output()
+        .map_err(|error| format!("launch L2 scenario: {error}"))?;
+    if !output.status.success() || caller.try_exists().map_err(|error| error.to_string())? {
+        return Err(format!(
+            "L2 scenario failed or touched caller state in {} ({}): {}",
+            root.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    if fs::read_to_string(&witness).map_err(|error| error.to_string())? != binary {
+        return Err("L2 scenario resolved a different binary".to_owned());
     }
 
+    // An early exit 0 or an unrelated corpus assertion cannot prove a hit.
+    let mut required = BTreeSet::from([
+        "pack_cache_l2_isolated_root",
+        "pack_cache_l2_seed_private_recall",
+        "pack_cache_l2_seed_writes_cache_file",
+        "pack_cache_l2_hit_1_private_entry",
+        "pack_cache_l2_hit_2_private_entry",
+        "pack_cache_l2_hit_3_private_entry",
+        "pack_cache_l2_hit_1_matches_seed",
+        "pack_cache_l2_hit_2_matches_seed",
+        "pack_cache_l2_hit_3_matches_seed",
+        "pack_cache_l2_corruption_degraded_code",
+        "pack_cache_l2_corruption_private_recall",
+        "pack_cache_l2_unavailable_degraded_code",
+        "pack_cache_l2_unavailable_private_recall",
+        "pack_cache_l2_context_alias_degraded_code",
+        "pack_cache_l2_context_alias_pack_hash_parity",
+        "pack_cache_l2_context_alias_writes_no_cache_file",
+    ]);
+    let events = fs::read_to_string(&log).map_err(|error| error.to_string())?;
+    for line in events.lines() {
+        let event: Value = serde_json::from_str(line).map_err(|error| error.to_string())?;
+        if event["schema"] != "ee.test_event.v1" || event["test_id"] != "pack_cache_l2" {
+            continue;
+        }
+        match event["kind"].as_str() {
+            Some("assert_ok") => {
+                if let Some(label) = event["fields"]["label"].as_str() {
+                    required.remove(label);
+                }
+            }
+            Some("assert_fail" | "assert_skip") => return Err(format!("L2 scenario: {event}")),
+            _ => {}
+        }
+    }
+    if !required.is_empty() {
+        return Err(format!(
+            "missing assertions in {}: {required:?}",
+            log.display()
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn l2_pack_cache_reserves_context_for_alias_parity() -> TestResult {
     let context_invocations = E2E_SCRIPT
         .lines()
         .filter(|line| {
@@ -275,21 +349,25 @@ fn l2_corruption_fixture_targets_a_seeded_canonical_entry() -> TestResult {
         "l2_pack_cache_corruption fixture",
     )?;
     for expected in [
-        "ee pack 'prepare release'",
+        "ee pack 'prepare release' --workspace . --as-of \"$PACK_AS_OF\" --source-mode lexical_only --json",
         "CACHE_ENTRY=\"$(find \"$EE_L2_PACK_CACHE_DIR\"",
-        "test -n \"$CACHE_ENTRY\"",
-        "> \"$CACHE_ENTRY\"",
+        "test -f \"$CACHE_ENTRY\"",
+        "${CACHE_ENTRY#\"$EE_L2_PACK_CACHE_DIR/\"}",
+        "> \"$CORRUPT_PATH\"",
+        "EE_L2_PACK_CACHE_DIR=\"$CACHE_ROOT/corrupt\"",
     ] {
         if !setup.contains(expected) {
             return Err(format!(
-                "l2 corruption fixture setup must discover and overwrite the seeded canonical entry; missing `{expected}`"
+                "l2 corruption fixture must preserve the seed and reuse its key, missing {expected:?}"
             ));
         }
     }
-    if setup.contains("bad.json") || setup.contains("<workspace>") {
+    if setup.contains("bad.json")
+        || setup.contains("<workspace>")
+        || setup.contains("> \"$CACHE_ENTRY\"")
+    {
         return Err(
-            "l2 corruption fixture must not write an arbitrary cache filename or placeholder path"
-                .to_owned(),
+            "l2 corruption fixture must write only to the private copy of the key".to_owned(),
         );
     }
 

@@ -19,6 +19,9 @@ START_SECONDS="$(python3 -c 'import time; print(time.monotonic())')"
 # Agent-scoped retrieval deliberately bypasses shared response caching.
 unset EE_AGENT_NAME
 epic_setup "pack_cache_l2"
+# epic_setup relaxes errexit. Stop on failed prerequisites and direct CLI
+# calls. Let ee_workspace finish logging command_end before propagating errors.
+set -e
 
 e2e_log_assert_eq "$EE_L2_PACK_CACHE_DIR" "$EPIC_WORKSPACE/.xdg/cache/ee/pack-l2" \
     "pack_cache_l2_isolated_root"
@@ -27,19 +30,21 @@ export EE_L2_PACK_CACHE_DISABLE=0
 
 seed_corpus
 
+ARTIFACT_DIR="$EPIC_WORKSPACE/pack-cache-l2-artifacts"
+mkdir -p "$ARTIFACT_DIR" "$EE_L2_PACK_CACHE_DIR"
 ee_workspace remember \
     --level procedural \
     --kind rule \
     --no-auto-link \
     "L2 pack cache e2e memory: identical pack requests should reuse cached JSON responses." \
-    --json >/dev/null
+    --json >"$ARTIFACT_DIR/rule.json" || exit $?
 ee_workspace remember \
     --level semantic \
     --kind note \
     --no-auto-link \
     "L2 pack cache e2e memory: corruption and unavailable cache roots must degrade without failing pack." \
-    --json >/dev/null
-ee_workspace index rebuild --json >/dev/null
+    --json >"$ARTIFACT_DIR/note.json" || exit $?
+ee_workspace index rebuild --json >/dev/null || exit $?
 
 QUERY="L2 pack cache e2e identical pack cache replay"
 # Live validity and runtime embedding state both require fresh assembly.
@@ -49,8 +54,6 @@ from datetime import datetime, timedelta, timezone
 next_minute = datetime.now(timezone.utc) + timedelta(minutes=1)
 print(next_minute.replace(second=0, microsecond=0).isoformat())')"
 PACK_ARGS=(--as-of "$AS_OF" --source-mode lexical_only --max-tokens 1200 --json)
-ARTIFACT_DIR="$EPIC_WORKSPACE/pack-cache-l2-artifacts"
-mkdir -p "$ARTIFACT_DIR" "$EE_L2_PACK_CACHE_DIR"
 
 cache_file_count() {
     local cache_root="${1:-$EE_L2_PACK_CACHE_DIR}"
@@ -64,16 +67,29 @@ assert_degraded_code() {
     found="$(jq --arg code "$code" '
         [.degraded[]?.code, .data.degraded[]?.code] | index($code) != null
     ' <<<"$json")"
-    e2e_log_assert_eq "$found" true "$label" || true
+    e2e_log_assert_eq "$found" true "$label"
+}
+
+# The shared corpus can produce plausible results even if our writes failed.
+assert_private_recall() {
+    local response="$1" label="$2" recalled
+    recalled="$(jq -s '
+        .[0:2] as $writes | [.[2].data.pack.items[].memoryId] as $ids |
+        length == 3 and ($writes | map(.data.memoryId) | unique | length == 2)
+        and all($writes[]; .success and .data.persisted and
+            (.data.memoryId | type == "string" and length > 0) and
+            (.data.memoryId as $id | $ids | index($id) != null))
+    ' "$ARTIFACT_DIR/rule.json" "$ARTIFACT_DIR/note.json" "$response")"
+    e2e_log_assert_eq "$recalled" true "$label"
 }
 
 e2e_log_assert_num "$(cache_file_count)" -eq 0 "pack_cache_l2_initially_empty"
-ee_workspace pack "$QUERY" "${PACK_ARGS[@]}" >"$ARTIFACT_DIR/fresh_seed.json"
+ee_workspace pack "$QUERY" "${PACK_ARGS[@]}" >"$ARTIFACT_DIR/fresh_seed.json" || exit $?
 SEED_JSON="$(cat "$ARTIFACT_DIR/fresh_seed.json")"
 assert_jq "$SEED_JSON" '.success' "true" "pack_cache_l2_seed_pack_success"
 assert_jq_nonempty "$SEED_JSON" '.schema // empty' "pack_cache_l2_seed_schema"
 assert_jq_nonempty "$SEED_JSON" '.data.pack.hash // empty' "pack_cache_l2_seed_pack_hash"
-assert_jq_nonempty "$SEED_JSON" '.data.pack.items[0].memoryId' "pack_cache_l2_seed_item"
+assert_private_recall "$ARTIFACT_DIR/fresh_seed.json" "pack_cache_l2_seed_private_recall"
 assert_jq_nonempty "$SEED_JSON" '.data.ledgerPackId' "pack_cache_l2_seed_persisted"
 # Only the writer gets a ledger ID. Compare the rest of the entire envelope.
 SEED_JSON_PATH="$ARTIFACT_DIR/expected_replay.json"
@@ -116,11 +132,11 @@ for index in 1 2 3; do
     e2e_log_assert_eq "$hit" true "pack_cache_l2_hit_${index}_private_entry"
     matches=false
     if cmp -s "$SEED_JSON_PATH" "$HIT_PATH"; then matches=true; fi
-    e2e_log_assert_eq "$matches" true "pack_cache_l2_hit_${index}_matches_seed" || true
+    e2e_log_assert_eq "$matches" true "pack_cache_l2_hit_${index}_matches_seed"
     if [ "$index" -gt 1 ]; then
         identical=false
         if cmp -s "$ARTIFACT_DIR/l2_hit_1.json" "$ARTIFACT_DIR/l2_hit_${index}.json"; then identical=true; fi
-        e2e_log_assert_eq "$identical" true "pack_cache_l2_hit_${index}_byte_identical" || true
+        e2e_log_assert_eq "$identical" true "pack_cache_l2_hit_${index}_byte_identical"
     fi
 done
 
@@ -139,6 +155,7 @@ EE_L2_PACK_CACHE_DIR="$CORRUPT_ROOT" \
 CORRUPTION_JSON="$(cat "$ARTIFACT_DIR/corrupt.json")"
 assert_jq "$CORRUPTION_JSON" '.success' "true" "pack_cache_l2_corruption_pack_success"
 assert_degraded_code "$CORRUPTION_JSON" "l2_pack_cache_corruption" "pack_cache_l2_corruption_degraded_code"
+assert_private_recall "$ARTIFACT_DIR/corrupt.json" "pack_cache_l2_corruption_private_recall"
 
 UNAVAILABLE_ROOT_FILE="$EPIC_WORKSPACE/l2-cache-root-is-file"
 printf 'not a directory\n' >"$UNAVAILABLE_ROOT_FILE"
@@ -148,6 +165,7 @@ EE_L2_PACK_CACHE_DIR="$UNAVAILABLE_ROOT_FILE" \
 UNAVAILABLE_JSON="$(cat "$ARTIFACT_DIR/unavailable.json")"
 assert_jq "$UNAVAILABLE_JSON" '.success' "true" "pack_cache_l2_unavailable_pack_success"
 assert_degraded_code "$UNAVAILABLE_JSON" "l2_pack_cache_unavailable" "pack_cache_l2_unavailable_degraded_code"
+assert_private_recall "$ARTIFACT_DIR/unavailable.json" "pack_cache_l2_unavailable_private_recall"
 
 ALIAS_CACHE_ROOT="$EPIC_WORKSPACE/context-alias-cache"
 ALIAS_JSON_PATH="$ARTIFACT_DIR/context_alias.json"
