@@ -53,9 +53,9 @@ AS_OF="$(python3 -c '
 from datetime import datetime, timedelta, timezone
 next_minute = datetime.now(timezone.utc) + timedelta(minutes=1)
 print(next_minute.replace(second=0, microsecond=0).isoformat())')"
-# An adaptive pool can change between the writer and readers on a busy host.
+# Stay within the smallest operating profile's candidate cap.
 PACK_ARGS=(--as-of "$AS_OF" --source-mode lexical_only --max-tokens 1200
-    --candidate-pool 32 --resource-profile swarm_heavy --json)
+    --candidate-pool 24 --resource-profile swarm_heavy --json)
 
 cache_file_count() {
     local cache_root="${1:-$EE_L2_PACK_CACHE_DIR}"
@@ -89,7 +89,7 @@ e2e_log_assert_num "$(cache_file_count)" -eq 0 "pack_cache_l2_initially_empty"
 ee_workspace pack "$QUERY" "${PACK_ARGS[@]}" >"$ARTIFACT_DIR/fresh_seed.json" || exit $?
 SEED_JSON="$(cat "$ARTIFACT_DIR/fresh_seed.json")"
 assert_jq "$SEED_JSON" '.success' "true" "pack_cache_l2_seed_pack_success"
-assert_jq "$SEED_JSON" '.data.request.candidatePool' 32 "pack_cache_l2_seed_pool"
+assert_jq "$SEED_JSON" '.data.request.candidatePool' 24 "pack_cache_l2_seed_pool"
 assert_jq_nonempty "$SEED_JSON" '.schema // empty' "pack_cache_l2_seed_schema"
 assert_jq_nonempty "$SEED_JSON" '.data.pack.hash // empty' "pack_cache_l2_seed_pack_hash"
 assert_private_recall "$ARTIFACT_DIR/fresh_seed.json" "pack_cache_l2_seed_private_recall"
@@ -124,7 +124,7 @@ e2e_log_assert_num "$HIT_FAILURES" -eq 0 "pack_cache_l2_parallel_hit_processes_e
 for index in 1 2 3; do
     HIT_JSON="$(cat "$ARTIFACT_DIR/l2_hit_${index}.json")"
     assert_jq "$HIT_JSON" '.success' "true" "pack_cache_l2_hit_${index}_pack_success"
-    assert_jq "$HIT_JSON" '.data.request.candidatePool' 32 "pack_cache_l2_hit_${index}_pool"
+    assert_jq "$HIT_JSON" '.data.request.candidatePool' 24 "pack_cache_l2_hit_${index}_pool"
     HIT_PATH="$ARTIFACT_DIR/l2_hit_${index}.canonical.json"
     jq -cS . "$ARTIFACT_DIR/l2_hit_${index}.json" >"$HIT_PATH"
     # Identical content alone can come from a fresh assembly. Require a

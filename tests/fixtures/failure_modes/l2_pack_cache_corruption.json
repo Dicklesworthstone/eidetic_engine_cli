@@ -15,14 +15,14 @@
       "PACK_AS_OF=\"$(date -u +%Y-%m-%dT%H:%M:%S.999999999Z)\"",
       "CACHE_ROOT=\"$(mktemp -d \"$PWD/.ee/test-l2.XXXXXX\")\"",
       "export EE_L2_PACK_CACHE_DIR=\"$CACHE_ROOT/seed\"",
-      "ee pack 'prepare release' --workspace . --as-of \"$PACK_AS_OF\" --source-mode lexical_only --candidate-pool 32 --json >/dev/null",
+      "ee pack 'prepare release' --workspace . --as-of \"$PACK_AS_OF\" --source-mode lexical_only --candidate-pool 24 --json >/dev/null",
       "CACHE_ENTRY=\"$(find \"$EE_L2_PACK_CACHE_DIR\" -type f -name '*.json')\"; test -f \"$CACHE_ENTRY\"",
       "CORRUPT_PATH=\"$CACHE_ROOT/corrupt/${CACHE_ENTRY#\"$EE_L2_PACK_CACHE_DIR/\"}\"",
       "mkdir -p \"$(dirname \"$CORRUPT_PATH\")\"",
       "printf '{\"schema\":\"wrong\"}' > \"$CORRUPT_PATH\"",
       "export EE_L2_PACK_CACHE_DIR=\"$CACHE_ROOT/corrupt\""
     ],
-    "invocation": "ee pack 'prepare release' --workspace . --as-of \"$PACK_AS_OF\" --source-mode lexical_only --candidate-pool 32 --read-only --json"
+    "invocation": "ee pack 'prepare release' --workspace . --as-of \"$PACK_AS_OF\" --source-mode lexical_only --candidate-pool 24 --read-only --json"
   },
   "expected_emission": {
     "code": "l2_pack_cache_corruption",

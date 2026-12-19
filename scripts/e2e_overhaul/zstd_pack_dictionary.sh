@@ -146,7 +146,7 @@ assert_jq "$INDEX_JSON" '.success // false' "true" "zstd_pack_dictionary_index_r
 # Pin validity after all writes. Only lexical, read-only requests may hit L2.
 AS_OF="$(date -u +%Y-%m-%dT%H:%M:%S.999999999Z)"
 PACK_ARGS=(--workspace "$EPIC_WORKSPACE" --as-of "$AS_OF" --source-mode lexical_only
-    --max-tokens 1600 --candidate-pool 32 --resource-profile swarm_heavy)
+    --max-tokens 1600 --candidate-pool 24 --resource-profile swarm_heavy)
 FRESH_JSON_PATH="$ARTIFACT_DIR/fresh.json"
 EE_L2_PACK_CACHE_DIR="$SEED_CACHE_ROOT" \
     "$EE_BINARY" pack "$QUERY" "${PACK_ARGS[@]}" \

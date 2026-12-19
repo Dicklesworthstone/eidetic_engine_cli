@@ -54,7 +54,7 @@ fn canonical_pack_failure_fixture_setup(source: &str, label: &str) -> TestResult
         .and_then(Value::as_str)
         .ok_or_else(|| format!("{label} trigger must declare invocation"))?;
     if invocation
-        != "ee pack 'prepare release' --workspace . --as-of \"$PACK_AS_OF\" --source-mode lexical_only --candidate-pool 32 --read-only --json"
+        != "ee pack 'prepare release' --workspace . --as-of \"$PACK_AS_OF\" --source-mode lexical_only --candidate-pool 24 --read-only --json"
     {
         return Err(format!(
             "{label} must read the pinned lexical pack, got {invocation:?}"
@@ -219,7 +219,21 @@ fn run_l2_scenario(test_id: &str, required: &[&str]) -> TestResult {
     let witness = root.join("binary");
     let caller = root.join("caller");
     let binary = env!("CARGO_BIN_EXE_ee");
-    let output = Command::new("bash")
+    // Available memory can cross a profile threshold between processes. The
+    // operating profile is part of the L2 key, even with a fixed pool. One
+    // allowed CPU selects Constrained on Linux without modifying the parent.
+    // A workspace profile in config.toml would disable replay altogether.
+    let output = Command::new("python3")
+        .args([
+            "-BI",
+            "-c",
+            r#"
+import os, sys
+if sys.platform == "linux":
+    os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+os.execvp("bash", ["bash", sys.argv[1]])
+"#,
+        ])
         .arg(script)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .env_clear()
@@ -434,7 +448,7 @@ fn l2_corruption_fixture_targets_a_seeded_canonical_entry() -> TestResult {
         "l2_pack_cache_corruption fixture",
     )?;
     for expected in [
-        "ee pack 'prepare release' --workspace . --as-of \"$PACK_AS_OF\" --source-mode lexical_only --candidate-pool 32 --json",
+        "ee pack 'prepare release' --workspace . --as-of \"$PACK_AS_OF\" --source-mode lexical_only --candidate-pool 24 --json",
         "CACHE_ENTRY=\"$(find \"$EE_L2_PACK_CACHE_DIR\"",
         "test -f \"$CACHE_ENTRY\"",
         "${CACHE_ENTRY#\"$EE_L2_PACK_CACHE_DIR/\"}",
