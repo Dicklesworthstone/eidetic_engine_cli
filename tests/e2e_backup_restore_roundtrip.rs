@@ -4679,11 +4679,9 @@ fn backup_restore_preserves_query_miss_ledger_and_does_not_invent_it() -> TestRe
         &ws,
         "--json",
     ])?;
-    // An ask that no memory supports abstains, and an abstention is recorded
-    // in the ledger (record_ask_query_miss_best_effort). A search only records
-    // a miss when it retrieved candidates that all fell below the floor, which
-    // depends on scoring; the abstention does not. The ask's own exit status is
-    // not asserted: the guard below is what says whether a miss was recorded.
+    // An unsupported ask records an abstention independently of search
+    // scoring. The row below is the witness regardless of the command's exit
+    // status. The separate search case also checks the restored consumer.
     run_ee_output(&[
         "ask",
         "Which zebra orbits the quantum marmalade moon?",
@@ -4727,6 +4725,63 @@ fn backup_restore_preserves_query_miss_ledger_and_does_not_invent_it() -> TestRe
         query_miss_rows(&quiet.restored_db()?, "quiet restored")?.is_empty(),
         "restore invented query-miss rows the backup did not carry",
     )
+}
+
+/// Comparing rows without workspace IDs cannot detect a restore that leaves
+/// demand attached to the source workspace. Exercise the consumer on both sides.
+#[cfg(feature = "lexical-bm25")]
+#[test]
+fn backup_restore_keeps_empty_search_demand_visible_to_learn_gaps() -> TestResult {
+    let world = KindRoundTrip::new("ee-miss-recovery-")?;
+    let ws = world.ws();
+    run_ee(&[
+        "remember",
+        "Review the release checklist before tagging.",
+        "--level",
+        "semantic",
+        "--kind",
+        "fact",
+        "--workspace",
+        &ws,
+        "--json",
+    ])?;
+    run_ee(&["index", "rebuild", "--workspace", &ws, "--json"])?;
+    let query = "missingnarwhalrecord";
+    for _ in 0..3 {
+        let search = run_ee(&[
+            "search",
+            query,
+            "--source-mode",
+            "lexical_only",
+            "--no-global",
+            "--relevance-floor",
+            "0.99",
+            "--workspace",
+            &ws,
+            "--json",
+        ])?;
+        if json_str(&search, "/data/queryAssist/weakResultReason", "search")? != "empty_results"
+            || json_u64(&search, "/data/queryAssist/candidateCount", "search")? != 0
+        {
+            return Err(format!("expected an empty lexical search, got {search}"));
+        }
+    }
+    let expected_hash = ee::obs::audit_events::query_hash(query);
+    let check_gap = |workspace: &str| {
+        let report = run_ee(&["learn", "gaps", "--workspace", workspace, "--json"])?;
+        ensure(
+            json_u64(&report, "/scannedMissCount", "learn gaps")? == 3
+                && json_u64(&report, "/clusterCount", "learn gaps")? == 1
+                && json_u64(&report, "/gaps/0/missCount", "learn gaps")? == 3
+                && json_str(&report, "/gaps/0/queryHash", "learn gaps")? == expected_hash
+                && report.pointer("/gaps/0/reasons") == Some(&serde_json::json!(["empty_results"]))
+                && !report.to_string().contains(query),
+            format!("expected one hash-only gap in {workspace}, got {report}"),
+        )
+    };
+    check_gap(&ws)?;
+    world.backup_minimal_and_restore()?;
+    check_gap(&world.side_path.to_string_lossy())
 }
 
 /// What anchor extraction produced for a memory, as a sorted set.
