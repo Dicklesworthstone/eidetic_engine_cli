@@ -7,7 +7,9 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 import math
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import threading
@@ -70,15 +72,64 @@ def write_json(path, value):
         out.write("\n")
 
 
+def capture_path(path):
+    # Check each component before mkdir or resolve can follow a stale link
+    # into another tree. Match the system aliases allowed by ee_storage_root.
+    # Keep '..' until after checking its predecessors, including a link
+    # immediately before '..'. Plain relative output paths remain usable.
+    path = Path.cwd() / path
+    for component in (*reversed(path.parents), path):
+        if not component.is_symlink():
+            continue
+        if (sys.platform == "darwin" and component in (Path("/tmp"), Path("/var"))
+                and component.resolve() == Path("/private") / component.name):
+            continue
+        raise ValueError("linked capture directory")
+    resolved = path.resolve()
+    require(resolved != Path(resolved.anchor), "invalid capture directory")
+    return resolved
+
+
+def capture_environment(root, model_cache):
+    # The capture command is also invoked directly. --workspace alone does
+    # not override EE_DATABASE_PATH, the index or user-level configuration.
+    root.mkdir(mode=0o700)
+    env = {"PATH": os.defpath, "EE_EMBED_DOWNLOAD": "off", "EE_NO_COLOR": "1",
+           "EE_WORKSPACE_REGISTRY": str(root / "workspace-registry.json")}
+    for key in ("SYSTEMROOT", "WINDIR"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    for key in ("HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
+                "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "TMPDIR"):
+        directory = root / key
+        directory.mkdir(mode=0o700)
+        env[key] = str(directory)
+    env.update(USERPROFILE=env["HOME"], TMP=env["TMPDIR"], TEMP=env["TMPDIR"])
+
+    if model_cache is not None:
+        # 'model fetch' refreshes the receipt even offline. Only the private
+        # copy may be changed, including when the model contains a link.
+        model = "potion-multilingual-128M"
+        source = model_cache / model
+        target = Path(env["XDG_DATA_HOME"]) / "ee" / "models" / model
+        require(source.is_dir() and not source.is_symlink()
+                and not target.is_relative_to(source.resolve()), "invalid near-tie model directory")
+        shutil.copytree(source, target, symlinks=True)
+        require(not any(p.is_symlink() for p in target.rglob("*")), "linked near-tie model entry")
+    return env
+
+
 class Capture:
-    def __init__(self, binary, work, captures):
+    def __init__(self, binary, work, captures, model_cache=None):
         self.binary = binary.resolve(strict=True)
-        self.captures = captures.resolve()
-        self.workspace = work.resolve() / "workspace"
-        self.workspace.mkdir(parents=True)
-        self.index = work.resolve() / "index"
-        self.index.mkdir()
-        self.captures.mkdir()
+        work = capture_path(work)
+        self.captures = capture_path(captures)
+        self.workspace = work / "workspace"
+        self.workspace.mkdir(mode=0o700, parents=True)
+        self.index = work / "index"
+        self.index.mkdir(mode=0o700)
+        self.captures.mkdir(mode=0o700)
+        self.env = capture_environment(work / "runtime", model_cache)
         self.event_lock = threading.Lock()
 
     def event(self, kind, fields, **details):
@@ -99,7 +150,8 @@ class Capture:
         err = self.captures / f"{label}.stderr"
         start = time.monotonic()
         with out.open("xb") as stdout, err.open("xb") as stderr:
-            with subprocess.Popen(command, stdout=stdout, stderr=stderr) as child:
+            with subprocess.Popen(command, cwd=self.workspace, env=self.env,
+                                  stdout=stdout, stderr=stderr) as child:
                 fields = {"label": label, "pid": child.pid}
                 try:
                     self.event("command_start", fields, command="ee", args=args)
@@ -437,13 +489,15 @@ def main():
     run.add_argument("--binary", type=Path, required=True)
     run.add_argument("--work", type=Path, required=True)
     run.add_argument("--captures", type=Path, required=True)
+    run.add_argument("--model-cache", type=Path,
+                     help="copy the offline Model2Vec model from this models directory into private storage")
     replay = modes.add_parser("grade")
     replay.add_argument("--captures", type=Path, required=True)
     args = parser.parse_args()
     capture = None
     try:
         if args.action == "capture":
-            capture = Capture(args.binary, args.work, args.captures)
+            capture = Capture(args.binary, args.work, args.captures, args.model_cache)
             capture.execute()
         # Only the writer lacks its own terminal assertion at this point.
         result = grade(args.captures, require_complete=capture is None)

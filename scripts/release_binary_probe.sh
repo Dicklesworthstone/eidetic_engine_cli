@@ -184,13 +184,27 @@ PROBE_USER_AGENT="ee-release-probe (+https://github.com/Dicklesworthstone/eideti
 capture() {
     local name="$1"
     shift
-    "$EE_BIN" "$@" >"$CAP/$name.json" 2>"$CAP/$name.stderr"
+    # Release commands must not inherit operator settings such as
+    # EE_TEST_LOG_PATH or EE_L2_PACK_CACHE_DISABLE. Only the deliberate
+    # missing-model control gets an override.
+    local extra=()
+    if [ "$name" = model_missing ]; then extra=(EE_EMBED_MODEL_DIR=/nonexistent); fi
+    (
+        CDPATH='' cd -P -- "$WORK/workspace" || exit 3
+        exec env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+            HOME="$HOME" USERPROFILE="$USERPROFILE" TMPDIR="$WORK/tmp" \
+            XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" \
+            XDG_CACHE_HOME="$XDG_CACHE_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" \
+            XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" EE_WORKSPACE_REGISTRY="$WORK/workspace-registry.json" \
+            EE_EMBED_DOWNLOAD=off EE_NO_COLOR=1 "${extra[@]+"${extra[@]}"}" \
+            "$EE_BIN" "$@"
+    ) >"$CAP/$name.json" 2>"$CAP/$name.stderr"
     printf '%s\n' "$?" >"$CAP/$name.exit"
 }
 
 run_probe() {
     local ws="$WORK/workspace"
-    mkdir "$ws" || die_env "cannot create a fresh probe workspace"
+    mkdir "$ws" "$WORK/tmp" || die_env "cannot create a fresh probe workspace and temporary directory"
     ws="$(physical_dir "$ws")" || die_env "cannot resolve the probe workspace"
 
     capture version version --json
@@ -245,7 +259,7 @@ run_probe() {
     capture rule_search search "$RULE_SEARCH_QUERY" --workspace "$ws" --json
     capture rule_pack pack "$RULE_PACK_QUERY" --workspace "$ws" --max-tokens 2000 --json
 
-    EE_EMBED_MODEL_DIR=/nonexistent capture model_missing search "$PACK_QUERY" \
+    capture model_missing search "$PACK_QUERY" \
         --workspace "$ws" --json
 
     # The learn loop through the public CLI, after every earlier check so its
@@ -281,8 +295,15 @@ run_probe() {
     wait "${wpids[@]}"
     capture cwrite_list memory list --workspace "$ws" --limit 200 --json
 
-    python3 "$SCRIPT_DIR/lib/release_pack_determinism.py" capture \
+    # The Python runner starts with its own private HOME and XDG tree.
+    # Supply the cache explicitly. Never fall back to the caller's model.
+    local model_args=()
+    if [ -d "$XDG_DATA_HOME/ee/models/potion-multilingual-128M" ]; then
+        model_args=(--model-cache "$XDG_DATA_HOME/ee/models")
+    fi
+    python3 -BI "$SCRIPT_DIR/lib/release_pack_determinism.py" capture \
         --binary "$EE_BIN" --work "$WORK/near-tie" --captures "$CAP/near-tie" \
+        "${model_args[@]+"${model_args[@]}"}" \
         >"$CAP/near-tie.result.json" 2>"$CAP/near-tie.stderr"
 }
 
@@ -685,7 +706,7 @@ grade() {
     if [ "$PACK_STAGE_REQUIRED" = 1 ] || [ -d "$CAP/near-tie" ]; then
         local near_tie="" near_tie_ok=false commit=""
         q_into commit version '.data.source.gitCommit // empty'
-        if ! near_tie="$(python3 "$SCRIPT_DIR/lib/release_pack_determinism.py" grade \
+        if ! near_tie="$(python3 -BI "$SCRIPT_DIR/lib/release_pack_determinism.py" grade \
             --captures "$CAP/near-tie")"; then
             near_tie="${near_tie:-missing or invalid near-tie captures}"
         elif ! [[ "$commit" =~ ^[0-9a-f]{40}$ ]]; then
@@ -755,16 +776,20 @@ emit() {
 import pathlib, shutil, sys
 sys.path.insert(0, sys.argv[1])
 from emit_proof_capsule import validate_native_probe
+from release_pack_determinism import capture_path
 try:
     data = sys.stdin.buffer.read()
     captures = pathlib.Path(sys.argv[2])
     _, digest = validate_native_probe(data, captures)
     if sys.argv[3]:
         output = pathlib.Path(sys.argv[3])
+        if output.is_symlink() or output.exists():
+            raise ValueError("choose a new output path for native evidence")
+        output = capture_path(output)
         staged = output.with_suffix(".near-tie")
-        if output.parent.resolve().is_relative_to(captures.parent.resolve()):
+        if output.parent.is_relative_to(captures.parent.resolve()):
             raise ValueError("choose an output outside the capture directory")
-        if output == staged or output.is_symlink() or output.exists():
+        if output == staged:
             raise ValueError("choose a new output path for native evidence")
         shutil.copytree(captures, staged, symlinks=True)
         if validate_native_probe(data, staged)[1] != digest:
@@ -1205,12 +1230,41 @@ PY
         printf '  FAIL  %-40s -> exit %s file=%s\n' "--output written on pass" "$rc_out" "$out_pass" >&2
         failures=$((failures + 1))
     fi
+    # Use a passing capture so silently ignoring a flag would return success.
+    reject_invocation() {
+        local label="$1" expected="$2" status=0
+        shift 2
+        (cd "$root" && "$SCRIPT_DIR/release_binary_probe.sh" "$@") \
+            >"$root/$label.stdout" 2>"$root/$label.stderr" || status=$?
+        if [ "$status" -ne 3 ] || [ -s "$root/$label.stdout" ] ||
+            ! grep -qF -- "$expected" "$root/$label.stderr"; then
+            printf '  FAIL  %s returned %s, expected usage error for %s\n' "$label" "$status" "$expected" >&2
+            failures=$((failures + 1))
+        fi
+    }
+    reject_invocation mixed "exactly one" --archive "$root/absent" --replay "$d"
+    reject_invocation proof "require --verify-release-dir" --replay "$d" --proof-capsule "$root/absent"
+    reject_invocation checksum "require --archive" --sha256 "$rsha" --replay "$d"
+    reject_invocation staging "exactly one" --verify-release-dir "$rdir" --replay "$d"
+    reject_invocation replay "duplicate --replay" --replay "$root/absent" --replay "$d"
+    reject_invocation target "duplicate --expected-target" --replay "$d" \
+        --expected-target wrong --expected-target aarch64-apple-darwin
+    reject_invocation missing "requires a value before" --replay "$d" --output --json
+    reject_invocation digest "64 hex digits" --archive "$root/absent" --sha256 bad
+
     ln -s "$root/uncreated" "$root/linked.json" || die_env "cannot prepare link control"
     "$0" --replay "$d" --output "$root/linked.json" --json >"$root/linked.out" 2>"$root/linked.err"
     rc_out=$?
     if [ "$rc_out" -ne 3 ] || [ -e "$root/uncreated" ] || [ -e "$root/linked.near-tie" ] ||
         ! grep -qF 'choose a new output path' "$root/linked.err"; then
         printf '  FAIL  replay must leave a dangling output link untouched\n' >&2
+        failures=$((failures + 1))
+    fi
+    mkdir "$root/outside" || die_env "cannot prepare ancestor link target"
+    ln -s "$root/outside" "$root/redirect" || die_env "cannot prepare ancestor link"
+    reject_invocation linked_parent "linked capture directory" --replay "$d" --output "$root/redirect/probe.json"
+    if [ -e "$root/outside/probe.json" ] || [ -e "$root/outside/probe.near-tie" ]; then
+        printf '  FAIL  replay staged evidence under a linked parent\n' >&2
         failures=$((failures + 1))
     fi
     local invalid="$root/invalid-identity" name
@@ -1519,6 +1573,92 @@ EOF
         printf '  FAIL  linked model entry reached probe\n' >&2
         failures=$((failures + 1))
     fi
+    # Observe the very first child of the standalone Python entry point.
+    # This executable deliberately fails. It can never supply an ee pass.
+    local observer="$root/observe-env" runner="$SCRIPT_DIR/lib/release_pack_determinism.py"
+    local models="$root/models" model=potion-multilingual-128M
+    mkdir -p "$models/$model" || die_env "cannot prepare private cache control"
+    printf 'original\n' >"$models/$model/.verified"
+    cat >"$observer" <<'OBSERVER'
+#!/bin/sh
+set -eu
+test "$1" = --json && test "$2" = --workspace || exit 10
+test "$(pwd -P)" = "$3" || exit 11
+base="${3%/workspace}"
+if [ "$4" = version ]; then base="$base/runtime"; fi
+for dir in "$HOME" "$USERPROFILE" "$TMPDIR" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" \
+    "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"; do
+    case "$dir" in "$base"/*) test -d "$dir" ;; *) exit 12 ;; esac
+done
+test -z "${EE_DATABASE_PATH-}${EE_INDEX_DIR-}${EE_PROFILE-}${EE_TEST_LOG_PATH-}${EE_L2_PACK_CACHE_DISABLE-}" || exit 13
+test "$EE_WORKSPACE_REGISTRY" = "$base/workspace-registry.json" || exit 14
+test "$EE_EMBED_DOWNLOAD" = off || exit 15
+if [ "$4" = model_missing ]; then
+    test "${EE_EMBED_MODEL_DIR-}" = /nonexistent || exit 17
+    exit 77
+fi
+test -z "${EE_EMBED_MODEL_DIR-}" || exit 18
+if [ "$4" = shell ]; then exit 77; fi
+receipt="$XDG_DATA_HOME/ee/models/potion-multilingual-128M/.verified"
+test "$(cat "$receipt")" = original || exit 16
+printf 'private\n' >"$receipt"
+printf '{"success":false}\n'
+exit 77
+OBSERVER
+    chmod u+x "$observer" || die_env "cannot prepare environment observer"
+    if ! (
+        WORK="$(physical_dir "$root")/shell work"
+        CAP="$WORK/capture"
+        EE_BIN="$observer"
+        mkdir -p "$CAP" "$WORK/workspace" "$WORK/tmp" || exit 1
+        ee_isolate_data_dirs "$WORK"
+        export EE_TEST_LOG_PATH="$root/outside.log" EE_L2_PACK_CACHE_DISABLE=invalid
+        for name in shell model_missing; do
+            capture "$name" --json --workspace "$WORK/workspace" "$name"
+            [ "$(capture_line "$CAP/$name.exit")" = 77 ] || exit 1
+        done
+    ); then
+        printf '  FAIL  shell release child inherited settings or lost the model control\n' >&2
+        failures=$((failures + 1))
+    fi
+    EE_DATABASE_PATH="$root/outside.db" EE_INDEX_DIR="$root/outside-index" EE_PROFILE=unexpected \
+        EE_TEST_LOG_PATH="$root/outside.log" EE_L2_PACK_CACHE_DISABLE=invalid \
+        EE_WORKSPACE_REGISTRY="$root/outside.json" EE_EMBED_DOWNLOAD=on EE_EMBED_MODEL_DIR="$models" \
+        python3 -BI "$runner" capture --binary "$observer" --model-cache "$models" \
+        --work "$root/child work" --captures "$root/child-captures" >"$root/child.out" 2>"$root/child.err"
+    rc_out=$?
+    if [ "$rc_out" -ne 1 ] || [ "$(cat "$models/$model/.verified")" != original ] ||
+        ! jq -e '.pass == false and .error == "version failed (exit 77)"' "$root/child.out" >/dev/null; then
+        printf '  FAIL  standalone near-tie process or private model isolation\n' >&2
+        failures=$((failures + 1))
+    fi
+    ln -s "$blob" "$models/$model/linked" || die_env "cannot prepare nested link"
+    python3 -BI "$runner" capture --binary "$observer" --model-cache "$models" \
+        --work "$root/link-work" --captures "$root/link-captures" >"$root/link.out" 2>"$root/link.err"
+    rc_out=$?
+    if [ "$rc_out" -ne 1 ] || [ -e "$root/link-captures/version.json" ] ||
+        ! jq -e '.pass == false and .error == "linked near-tie model entry"' "$root/link.out" >/dev/null; then
+        printf '  FAIL  near-tie model link reached a subprocess\n' >&2
+        failures=$((failures + 1))
+    fi
+    local child_work child_captures
+    for name in work captures; do
+        child_work="$root/$name-private"
+        child_captures="$root/$name-events"
+        if [ "$name" = work ]; then
+            child_work="$root/redirect/work"
+        else
+            child_captures="$root/redirect/captures"
+        fi
+        python3 -BI "$runner" capture --binary "$observer" --work "$child_work" --captures "$child_captures" \
+            >"$root/$name-link.out" 2>"$root/$name-link.err"
+        rc_out=$?
+        if [ "$rc_out" -ne 1 ] || [ -e "$child_work" ] || [ -e "$child_captures" ] ||
+            ! jq -e '.pass == false and .error == "linked capture directory"' "$root/$name-link.out" >/dev/null; then
+            printf '  FAIL  near-tie %s followed a linked parent\n' "$name" >&2
+            failures=$((failures + 1))
+        fi
+    done
     payload="$fresh/unpacked"
     nested="$payload/"$'nested\nrelease'
     mkdir "$nested" || die_env "cannot set up payload control"
@@ -1687,23 +1827,32 @@ ARCHIVE="" SHA="" BINARY_SHA="" EXPECTED_TARGET="" OUTPUT_FILE="" VERIFY_RELEASE
 CANDIDATE_SHA="" CANDIDATE_VERSION="" DSR_MANIFEST=""
 ALLOW_COMPILE_ONLY=() MODEL_CACHE="" WORKDIR="" REPLAY="" JSON=0 SELF_TEST=0
 while [ $# -gt 0 ]; do
+    # A missing argument must not consume the next option as a path.
+    case "$1" in
+        --self-test | --json | -h | --help) ;;
+        *) [[ "${2:-}" != --* ]] || die_env "$1 requires a value before $2" ;;
+    esac
     case "$1" in
         --archive)
+            [ -z "$ARCHIVE" ] || die_env "duplicate --archive"
             [ $# -ge 2 ] && [ -n "${2:-}" ] || die_env "--archive requires a non-empty URL or path"
             ARCHIVE="$2"
             shift 2
             ;;
         --sha256)
-            [ $# -ge 2 ] && [ -n "${2:-}" ] || die_env "--sha256 requires a non-empty hex digest"
+            [ -z "$SHA" ] || die_env "duplicate --sha256"
+            [ $# -ge 2 ] && [[ "$2" =~ ^[0-9a-fA-F]{64}$ ]] || die_env "--sha256 requires 64 hex digits"
             SHA="$2"
             shift 2
             ;;
         --expected-target)
+            [ -z "$EXPECTED_TARGET" ] || die_env "duplicate --expected-target"
             [ $# -ge 2 ] && [ -n "${2:-}" ] || die_env "--expected-target requires a non-empty target triple"
             EXPECTED_TARGET="$2"
             shift 2
             ;;
         --output)
+            [ -z "$OUTPUT_FILE" ] || die_env "duplicate --output"
             [ $# -ge 2 ] && [ -n "${2:-}" ] || die_env "--output requires a non-empty file path"
             OUTPUT_FILE="$2"
             shift 2
@@ -1744,16 +1893,19 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         --model-cache)
+            [ -z "$MODEL_CACHE" ] || die_env "duplicate --model-cache"
             [ $# -ge 2 ] && [ -n "${2:-}" ] || die_env "--model-cache requires a non-empty directory path"
             MODEL_CACHE="$2"
             shift 2
             ;;
         --workdir)
+            [ -z "$WORKDIR" ] || die_env "duplicate --workdir"
             [ $# -ge 2 ] && [ -n "${2:-}" ] || die_env "--workdir requires a non-empty directory path"
             WORKDIR="$2"
             shift 2
             ;;
         --replay)
+            [ -z "$REPLAY" ] || die_env "duplicate --replay"
             [ $# -ge 2 ] && [ -n "${2:-}" ] || die_env "--replay requires a non-empty directory path"
             REPLAY="$2"
             shift 2
@@ -1765,13 +1917,27 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# A successful replay says nothing about a different archive or proof.
+# Validate the whole request before creating directories or dispatching.
+mode_count=$SELF_TEST
+for input in "$ARCHIVE" "$REPLAY" "$VERIFY_RELEASE_DIR"; do
+    if [ -n "$input" ]; then mode_count=$((mode_count + 1)); fi
+done
+[ "$mode_count" -eq 1 ] || die_env "choose exactly one of --archive, --replay, --verify-release-dir or --self-test"
+if [ -z "$ARCHIVE" ] && [ -n "$SHA$MODEL_CACHE$WORKDIR" ]; then
+    die_env "--sha256, --model-cache and --workdir require --archive"
+fi
+if [ -z "$ARCHIVE$REPLAY" ] && { [ -n "$EXPECTED_TARGET$OUTPUT_FILE" ] || [ "$JSON" = 1 ]; }; then
+    die_env "--expected-target, --output and --json require --archive or --replay"
+fi
+if [ -z "$VERIFY_RELEASE_DIR" ] && [ -n "$PROOF_CAPSULE${ALLOW_COMPILE_ONLY[*]:-}" ]; then
+    die_env "--proof-capsule and --allow-compile-only require --verify-release-dir"
+fi
 if [ -n "$CANDIDATE_SHA" ] || [ -n "$CANDIDATE_VERSION" ] || [ -n "$DSR_MANIFEST" ]; then
     [ -n "$VERIFY_RELEASE_DIR" ] && [ -n "$PROOF_CAPSULE" ] &&
         [ -n "$CANDIDATE_SHA" ] && [ -n "$CANDIDATE_VERSION" ] && [ -n "$DSR_MANIFEST" ] ||
         die_env "candidate verification requires --verify-release-dir, --proof-capsule, --candidate-sha, --candidate-version and --dsr-manifest"
     [ -z "${ALLOW_COMPILE_ONLY[*]:-}" ] || die_env "--allow-compile-only cannot override the candidate policy"
-    [ "$SELF_TEST" = 0 ] && [ -z "$REPLAY" ] && [ -z "$ARCHIVE" ] ||
-        die_env "candidate verification cannot be combined with another probe mode"
 fi
 # shellcheck source=scripts/lib/e2e_tmproot.sh
 source "$SCRIPT_DIR/lib/e2e_tmproot.sh" || die_env "cannot load storage isolation"
@@ -1791,7 +1957,6 @@ if [ -n "$REPLAY" ]; then
     emit "$(verdict_json "replay:$REPLAY" "$ARCHIVE_SHA")"
 fi
 
-[ -n "$ARCHIVE" ] || die_env "--archive <url|path> is required (or --replay / --self-test)"
 need tar
 need seq
 need python3
@@ -1842,10 +2007,8 @@ BINARY_SHA="$(sha256_of "$EE_BIN")" || die_env "cannot hash unpacked executable"
 printf '%s\n' "$BINARY_SHA" >"$CAP/binary.sha256" || die_env "cannot record unpacked executable digest"
 
 # An inherited database or index path takes precedence over --workspace.
-# Isolate both the CLI and the Python pack probe before the first capture.
+# Prepare the CLI storage. The Python pack probe creates its own private tree.
 ee_isolate_data_dirs "$WORK" || die_env "cannot isolate the release probe"
-export EE_WORKSPACE_REGISTRY="$WORK/workspace-registry.json" EE_NO_COLOR=1
-unset EE_EMBED_MODEL_DIR EE_EMBED_MODEL_FIXTURE_DIR
 mkdir -p "$XDG_DATA_HOME/ee/models" || die_env "cannot prepare the model directory"
 
 if [ -z "$MODEL_CACHE" ]; then
