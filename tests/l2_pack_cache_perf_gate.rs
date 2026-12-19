@@ -54,7 +54,7 @@ fn canonical_pack_failure_fixture_setup(source: &str, label: &str) -> TestResult
         .and_then(Value::as_str)
         .ok_or_else(|| format!("{label} trigger must declare invocation"))?;
     if invocation
-        != "ee pack 'prepare release' --workspace . --as-of \"$PACK_AS_OF\" --source-mode lexical_only --read-only --json"
+        != "ee pack 'prepare release' --workspace . --as-of \"$PACK_AS_OF\" --source-mode lexical_only --candidate-pool 32 --read-only --json"
     {
         return Err(format!(
             "{label} must read the pinned lexical pack, got {invocation:?}"
@@ -94,15 +94,24 @@ fn l2_warm_context_cache_benchmark_is_registered() -> TestResult {
     }
 
     for expected in [
-        "run_context_l2_warm_bench",
+        "run_context_l2_warm_bench()",
         "cargo bench --locked --bench \"$bench\" -- ee_context_pack_l2_warm",
         "append_measured_ms \"$key\"",
-        "if [ \"$PROFILE\" != \"ci-smoke\" ] &&",
-        "run_context_l2_warm_bench",
     ] {
         if !BENCH_SCRIPT.contains(expected) {
             return Err(format!("scripts/bench.sh missing `{expected}`"));
         }
+    }
+
+    // Check the call site. A function definition alone leaves the bench idle.
+    let lines: Vec<_> = BENCH_SCRIPT.lines().map(str::trim).collect();
+    let call = "run_context_l2_warm_bench";
+    if lines.iter().filter(|&&line| line == call).count() != 1
+        || !lines
+            .windows(3)
+            .any(|window| window == ["case \"$PROFILE\" in", "nightly|stress)", call])
+    {
+        return Err("warm L2 benchmark must run only for nightly and stress".to_owned());
     }
 
     Ok(())
@@ -160,12 +169,45 @@ fn arena_workspace_reuse_context_benchmark_is_registered() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
+fn check_dictionary_proof(event: &Value) -> TestResult {
+    let fields = &event["fields"];
+    let p50 = fields["p50_cache_hit_latency_ms"]
+        .as_u64()
+        .unwrap_or_default();
+    let p95 = fields["p95_cache_hit_latency_ms"]
+        .as_u64()
+        .unwrap_or_default();
+    if event["status"] != "passed"
+        || event["exitCode"] != 0
+        || p50 == 0
+        || p95 < p50
+        || [
+            "pack_hash_unchanged",
+            "ledger_hash_unchanged",
+            "rendered_json_unchanged",
+            "markdown_output_unchanged",
+            "missing_dictionary_fallback_specific",
+            "corrupt_dictionary_fallback_specific",
+        ]
+        .iter()
+        .any(|field| fields[*field] != true)
+    {
+        return Err(format!("invalid dictionary proof: {event}"));
+    }
+    Ok(())
+}
+
 // L2 needs Unix file identity. Other platforms deliberately bypass replay.
 #[cfg(unix)]
-#[test]
-fn l2_pack_cache_e2e_harness_covers_runtime_contract() -> TestResult {
-    use std::{collections::BTreeSet, fs, process::Command};
+fn run_l2_scenario(test_id: &str, required: &[&str]) -> TestResult {
+    use std::{fs, process::Command};
 
+    let script = match test_id {
+        "pack_cache_l2" => "scripts/e2e_overhaul/pack_cache_l2.sh",
+        "zstd_pack_dictionary" => "scripts/e2e_overhaul/zstd_pack_dictionary.sh",
+        _ => return Err(format!("unknown cache scenario {test_id}")),
+    };
     let root = tempfile::Builder::new()
         .prefix("ee-pack-l2-")
         .tempdir()
@@ -178,7 +220,7 @@ fn l2_pack_cache_e2e_harness_covers_runtime_contract() -> TestResult {
     let caller = root.join("caller");
     let binary = env!("CARGO_BIN_EXE_ee");
     let output = Command::new("bash")
-        .arg("scripts/e2e_overhaul/pack_cache_l2.sh")
+        .arg(script)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .env_clear()
         .envs(crate::isolated_ee::driver_environment())
@@ -200,9 +242,18 @@ fn l2_pack_cache_e2e_harness_covers_runtime_contract() -> TestResult {
         .env("EE_L2_PACK_CACHE_BYTES", "invalid")
         .output()
         .map_err(|error| format!("launch L2 scenario: {error}"))?;
-    if !output.status.success() || caller.try_exists().map_err(|error| error.to_string())? {
+    if caller.try_exists().map_err(|error| error.to_string())? {
+        return Err(format!("{test_id} wrote to {}", caller.display()));
+    }
+    if !output.status.success() {
+        let events = fs::read_to_string(&log).unwrap_or_default();
+        let failure = events
+            .lines()
+            .rev()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|event| event["test_id"] == test_id && event["kind"] == "assert_fail");
         return Err(format!(
-            "L2 scenario failed or touched caller state in {} ({}): {}",
+            "{test_id} failed in {} ({}), assertion={failure:?}, stderr={}",
             root.display(),
             output.status,
             String::from_utf8_lossy(&output.stderr)
@@ -213,7 +264,45 @@ fn l2_pack_cache_e2e_harness_covers_runtime_contract() -> TestResult {
     }
 
     // An early exit 0 or an unrelated corpus assertion cannot prove a hit.
-    let mut required = BTreeSet::from([
+    let mut required = required.to_vec();
+    let mut proofs = 0;
+    let events = fs::read_to_string(&log).map_err(|error| error.to_string())?;
+    for line in events.lines() {
+        let event: Value = serde_json::from_str(line).map_err(|error| error.to_string())?;
+        if event["schema"] != "ee.test_event.v1" || event["test_id"] != test_id {
+            continue;
+        }
+        match event["kind"].as_str() {
+            Some("assert_ok") => {
+                required.retain(|label| event["fields"]["label"] != *label);
+            }
+            Some("assert_fail" | "assert_skip") => return Err(format!("{test_id}: {event}")),
+            Some("zstd_pack_dictionary_perf_proof") => {
+                check_dictionary_proof(&event)?;
+                proofs += 1;
+            }
+            _ => {}
+        }
+    }
+    if test_id == "zstd_pack_dictionary" && proofs != 1 {
+        return Err(format!(
+            "expected one dictionary proof in {}",
+            log.display()
+        ));
+    }
+    if !required.is_empty() {
+        return Err(format!(
+            "missing assertions in {}: {required:?}",
+            log.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn l2_pack_cache_e2e_harness_covers_runtime_contract() -> TestResult {
+    let expected = [
         "pack_cache_l2_isolated_root",
         "pack_cache_l2_seed_private_recall",
         "pack_cache_l2_seed_writes_cache_file",
@@ -230,30 +319,26 @@ fn l2_pack_cache_e2e_harness_covers_runtime_contract() -> TestResult {
         "pack_cache_l2_context_alias_degraded_code",
         "pack_cache_l2_context_alias_pack_hash_parity",
         "pack_cache_l2_context_alias_writes_no_cache_file",
-    ]);
-    let events = fs::read_to_string(&log).map_err(|error| error.to_string())?;
-    for line in events.lines() {
-        let event: Value = serde_json::from_str(line).map_err(|error| error.to_string())?;
-        if event["schema"] != "ee.test_event.v1" || event["test_id"] != "pack_cache_l2" {
-            continue;
-        }
-        match event["kind"].as_str() {
-            Some("assert_ok") => {
-                if let Some(label) = event["fields"]["label"].as_str() {
-                    required.remove(label);
-                }
-            }
-            Some("assert_fail" | "assert_skip") => return Err(format!("L2 scenario: {event}")),
-            _ => {}
-        }
-    }
-    if !required.is_empty() {
-        return Err(format!(
-            "missing assertions in {}: {required:?}",
-            log.display()
-        ));
-    }
-    Ok(())
+    ];
+    run_l2_scenario("pack_cache_l2", &expected)
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires zstd with training support and b3sum"]
+fn zstd_pack_dictionary_replays_the_cli_writer_entry() -> TestResult {
+    let expected = [
+        "zstd_pack_dictionary_isolated_root",
+        "zstd_pack_dictionary_cli_roundtrip",
+        "zstd_pack_dictionary_hit",
+        "zstd_pack_dictionary_sample_1",
+        "zstd_pack_dictionary_sample_2",
+        "zstd_pack_dictionary_sample_3",
+        "zstd_pack_dictionary_ledger_hash_unchanged",
+        "zstd_pack_dictionary_missing_dictionary_specific_fallback",
+        "zstd_pack_dictionary_corrupt_dictionary_specific_fallback",
+    ];
+    run_l2_scenario("zstd_pack_dictionary", &expected)
 }
 
 #[test]
@@ -349,7 +434,7 @@ fn l2_corruption_fixture_targets_a_seeded_canonical_entry() -> TestResult {
         "l2_pack_cache_corruption fixture",
     )?;
     for expected in [
-        "ee pack 'prepare release' --workspace . --as-of \"$PACK_AS_OF\" --source-mode lexical_only --json",
+        "ee pack 'prepare release' --workspace . --as-of \"$PACK_AS_OF\" --source-mode lexical_only --candidate-pool 32 --json",
         "CACHE_ENTRY=\"$(find \"$EE_L2_PACK_CACHE_DIR\"",
         "test -f \"$CACHE_ENTRY\"",
         "${CACHE_ENTRY#\"$EE_L2_PACK_CACHE_DIR/\"}",

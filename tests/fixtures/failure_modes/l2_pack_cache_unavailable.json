@@ -16,7 +16,7 @@
       "EE_L2_PACK_CACHE_DIR=\"$(mktemp \"$PWD/.ee/l2-cache-root-is-file.XXXXXX\")\"",
       "export EE_L2_PACK_CACHE_DIR"
     ],
-    "invocation": "ee pack 'prepare release' --workspace . --as-of \"$PACK_AS_OF\" --source-mode lexical_only --read-only --json"
+    "invocation": "ee pack 'prepare release' --workspace . --as-of \"$PACK_AS_OF\" --source-mode lexical_only --candidate-pool 32 --read-only --json"
   },
   "expected_emission": {
     "code": "l2_pack_cache_unavailable",
