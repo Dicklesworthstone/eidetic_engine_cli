@@ -1508,14 +1508,22 @@ def markdown_explanation(value):
 def rendered_evidence_start(text):
     """Locate the single section heading outside the renderer's fenced bodies."""
     start = fence = None
-    for match in re.finditer(r"^(`{3,})$|^## Evidence$", text, re.MULTILINE):
+    # A Markdown reader also recognizes indented or annotated fences and
+    # headings with closing hashes. The renderer only emits plain backticks
+    # longer than any run in the body and an exact, unindented heading.
+    marker = r"^ {0,3}(?:(`{3,}|~{3,})[^\n]*|##[ \t]+Evidence(?:[ \t]+#+)?[ \t]*\r?)$"
+    for match in re.finditer(marker, text, re.MULTILINE):
         delimiter = match.group(1)
         if fence is not None:
-            if delimiter == fence:
+            if match.group() == fence:
                 fence = None
+            elif delimiter and delimiter.startswith(fence):
+                raise Harness("invalid rendered pack closing fence")
         elif delimiter:
+            if match.group() != delimiter or delimiter.startswith("~"):
+                raise Harness("invalid rendered pack opening fence")
             fence = delimiter
-        elif start is not None or not text.startswith("\n\n", match.end()):
+        elif match.group() != "## Evidence" or start is not None or not text.startswith("\n\n", match.end()):
             raise Harness("duplicate or malformed rendered evidence heading")
         else:
             start = match.end() + 2
@@ -4519,7 +4527,7 @@ def self_test(ee=None, keep=False):
         arm("escape headings, lists and rules in multiline explanations",
             markdown_explanation("# title\r\n1. test\n 2) item\n+ add\n---\n===\n-end") ==
             "\\# title\n1\\. test\n 2\\) item\n\\+ add\n\\---\n\\===\n-end")
-        quoted = "````\n## Evidence\n\n```\n````\n\n"
+        quoted = "````\n## Evidence\n\n```md\n~~~\n  ## Evidence ##\n```\n````\n\n"
         arm("ignore quoted evidence headings in an earlier fenced body",
             measure_rendered(markdown.replace("## Evidence", quoted + "## Evidence"), rendered) == [rendered])
         for label, text, item in (
@@ -4529,6 +4537,15 @@ def self_test(ee=None, keep=False):
             ("spurious Markdown escape", escaped.replace("foo_bar", r"foo\_bar"), punctuated),
             ("heading only inside code", markdown.replace("## Evidence", "`````\n## Evidence")
              .replace("---\n", "---\n`````\n"), rendered),
+            ("heading inside tilde fence", markdown.replace("## Evidence", "~~~md\n## Evidence")
+             .replace("---\n", "---\n~~~\n"), rendered),
+            ("heading inside annotated fence", markdown.replace("## Evidence", "`````md\n## Evidence")
+             .replace("---\n", "---\n````` \n"), rendered),
+            ("heading inside indented fence", markdown.replace("## Evidence", "  `````\n## Evidence")
+             .replace("---\n", "---\n  `````\n"), rendered),
+            ("noncanonical closing fence", markdown.replace("````\n\n**Why", "`````\n\n**Why"), rendered),
+            ("second heading with closing hashes", markdown.replace("---\n", "---\n  ## Evidence ##\n"), rendered),
+            ("second heading with whitespace", markdown.replace("---\n", "---\n## Evidence \n"), rendered),
             ("malformed second heading", markdown.replace("---\n", "---\n## Evidence\nchanged\n"), rendered),
             ("unclosed fence", markdown.replace("---\n", "---\n```\n"), rendered),
             ("short fence", markdown.replace("````", "```"), rendered),
