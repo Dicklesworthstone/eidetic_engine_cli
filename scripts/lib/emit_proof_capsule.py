@@ -2328,9 +2328,11 @@ def _corpus_witnesses(report: dict[str, Any]) -> tuple[dict, list, dict, dict]:
                 or _judgment_digest(binding) != _judgment_digest({k: policy[k] for k in binding})):
             raise ValueError("evidence policy disagrees with stored decision")
         bindings[eid] = dict(binding, sessionId=sid, startLine=start, endLine=end, contentHash=row["content_hash"])
+        if binding["packEligibility"] == "admitted":
+            bindings[eid]["excerpt"] = row["excerpt"]
         locations.add((path, start))
         by_id[eid] = [path, start, end]
-    if _judgment_digest(bindings) != supply["inventory_sha256"]:
+    if _judgment_digest(probe.inventory_metadata(bindings)) != supply["inventory_sha256"]:
         raise ValueError("evidence inventory digest mismatch")
     for stage in ("search", "pack"):
         population = collections.Counter(row[stage + "Eligibility"] for row in bindings.values())

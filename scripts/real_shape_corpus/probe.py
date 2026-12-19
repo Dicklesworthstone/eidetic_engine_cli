@@ -822,6 +822,9 @@ def inspect_supply(payload, stored_workspace, path_by_session, record_counts, eq
             raise Harness("unverified evidence policy, hash or revision", SUPPLY_UNKNOWN)
         inventory[key] = dict(binding, sessionId=sid, startLine=start, endLine=end,
                               contentHash=row["content_hash"])
+        if binding["packEligibility"] == "admitted":
+            # The screened record is private to collection and replay.
+            inventory[key]["excerpt"] = row.get("excerpt")
         for stage in supply:
             decision = binding[stage + "Eligibility"]
             if decision == "admitted":
@@ -829,6 +832,15 @@ def inspect_supply(payload, stored_workspace, path_by_session, record_counts, eq
             elif decision not in ("denied", "quarantined"):
                 raise Harness("unknown evidence eligibility", SUPPLY_UNKNOWN)
     return inventory, supply
+
+
+def inventory_metadata(inventory):
+    """Keep the inventory digest over identities, policy and content hashes.
+
+    The evidence file has its own byte digest. Its excerpts are used to
+    verify returned text, without changing the metadata receipt.
+    """
+    return {key: {k: v for k, v in row.items() if k != "excerpt"} for key, row in inventory.items()}
 
 
 def concept_outcome(required, admitted, ranks):
@@ -887,7 +899,9 @@ def pack_token_counts(data, items, maximum):
     tokens contain scaffolding, and the CLI does not expose token offsets.
     """
     pack = data["pack"]
-    budget = pack.get("budget") or {}
+    budget = pack.get("budget")
+    if not isinstance(budget, dict):
+        raise Harness("missing or invalid pack token budget")
     costs = [item.get("estimatedTokens") for item in items]
     used = budget.get("usedTokens")
     if (any(type(cost) is not int or cost <= 0 or type(item.get("tokenCost")) is not int
@@ -1452,6 +1466,12 @@ def checked_pack_items(pack):
             or type(audit.get("selectedCount")) is not int or audit["selectedCount"] != len(items)
             or type(audit.get("candidateCount")) is not int or audit["candidateCount"] < len(items)):
         raise Harness("incomplete pack selection or inconsistent audit counts")
+    # These measurements request full JSON without --no-skipped. The CLI
+    # caps the visible list at MAX_PACK_SKIPPED_ITEMS, including on recovery.
+    total, omitted = pack.get("skippedTotal"), pack.get("skipped")
+    if (type(total) is not int or total < 0 or not isinstance(omitted, list)
+            or len(omitted) != min(total, 50) or not all(isinstance(row, dict) for row in omitted)):
+        raise Harness("missing or inconsistent pack omissions")
     for rank, row in enumerate(items, 1):
         if (not isinstance(row, dict) or not item_identity(row)
                 or type(row.get("rank")) is not int or row["rank"] != rank):
@@ -1739,7 +1759,11 @@ def recovery_diff(before, after):
 
 @functools.lru_cache(maxsize=4096)
 def excerpt_hash(text):
-    return "blake3:" + importlib.import_module("check-readme-invariants").blake3_hex(text.encode())
+    try:
+        raw = text.encode()
+    except UnicodeEncodeError:
+        identity_error("invalid UTF-8 in evidence text")
+    return "blake3:" + importlib.import_module("check-readme-invariants").blake3_hex(raw)
 
 
 @functools.lru_cache(maxsize=4096)
@@ -1815,6 +1839,13 @@ def check_recovered_evidence(inventory, surface, items):
                     isinstance(c, dict) and c.get("scheme") == "cass-session"
                     and c.get("uri") == uri and c.get("locator") == locator for c in citations)):
                 raise Harness("pack citation does not identify the recovered CASS span")
+            # Import can redact either the message or its envelope. Rebuild
+            # the full reader text from this store's canonical record.
+            excerpt = span.get("excerpt")
+            if not isinstance(excerpt, str) or excerpt_hash(excerpt) != digest:
+                identity_error("packed record differs from admitted evidence")
+            if item.get("content") != reader_text(parse_observation(excerpt)):
+                identity_error("pack content differs from its cited reader text")
         count += 1
     return count
 
@@ -1845,10 +1876,12 @@ def cited_reader_bytes(corpus, location, digest):
         text = raw.removesuffix(b"\n").decode()
         if not text or excerpt_hash(text) != digest:
             identity_error("cited record differs from admitted evidence")
-        record = strict_json(text)
+        return reader_text(strict_json(text)).encode()
     except (OSError, ValueError, RecursionError):
         identity_error("unreadable citation record")
 
+
+def reader_text(record):
     # Ask byte offsets address TranscriptProjection::reader_text, including
     # the role prefix. The generated Claude and Codex fixtures each put one
     # message or summary on a line. Tool and reasoning records cannot qualify.
@@ -1874,7 +1907,7 @@ def cited_reader_bytes(corpus, location, digest):
             body = block.get("text")
     if not isinstance(body, str) or not body.strip():
         identity_error("empty or invalid citation body")
-    return f"{role}: {body}".encode()
+    return f"{role}: {body}"
 
 
 def observed_ask(payload, question, inventory, sources, counts, corpus):
@@ -2108,7 +2141,9 @@ def paired_content(rows, scenario_of, locators, path_by_session, *, native):
 def recovery_selection(pack):
     """Retain order and exact revisions, never raw excerpts, paths or query text."""
     ranked, scores, citations, versions = [], [], [], []
-    for row in checked_pack_items(pack):
+    items = checked_pack_items(pack)
+    pack_token_counts({"pack": pack}, items, RECOVERY_TOKENS)
+    for row in items:
         identity = row.get("evidenceSpanId") or row.get("memoryId") or row.get("ruleId")
         ranked.append(recovery_digest([identity, row.get("entityRevision"), row["section"], row["content"]]))
         citations.append(recovery_digest(row["provenance"]))
@@ -2117,7 +2152,7 @@ def recovery_selection(pack):
     return {"ranked": ranked, "scores": scores, "citations": citations,
             "versions": versions,
             "candidates": pack["selectionAudit"]["candidateCount"],
-            "omissions": recovery_digest([pack["skippedTotal"], pack.get("skipped")])}
+            "omissions": recovery_digest([pack["skippedTotal"], pack["skipped"]])}
 
 
 def recovery_pack_delta(before, after):
@@ -3191,7 +3226,7 @@ def main():
             if args.compare_recovery:
                 source_digest = recovery_source_digest(evidence, spans, workspace)
             summary["grading"]["supply"] = {
-                "spans": len(inventory), "inventory_sha256": recovery_digest(inventory),
+                "spans": len(inventory), "inventory_sha256": recovery_digest(inventory_metadata(inventory)),
                 "judgments_sha256": RETRIEVAL_DIGEST, "exit": code, "seconds": seconds,
                 "admission": {stage: dict(collections.Counter(row[stage + "Eligibility"]
                               for row in inventory.values())) for stage in supply}}
@@ -3744,6 +3779,10 @@ def exact_record_self_test(scratch, arm, healthy_metrics):
     arm("equivalent copies count once and withheld-only concepts stay excluded",
         len(inventory) == 4 and supply == {"search": admitted, "pack": admitted})
     arm("inspection is invariant to row order", inspect(spans[::-1]) == (inventory, supply))
+    private = inspect([dict(row, excerpt="private") for row in spans])[0]
+    arm("screened excerpts stay out of the metadata receipt",
+        inventory_metadata(private) == inventory_metadata(inventory)
+        and sum(row.get("excerpt") == "private" for row in private.values()) == 3)
     conflicting = '{"searchEligibility":"denied",' + spans[0]["metadata_json"][1:]
     for name, change in [
         ("absent page", spans[:-1]), ("duplicate", spans[:3] + spans[:1]),
@@ -4063,14 +4102,19 @@ def self_test(ee=None, keep=False):
         digest = "blake3:" + "1" * 64
         # Independent b3sum vector for ev_a with distinct little-endian u32 values.
         revision = "blake3:ff3a8f87a049b19c088dbf3630fc0b2f4780761e2357303a1a432e16efa70e24"
+        arm("evidence revision matches b3sum", evidence_revision("ev_a", digest, 3, 7) == revision)
+        message = "café " * 26 + "[REDACTED:high_entropy_secret]"
+        excerpt = json.dumps(dict(type="user", message=dict(role="user", content=message)))
+        digest = excerpt_hash(excerpt)
+        revision = evidence_revision("ev_a", digest, 3, 7)
         original = dict(producerKind="cass_import", contentHash=digest,
                         role="user", cassSpanId=digest, upstreamRefHash=digest,
                         canonicalExcerptHash=digest, canonicalProvenanceRevision=3,
                         securityPolicyEpoch=7, sessionId="test", startLine=1, endLine=1,
                         workspaceId="test", secretRedactionStatus="clean", redactionClassesJson="[]",
-                        excerpt="use version 1", searchEligibility="admitted", packEligibility="admitted")
+                        excerpt=excerpt, searchEligibility="admitted", packEligibility="admitted")
         quarantined = dict(original, searchEligibility="quarantined", packEligibility="quarantined")
-        exported = dict(original, id="ev_a", contentHash=excerpt_hash(original["excerpt"]))
+        exported = dict(original, id="ev_a")
         backup_id = "bk_" + "0" * 26
         for name in ("direct", "two-chunks", "duplicate", "linked", "foreign", "wrong-owner", "wrong-index",
                      "wrong-role", "wrong-size", "extra-chunk", "duplicate-asset", "changed-chunk",
@@ -4301,7 +4345,21 @@ def self_test(ee=None, keep=False):
                 "unexpected_revisions"] == 1)
         citation = dict(scheme="cass-session", uri="cass-session://test#L1-1", locator="L1-1")
         packed = dict(evidenceSpanId="ev_a", sessionId="test", startLine=1, endLine=1,
-                      entityKind="evidence_span", entityRevision=revision, provenance=[citation])
+                      entityKind="evidence_span", entityRevision=revision, provenance=[citation],
+                      content="user: " + message)
+        for label, source, text in (
+            ("substitution past preview", original, packed["content"][:-1] + "!"),
+            ("missing role", original, message),
+            ("absent excerpt", dict(original, excerpt=None), packed["content"]),
+            ("invalid Unicode", dict(original, excerpt="\ud800"), packed["content"]),
+            ("changed excerpt with identical projection", dict(original, excerpt=excerpt + " "), packed["content"]),
+        ):
+            try:
+                check_recovered_evidence({"ev_a": source}, "pack", [dict(packed, content=text)])
+            except Harness as exc:
+                arm("reject packed " + label, exc.code == IDENTITY_ERROR)
+            else:
+                arm("reject packed " + label, False)
         cited = dict(entityKind="evidence_span", entityId="ev_a", evidenceId="ev_a",
                      entityRevision=revision, provenanceUri=citation["uri"])
         searched = dict(docId="ev_a", metadata=dict(
@@ -4355,14 +4413,34 @@ def self_test(ee=None, keep=False):
             else:
                 arm(f"reject {label} recovery citation", False)
         def selection(rows):
-            return {"items": [dict(row, rank=i) for i, row in enumerate(rows, 1)],
-                    "selectionAudit": {"selectedCount": len(rows), "candidateCount": len(rows)},
-                    "skippedTotal": 0}
+            return {"items": [dict(row, rank=i, tokenCost=1, estimatedTokens=1, feasible=True)
+                              for i, row in enumerate(rows, 1)],
+                    "budget": dict(maxTokens=1600, usedTokens=len(rows)),
+                    "selectionAudit": dict(selectedCount=len(rows), candidateCount=len(rows),
+                                           budgetLimit=1600, budgetUsed=len(rows)),
+                    "skippedTotal": 0, "skipped": []}
 
         fields = dict(section="evidence", why="query match", scores={"relevance": 1, "utility": 1})
-        item = dict(packed, **fields, content="use version 1", rank=1)
-        pack = selection([item])
+        pack = selection([dict(packed, **fields, content="use version 1")])
+        item = pack["items"][0]
         selected = recovery_selection(pack)
+        capped = dict(pack, skippedTotal=51, skipped=[dict(reason="budget") for _ in range(50)])
+        arm("recovery binds capped omissions", recovery_selection(capped)["omissions"] != selected["omissions"])
+        for label, altered in (
+            ("absent total", {k: v for k, v in pack.items() if k != "skippedTotal"}),
+            ("boolean total", dict(pack, skippedTotal=False)),
+            ("missing list", dict(pack, skipped=None)),
+            ("truncated list", dict(capped, skipped=capped["skipped"][:-1])),
+            ("malformed list", dict(pack, skippedTotal=1, skipped=[None])),
+            ("malformed budget", dict(pack, budget=[1])),
+            ("inflated sum", dict(pack, items=[dict(item, tokenCost=2, estimatedTokens=2)])),
+        ):
+            try:
+                recovery_selection(altered)
+            except Harness:
+                arm("reject recovery " + label, True)
+            else:
+                arm("reject recovery " + label, False)
         arm("additional unversioned evidence never counts as a version change",
             not recovery_selection(selection([item, dict(item, evidenceSpanId="ev_b")]))["versions"])
         for version, expected in [("0.9.0", True), ("0.8.4", False)]:
@@ -4567,9 +4645,10 @@ def self_test(ee=None, keep=False):
         for field, value in (("provenance", []), ("provenance", [{}]), ("entityRevision", "r2"),
                              ("memoryId", "mem_extra"), ("rank", 2), ("rank", True),
                              ("why", ""), ("scores", None), ("scores", {"utility": 1}),
-                             ("selectedCount", True), ("candidateCount", 0)):
+                             ("selectedCount", True), ("candidateCount", 0), ("tokenCost", 2),
+                             ("feasible", False), ("budgetLimit", 800), ("budgetUsed", 2)):
             altered = selection([item])
-            target = altered["selectionAudit"] if field.endswith("Count") else altered["items"][0]
+            target = altered["selectionAudit"] if field in altered["selectionAudit"] else altered["items"][0]
             target[field] = value
             try:
                 recovery_selection(altered)
