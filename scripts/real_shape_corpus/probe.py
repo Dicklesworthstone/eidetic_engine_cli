@@ -822,9 +822,7 @@ def inspect_supply(payload, stored_workspace, path_by_session, record_counts, eq
             raise Harness("unverified evidence policy, hash or revision", SUPPLY_UNKNOWN)
         inventory[key] = dict(binding, sessionId=sid, startLine=start, endLine=end,
                               contentHash=row["content_hash"])
-        if binding["packEligibility"] == "admitted":
-            # The screened record is private to collection and replay.
-            inventory[key]["excerpt"] = row.get("excerpt")
+        inventory[key].update(inspected_reader_fields(row, policy))
         for stage in supply:
             decision = binding[stage + "Eligibility"]
             if decision == "admitted":
@@ -834,13 +832,23 @@ def inspect_supply(payload, stored_workspace, path_by_session, record_counts, eq
     return inventory, supply
 
 
+def inspected_reader_fields(row, policy):
+    """Use the same field names as the recovery inventory for screened evidence."""
+    if "admitted" not in (row.get("pack_eligibility"), row.get("search_eligibility")):
+        return {}
+    return dict(excerpt=row.get("excerpt"), spanKind=row.get("span_kind"), role=row.get("role"),
+                instructionRisk=row.get("instruction_risk"), screeningVersion=row.get("screening_version"),
+                secretRedactionStatus=policy.get("secretRedactionStatus"))
+
+
 def inventory_metadata(inventory):
     """Keep the inventory digest over identities, policy and content hashes.
 
     The evidence file has its own byte digest. Its excerpts are used to
     verify returned text, without changing the metadata receipt.
     """
-    return {key: {k: v for k, v in row.items() if k != "excerpt"} for key, row in inventory.items()}
+    private = {"excerpt", "spanKind", "role", "instructionRisk", "screeningVersion", "secretRedactionStatus"}
+    return {key: {k: v for k, v in row.items() if k not in private} for key, row in inventory.items()}
 
 
 def concept_outcome(required, admitted, ranks):
@@ -1826,7 +1834,7 @@ def check_recovered_evidence(inventory, surface, items):
         elif ("entity_revision" in metadata
               and metadata["entity_revision"] != evidence_revision(key, digest, provenance, epoch)):
             raise Harness("search evidence revision changed")
-        if surface in ("pack", "citation") and span["producerKind"] == "cass_import":
+        if span["producerKind"] == "cass_import":
             locator = f"L{span['startLine']}-{span['endLine']}"
             uri = f"cass-session://{span['sessionId']}#{locator}"
             if surface == "citation":
@@ -1834,20 +1842,43 @@ def check_recovered_evidence(inventory, surface, items):
                     raise Harness("citation locator disagrees with its source")
                 count += 1
                 continue
+            # Import can redact either the message or its envelope. Rebuild
+            # the full reader text from this store's canonical record.
+            excerpt = span.get("excerpt")
+            if not isinstance(excerpt, str) or excerpt_hash(excerpt) != digest:
+                identity_error("reader record differs from admitted evidence")
+            text = reader_text(parse_observation(excerpt))
+            if surface == "search":
+                check_search_preview(metadata, span, uri, text)
+                count += 1
+                continue
             citations = item.get("provenance")
             if (not isinstance(citations, list) or not any(
                     isinstance(c, dict) and c.get("scheme") == "cass-session"
                     and c.get("uri") == uri and c.get("locator") == locator for c in citations)):
                 raise Harness("pack citation does not identify the recovered CASS span")
-            # Import can redact either the message or its envelope. Rebuild
-            # the full reader text from this store's canonical record.
-            excerpt = span.get("excerpt")
-            if not isinstance(excerpt, str) or excerpt_hash(excerpt) != digest:
-                identity_error("packed record differs from admitted evidence")
-            if item.get("content") != reader_text(parse_observation(excerpt)):
+            if item.get("content") != text:
                 identity_error("pack content differs from its cited reader text")
         count += 1
     return count
+
+
+def check_search_preview(metadata, span, uri, text):
+    """Bind the text and grouping keys used by the five-slot search replay."""
+    # Evidence documents use search::content_preview_with_flag. Its limit
+    # counts Unicode scalar values and the suffix is three ASCII periods.
+    truncated = len(text) > 240
+    version = span.get("screeningVersion")
+    expected = dict(kind="evidence_span", producer_kind="cass_import", provenance_uri=uri,
+                    content=text[:240] + ("..." if truncated else ""),
+                    span_kind=span.get("spanKind"), screening_version=str(version),
+                    search_eligibility=span["searchEligibility"], pack_eligibility=span["packEligibility"],
+                    instruction_risk=span.get("instructionRisk"),
+                    secret_redaction_status=span.get("secretRedactionStatus"))
+    if (type(version) is not int or version <= 0 or metadata.get("role") != span.get("role")
+            or metadata.get("content_truncated") is not truncated
+            or any(not isinstance(v, str) or not v or metadata.get(k) != v for k, v in expected.items())):
+        identity_error("search preview or policy differs from its cited evidence")
 
 
 def observed_locations(surface, items, inventory, path_by_session, record_counts):
@@ -4108,6 +4139,7 @@ def self_test(ee=None, keep=False):
         digest = excerpt_hash(excerpt)
         revision = evidence_revision("ev_a", digest, 3, 7)
         original = dict(producerKind="cass_import", contentHash=digest,
+                        spanKind="message", instructionRisk="none", screeningVersion=1,
                         role="user", cassSpanId=digest, upstreamRefHash=digest,
                         canonicalExcerptHash=digest, canonicalProvenanceRevision=3,
                         securityPolicyEpoch=7, sessionId="test", startLine=1, endLine=1,
@@ -4364,7 +4396,33 @@ def self_test(ee=None, keep=False):
                      entityRevision=revision, provenanceUri=citation["uri"])
         searched = dict(docId="ev_a", metadata=dict(
             session_id="test", start_line="1", end_line="1", content_hash=digest,
+            kind="evidence_span", producer_kind="cass_import", provenance_uri=citation["uri"],
+            span_kind="message", role="user", screening_version="1", instruction_risk="none",
+            secret_redaction_status="clean", search_eligibility="admitted", pack_eligibility="admitted",
+            content=packed["content"], content_truncated=False,
             security_policy_epoch="7", canonical_provenance_revision="3"))
+        for key, value in (("content", "other"), ("content_truncated", 0), ("role", "assistant"),
+                           ("producer_kind", "other"), ("span_kind", "summary"), ("screening_version", "2"),
+                           ("secret_redaction_status", "redacted"), ("instruction_risk", "high"),
+                           ("search_eligibility", "denied"), ("pack_eligibility", "denied"),
+                           ("provenance_uri", "cass-session://other#L1-1")):
+            changed = dict(searched, metadata=dict(searched["metadata"], **{key: value}))
+            try:
+                check_recovered_evidence({"ev_a": original}, "search", [changed])
+            except Harness as exc:
+                arm("reject changed search " + key, exc.code == IDENTITY_ERROR)
+            else:
+                arm("reject changed search " + key, False)
+        for length in (240, 241):
+            body = "é" * (length - len("user: "))
+            record = json.dumps(dict(type="user", message=dict(role="user", content=body)))
+            digest_at_limit = excerpt_hash(record)
+            span = dict(original, excerpt=record, contentHash=digest_at_limit, canonicalExcerptHash=digest_at_limit)
+            preview = "user: " + "é" * 234 + ("..." if length == 241 else "")
+            hit = dict(searched, metadata=dict(searched["metadata"], content=preview,
+                       content_hash=digest_at_limit, content_truncated=length == 241))
+            arm(f"search preview at {length} Unicode characters",
+                check_recovered_evidence({"ev_a": span}, "search", [hit]) == 1)
         for surface, malformed in (("pack", dict(packed, startLine="1")),
                                    ("pack", dict(packed, endLine=True)),
                                    ("search", dict(searched, metadata=dict(searched["metadata"], start_line=1)))):
