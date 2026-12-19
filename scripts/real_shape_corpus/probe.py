@@ -1084,16 +1084,42 @@ def check_measurement_receipt(command, payload, seconds, workspace, workspace_id
             raise Harness("pack task or budget differs from measured workload")
         check_pack_receipt(payload, seconds, seen)
     elif command[0] == "search":
-        elapsed = data.get("elapsedMs")
-        # sourceMode records the request. A reported fallback is a separate
-        # observation and does not change which workload was requested.
-        mode = "hybrid"
-        if "--source-mode" in command[2:]:
-            mode = command[command.index("--source-mode", 2) + 1]
-        if (not isinstance(request, dict) or request.get("sourceMode") != mode
-                or data.get("query") != command[1] or type(elapsed) not in (int, float)
-                or not 0 <= elapsed <= seconds * 1000):
-            raise Harness("search request or elapsed time differs from measured workload")
+        check_search_receipt(command, data, seconds)
+
+
+def check_search_receipt(command, data, seconds):
+    """Bind the returned search metrics to the workload and visible results."""
+    request, metrics = data.get("request"), data.get("metrics")
+    if not isinstance(request, dict) or not isinstance(metrics, dict):
+        raise Harness("missing search request or metrics")
+    # Skip the query itself, even when it looks like a flag. Negative-query
+    # controls exercise the CLI default of ten results.
+    options = command[2:]
+    mode = options[options.index("--source-mode") + 1] if "--source-mode" in options else "hybrid"
+    limit = options[options.index("--limit") + 1] if "--limit" in options else "10"
+    if (data.get("query") != command[1] or request.get("sourceMode") != mode
+            or metrics.get("sourceModeRequested") != mode
+            or any(row.get("memoryScope") != "swarm" or row.get("strictScope") is not False
+                   or row.get("strictSourceMode") is not False for row in (request, metrics))):
+        raise Harness("search request or scope differs from measured workload")
+    # A hybrid request may have used just one lane. Retention reads ask
+    # explicitly for lexical results and must actually use that lane.
+    applied = metrics.get("sourceModeApplied")
+    if (applied not in ("hybrid", "lexical_only", "semantic_only")
+            or (mode == "lexical_only" and applied != mode)
+            or metrics.get("fallbackApplied") is not (applied != mode)):
+        raise Harness("inconsistent search source mode or fallback")
+    requested, returned = metrics.get("requestedLimit"), metrics.get("returnedCount")
+    if (type(requested) is not int or str(requested) != limit
+            or type(returned) is not int or not 0 <= returned <= requested
+            or type(data.get("resultCount")) is not int or data["resultCount"] != returned
+            or type(metrics.get("errorCount")) is not int or metrics["errorCount"] != 0):
+        raise Harness("search result counts differ from measured workload")
+    # RetrievalMetrics rounds to six decimal places in milliseconds.
+    elapsed, reported = data.get("elapsedMs"), metrics.get("elapsedMs")
+    if (type(elapsed) not in (int, float) or not 0 <= elapsed <= seconds * 1000
+            or type(reported) not in (int, float) or not max(0, elapsed - 1e-6) <= reported <= elapsed + 1e-6):
+        raise Harness("search elapsed time differs from measured workload")
 
 
 def checked_write(data, index):
@@ -5477,22 +5503,54 @@ def self_test(ee=None, keep=False):
         pack_receipt(repeat_id, elapsed=0)
         arm("distinct invocations can select identical packs", seen_packs == {first_id, repeat_id})
 
-        def search_receipt(options, **changes):
-            data = dict({"request": dict(sourceMode="hybrid"), "elapsedMs": 100.5, "query": "task"}, **changes)
+        def search_receipt(options, *, mode="hybrid", limit=10, stats=None, **changes):
+            scope = dict(strictSourceMode=False, memoryScope="swarm", strictScope=False)
+            metrics = dict(**scope, sourceModeRequested=mode, sourceModeApplied=mode, fallbackApplied=False,
+                           requestedLimit=limit, returnedCount=2, errorCount=0, elapsedMs=100.5)
+            metrics.update(stats or {})
+            data = dict({"request": dict(**scope, sourceMode=mode), "elapsedMs": 100.5000004,
+                         "resultCount": 2, "metrics": metrics, "query": "task"}, **changes)
             check_measurement_receipt(["search", "task", *options], dict(data=data), 0.101,
                                       "ws", "corpus", seen_packs)
 
         lexical = ["--source-mode", "lexical_only", "--limit", "5"]
-        search_receipt(["--limit", "10"])
-        search_receipt(lexical, request=dict(sourceMode="lexical_only"))
         for label, options, changes in (
-            ("substituted lexical mode", [], dict(request=dict(sourceMode="lexical_only"))),
-            ("hybrid retention read", lexical, {}),
+            ("rounded hybrid timing", ["--limit", "10"], {}),
+            ("lexical fallback", [], dict(stats=dict(sourceModeApplied="lexical_only", fallbackApplied=True))),
+            ("lexical retention", lexical, dict(mode="lexical_only", limit=5)),
+        ):
+            try:
+                search_receipt(options, **changes)
+            except Harness:
+                arm("allow " + label, False)
+            else:
+                arm("allow " + label, True)
+        for label, options, changes in (
+            ("substituted lexical mode", [], dict(mode="lexical_only")),
+            ("hybrid retention read", lexical, dict(limit=5)),
+            ("retention switched lanes", lexical, dict(mode="lexical_only", limit=5,
+                stats=dict(sourceModeApplied="hybrid", fallbackApplied=True))),
+            ("retention ignored limit", lexical, dict(mode="lexical_only")),
             ("missing search request", [], dict(request=None)),
+            ("missing search metrics", [], dict(metrics=None)),
+            ("substituted search scope", [], dict(stats=dict(memoryScope="workspace"))),
+            ("inconsistent strict scope", [], dict(stats=dict(strictScope=True))),
+            ("integer strict source mode", [], dict(stats=dict(strictSourceMode=0))),
+            ("contradictory requested lane", [], dict(stats=dict(sourceModeRequested="lexical_only"))),
+            ("missing fallback flag", [], dict(stats=dict(sourceModeApplied="semantic_only"))),
+            ("spurious fallback", [], dict(stats=dict(fallbackApplied=True))),
+            ("wrong default search limit", [], dict(limit=20)),
+            ("boolean search limit", [], dict(limit=True)),
+            ("overfull search page", ["--limit", "1"], dict(limit=1)),
+            ("reported fewer search hits", [], dict(stats=dict(returnedCount=1))),
+            ("boolean zero hits", [], dict(resultCount=0, stats=dict(returnedCount=False))),
+            ("search metric error", [], dict(stats=dict(errorCount=1))),
             ("other search task", [], dict(query="other")),
             ("boolean search time", [], dict(elapsedMs=True)),
             ("negative search time", [], dict(elapsedMs=-1)),
-            ("search longer than process", [], dict(elapsedMs=101.01)),
+            ("contradictory metric time", [], dict(stats=dict(elapsedMs=80))),
+            ("invalid metric time", [], dict(stats=dict(elapsedMs=math.nan))),
+            ("search longer than process", [], dict(elapsedMs=101.01, stats=dict(elapsedMs=101.01))),
         ):
             try:
                 search_receipt(options, **changes)
