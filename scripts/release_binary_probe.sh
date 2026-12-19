@@ -86,6 +86,18 @@ sha256_of() {
     fi
 }
 
+capture_digest() {
+    # Live capture writes exactly 64 lowercase hex digits and a newline.
+    # Checking the byte count also rejects a second record or embedded NUL.
+    local file="$1" bytes digest
+    if [ -f "$file" ] && [ ! -L "$file" ] && bytes="$(wc -c <"$file")" &&
+        [ "$bytes" -eq 65 ] && IFS= read -r digest <"$file" && [[ "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+        printf '%s' "$digest"
+    else
+        die_env "expected one complete SHA-256 capture in $file"
+    fi
+}
+
 # Resolve symlinks in the path itself. On macOS /tmp and /var are symlinks, and
 # ee's store paths disagree with a symlinked workspace root.
 physical_dir() {
@@ -618,19 +630,16 @@ grade() {
     fi
 
     if [ "$PACK_STAGE_REQUIRED" = 1 ] || [ -d "$CAP/near-tie" ]; then
-        local near_tie="" near_tie_ok=false commit="" binary_sha=""
+        local near_tie="" near_tie_ok=false commit=""
         q_into commit version '.data.source.gitCommit // empty'
-        if [ -f "$CAP/binary.sha256" ]; then
-            IFS= read -r binary_sha <"$CAP/binary.sha256" || true
-        fi
         if ! near_tie="$(python3 "$SCRIPT_DIR/lib/release_pack_determinism.py" grade \
             --captures "$CAP/near-tie")"; then
             near_tie="${near_tie:-missing or invalid near-tie captures}"
         elif ! [[ "$commit" =~ ^[0-9a-f]{40}$ ]]; then
             near_tie="missing or invalid binary gitCommit for near-tie comparison"
-        elif ! [[ "$binary_sha" =~ ^[0-9a-f]{64}$ ]]; then
+        elif ! [[ "$BINARY_SHA" =~ ^[0-9a-f]{64}$ ]]; then
             near_tie="missing or invalid binary digest for near-tie comparison"
-        elif ! jq -e --arg commit "$commit" --arg sha "$binary_sha" \
+        elif ! jq -e --arg commit "$commit" --arg sha "$BINARY_SHA" \
                 '.sourceCommit == $commit and .binarySha256 == $sha' <<<"$near_tie" >/dev/null; then
             near_tie="near-tie captures disagree with binary gitCommit or digest"
         elif jq -e '.pass == true' <<<"$near_tie" >/dev/null; then
@@ -651,13 +660,10 @@ grade() {
 
 # Assemble the verdict object from ROWS. Precondition false -> incomplete.
 verdict_json() {
-    local archive_src="$1" archive_sha="$2" binary_sha=""
-    if [ -f "$CAP/binary.sha256" ]; then
-        IFS= read -r binary_sha <"$CAP/binary.sha256" || true
-    fi
+    local archive_src="$1" archive_sha="$2"
     printf '%s' "$ROWS" | jq -cs \
         --arg schema "$SCHEMA" --arg src "$archive_src" --arg sha "$archive_sha" \
-        --arg binary_sha "$binary_sha" \
+        --arg binary_sha "$BINARY_SHA" \
         --slurpfile version <(cat "$CAP/version.json" 2>/dev/null || echo '{}') '
         ($version[0].data // {}) as $v
         | (map(select(.kind == "precondition" and .pass == false)) | length) as $pre
@@ -1040,6 +1046,21 @@ PY
         printf '  FAIL  %-40s -> exit %s file=%s\n' "--output written on pass" "$rc_out" "$out_pass" >&2
         failures=$((failures + 1))
     fi
+    local invalid="$root/invalid-identity" name
+    mkdir "$invalid" || die_env "cannot set up digest controls"
+    for name in archive binary; do
+        "$0" --replay "$invalid" --output "$out_fail" --json >"$root/$name.out" 2>"$root/$name.err"
+        rc_out=$?
+        if [ "$rc_out" -ne 3 ] || [ -e "$out_fail" ] ||
+            ! grep -qF "expected one complete SHA-256 capture in $invalid/$name.sha256" "$root/$name.err"; then
+            printf '  FAIL  replay did not reject invalid %s identity\n' "$name" >&2
+            failures=$((failures + 1))
+        fi
+        if [ "$name" = archive ]; then
+            cp "$d/archive.sha256" "$invalid/" || die_env "cannot prepare archive digest"
+            cat "$d/binary.sha256" "$d/binary.sha256" >"$invalid/binary.sha256" || die_env "cannot duplicate digest"
+        fi
+    done
     printf '1\n' >"$d/index_status.exit"
     ( "$0" --replay "$d" --output "$out_fail" --json >/dev/null ) 2>/dev/null
     rc_out=$?
@@ -1297,6 +1318,18 @@ EOF
         printf '  FAIL  nested archive path did not survive selection\n' >&2
         failures=$((failures + 1))
     fi
+    # An extraction alone loses the first copy of a repeated pathname.
+    printf 'other' >"$root/ee" || die_env "cannot create duplicate member"
+    COPYFILE_DISABLE=1 tar -cf "$root/repeated.tar" -C "$nested" ee -C "$root" ee ||
+        die_env "cannot create repeated archive path"
+    "$0" --archive "$root/repeated.tar" --sha256 "$(sha256_of "$root/repeated.tar")" \
+        --workdir "$root/repeated" --json >"$root/repeated.out" 2>"$root/repeated.err"
+    rc_out=$?
+    if [ "$rc_out" -ne 3 ] || [ -e "$root/repeated/unpacked/ee" ] ||
+        ! grep -qF 'expected exactly one ee archive member' "$root/repeated.err"; then
+        printf '  FAIL  repeated archive path reached extraction\n' >&2
+        failures=$((failures + 1))
+    fi
     if (prepare_probe_workdir "$fresh") >"$root/reuse.out" 2>"$root/reuse.err" ||
         ! grep -qF 'work directory must be empty' "$root/reuse.err"; then
         printf '  FAIL  prior work directory reached acquisition\n' >&2
@@ -1462,7 +1495,7 @@ verify_release_dir() {
 # --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
-ARCHIVE="" SHA="" EXPECTED_TARGET="" OUTPUT_FILE="" VERIFY_RELEASE_DIR="" PROOF_CAPSULE=""
+ARCHIVE="" SHA="" BINARY_SHA="" EXPECTED_TARGET="" OUTPUT_FILE="" VERIFY_RELEASE_DIR="" PROOF_CAPSULE=""
 CANDIDATE_SHA="" CANDIDATE_VERSION="" DSR_MANIFEST=""
 ALLOW_COMPILE_ONLY=() MODEL_CACHE="" WORKDIR="" REPLAY="" JSON=0 SELF_TEST=0
 while [ $# -gt 0 ]; do
@@ -1563,8 +1596,10 @@ fi
 if [ -n "$REPLAY" ]; then
     [ -d "$REPLAY" ] || die_env "--replay directory not found: $REPLAY"
     CAP="$REPLAY"
+    ARCHIVE_SHA="$(capture_digest "$CAP/archive.sha256")" || exit 3
+    BINARY_SHA="$(capture_digest "$CAP/binary.sha256")" || exit 3
     grade
-    emit "$(verdict_json "replay:$REPLAY" "$(cat "$REPLAY/archive.sha256" 2>/dev/null || echo unknown)")"
+    emit "$(verdict_json "replay:$REPLAY" "$ARCHIVE_SHA")"
 fi
 
 [ -n "$ARCHIVE" ] || die_env "--archive <url|path> is required (or --replay / --self-test)"
@@ -1608,11 +1643,14 @@ if [ -n "$EXPECTED_TARGET" ]; then
     printf '%s\n' "$EXPECTED_TARGET" >"$CAP/expected_target" || die_env "cannot record expected target"
 fi
 
+# The extracted tree alone cannot distinguish two members at the same path.
+tar -tf "$archive_file" | LC_ALL=C awk -F/ '$NF == "ee" { count++ } END { exit (count != 1) }' ||
+    die_env "expected exactly one ee archive member in $archive_file"
 tar -xf "$archive_file" -C "$WORK/unpacked" || die_env "could not unpack $archive_file"
 EE_BIN="$(probe_binary "$WORK/unpacked")" || die_env "invalid ee payload in $archive_file"
 chmod u+x "$EE_BIN" || die_env "cannot make the extracted ee executable"
-binary_sha="$(sha256_of "$EE_BIN")" || die_env "cannot hash unpacked executable"
-printf '%s\n' "$binary_sha" >"$CAP/binary.sha256" || die_env "cannot record unpacked executable digest"
+BINARY_SHA="$(sha256_of "$EE_BIN")" || die_env "cannot hash unpacked executable"
+printf '%s\n' "$BINARY_SHA" >"$CAP/binary.sha256" || die_env "cannot record unpacked executable digest"
 
 # An inherited database or index path takes precedence over --workspace.
 # Isolate both the CLI and the Python pack probe before the first capture.

@@ -1793,6 +1793,33 @@ ensure_rust() {
   rustup component add rustfmt clippy 2>/dev/null || true
 }
 
+read_release_archive() {
+  local mode="$1"
+  if command -v xz >/dev/null 2>&1; then
+    xz -dc "$TMP/$TAR" | tar "$mode" -f - -C "$TMP/extract"
+  elif command -v unxz >/dev/null 2>&1; then
+    unxz -c "$TMP/$TAR" | tar "$mode" -f - -C "$TMP/extract"
+  elif tar --help 2>&1 | grep -q -- '-J\|--xz'; then
+    tar "$mode" -J -f "$TMP/$TAR" -C "$TMP/extract"
+  else
+    err "xz decompression unavailable. Install xz-utils (apt/brew install xz)."
+    return 1
+  fi
+}
+
+extract_release_archive() {
+  mkdir "$TMP/extract" || return 1
+  # Two members can share one path. After extraction even a complete
+  # filesystem walk sees only the last one. Check both representations.
+  if ! read_release_archive -t | LC_ALL=C awk -F/ -v name="$BINARY" \
+      '$NF == name { count++ } END { exit (count != 1) }'; then
+    err "Expected exactly one '$BINARY' member in the release archive"
+    return 1
+  fi
+  read_release_archive -x || return 1
+  select_extracted_binary
+}
+
 select_extracted_binary() {
   local candidate complete=0 executable_count=0
   local all_candidates=()
@@ -2050,19 +2077,7 @@ else
   fi
 
   info "Extracting"
-  mkdir -p "$TMP/extract"
-  if command -v xz >/dev/null 2>&1; then
-    xz -dc "$TMP/$TAR" | tar -xf - -C "$TMP/extract"
-  elif command -v unxz >/dev/null 2>&1; then
-    unxz -c "$TMP/$TAR" | tar -xf - -C "$TMP/extract"
-  elif tar --help 2>&1 | grep -q -- '-J\|--xz'; then
-    tar -xJf "$TMP/$TAR" -C "$TMP/extract"
-  else
-    err "xz decompression unavailable. Install xz-utils (apt/brew install xz)."
-    exit 1
-  fi
-
-  if ! select_extracted_binary; then
+  if ! extract_release_archive; then
     exit 1
   fi
   check_binary_destination || exit 1

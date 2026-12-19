@@ -100,6 +100,25 @@ test_digest_path() (
 )
 expect_result success "archive digest independent of filename escaping" test_digest_path
 
+test_archive_members() (
+  local layout="$1"
+  TMP="$HARNESS_TMP/member $layout"
+  TAR="test.tar.xz"
+  mkdir -p "$TMP/a" "$TMP/b" || exit 1
+  printf 'first' > "$TMP/a/ee" || exit 1
+  printf 'second' > "$TMP/b/ee" || exit 1
+  set -- -C "$TMP/a" ee
+  if [[ "$layout" == repeated ]]; then set -- "$@" -C "$TMP/b" ee; fi
+  COPYFILE_DISABLE=1 tar -cf - "$@" | xz -c >"$TMP/$TAR" || exit 1
+  if extract_release_archive; then
+    [[ "$layout" == single && -x "$BIN" && "$(cat "$BIN")" == first ]]
+  else
+    [[ "$layout" == repeated && ! -e "$TMP/extract/ee" ]]
+  fi
+)
+expect_result success "a single archive member reaches installation" test_archive_members single
+expect_result success "a repeated archive path fails before extraction" test_archive_members repeated
+
 test_destination() (
   local root="$HARNESS_TMP/destination $1" status=0
   mkdir -p "$root/home" "$root/bin" || exit 1
