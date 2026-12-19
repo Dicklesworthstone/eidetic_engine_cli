@@ -18,7 +18,12 @@ $DownloadedInstallerHash = ""
 $InstallerOutputPath = ""
 $InstalledBinary = ""
 $CargoPathSuppressed = $false
+$enteredSandbox = $false
 
+# Resolve caller-relative paths before running children outside the caller's workspace.
+$ArtifactRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ArtifactRoot)
+$InstallRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallRoot)
+$LogPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LogPath)
 $logDir = Split-Path -Parent $LogPath
 if (-not [string]::IsNullOrWhiteSpace($logDir)) {
     New-Item -ItemType Directory -Force -Path $logDir | Out-Null
@@ -35,7 +40,10 @@ $originalProcessEnv = @{}
 $inheritedOverrides = @([Environment]::GetEnvironmentVariables("Process").Keys | Where-Object {
     $_ -match '^(EE_|CASS_|XDG_)' -and $_ -notin @("EE_EMBED_MODEL_DIR", "EE_EMBED_DOWNLOAD")
 })
-foreach ($name in $inheritedOverrides + @("APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR", "USERPROFILE", "HOME", "PATH", "CARGO_HOME", "RUSTUP_HOME", "NO_COLOR", "EE_INSTALL_SEMANTIC_SMOKE")) {
+$sandboxDirs = @("APPDATA", "LOCALAPPDATA", "TEMP", "USERPROFILE", "XDG_DATA_HOME", "XDG_CONFIG_HOME",
+                 "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "CARGO_HOME", "RUSTUP_HOME")
+foreach ($name in $inheritedOverrides + $sandboxDirs + @("TMP", "TMPDIR", "HOME", "PATH", "NO_COLOR",
+                                                        "EE_EMBED_MODEL_DIR", "EE_INSTALL_SEMANTIC_SMOKE")) {
     $originalProcessEnv[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
 }
 
@@ -90,7 +98,7 @@ function Write-LiveSmokeEvent {
         first_failure_diagnosis = $Diagnosis
         details = $Details
     }
-    $event | ConvertTo-Json -Compress -Depth 8 | Add-Content -Path $LogPath -Encoding utf8
+    $event | ConvertTo-Json -Compress -Depth 8 | Add-Content -LiteralPath $LogPath -Encoding utf8
 }
 
 function Fail-Smoke {
@@ -141,31 +149,83 @@ function Find-PowerShellHost {
     throw "neither pwsh nor powershell is available"
 }
 
+function Invoke-LiveSmokeJson {
+    param([string]$Phase, [string]$Expected, [string[]]$Arguments)
+    $stderr = Join-Path $ArtifactRoot "$Phase.stderr.txt"
+    try {
+        $output = @(& $InstalledBinary @Arguments --json 2> $stderr)
+        $code = $LASTEXITCODE
+    } catch {
+        Fail-Smoke -Phase $Phase -Diagnosis "Could not run ee $Expected"
+    }
+    if ($code -ne 0) {
+        Fail-Smoke -Phase $Phase -Diagnosis "ee $Expected exited $code" -Details @{ exit_code = $code }
+    }
+    try {
+        $body = $output -join "`n"
+        $response = $body | ConvertFrom-Json -ErrorAction Stop
+        if (-not $body.TrimStart().StartsWith("{") -or $response.schema -isnot [string] -or
+            $response.schema -cne "ee.response.v2" -or $response.success -isnot [bool] -or
+            -not $response.success -or $null -ne $response.PSObject.Properties["error"] -or
+            $response.data -isnot [pscustomobject]) { throw "invalid response" }
+        $data = $response.data
+        if ($Expected -ne "model status" -and ($data.command -isnot [string] -or $data.command -cne $Expected)) {
+            throw "wrong command"
+        }
+        # Keep missing fields inside the phase's failure report under StrictMode.
+        switch ($Expected) {
+            "init" {
+                if ($data.status -isnot [string] -or $data.status -cne "created" -or
+                    $data.actionErrors -isnot [array] -or $data.actionErrors.Count) { throw "workspace creation" }
+            }
+            "remember" {
+                if ($data.persisted -isnot [bool] -or -not $data.persisted -or
+                    $data.memoryId -isnot [string] -or -not $data.memoryId) { throw "memory persistence" }
+            }
+            "index_rebuild" {
+                if ($data.status -isnot [string] -or $data.status -cne "success" -or
+                    $data.errors -isnot [array] -or $data.errors.Count -or
+                    ($data.memories_indexed -isnot [int] -and $data.memories_indexed -isnot [long]) -or
+                    $data.memories_indexed -ne 1) { throw "index rebuild" }
+            }
+            "model status" {
+                $ready = $data.modelLifecycle.semanticReadiness
+                if ($data.schema -isnot [string] -or $data.schema -cne "ee.model.status.v2" -or
+                    $ready.state -isnot [string] -or $ready.mode -isnot [string] -or
+                    $ready.selectedModelId -isnot [string] -or [string]::IsNullOrWhiteSpace($ready.selectedModelId)) {
+                    throw "model status"
+                }
+            }
+        }
+        return $response
+    } catch {
+        Fail-Smoke -Phase $Phase -Diagnosis "ee $Expected did not return a successful JSON response"
+    }
+}
+
 try {
     if ([string]::IsNullOrWhiteSpace($env:WINDIR)) {
         Fail-Smoke -Phase "preflight" -Diagnosis "windows-installer-live-smoke.ps1 must run on Windows"
     }
 
-    $sandboxUserProfile = Join-Path $ArtifactRoot "userprofile"
-    $sandboxLocalAppData = Join-Path $ArtifactRoot "localappdata"
-    $sandboxAppData = Join-Path $ArtifactRoot "appdata"
-    $sandboxTemp = Join-Path $ArtifactRoot "temp"
-    foreach ($dir in @($sandboxUserProfile, $sandboxLocalAppData, $sandboxAppData, $sandboxTemp)) {
-        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    if ($env:EE_EMBED_MODEL_DIR) {
+        $env:EE_EMBED_MODEL_DIR = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:EE_EMBED_MODEL_DIR)
     }
     foreach ($name in $inheritedOverrides) {
         [Environment]::SetEnvironmentVariable($name, [NullString]::Value, "Process")
     }
-    $env:HOME = $sandboxUserProfile
-    $env:USERPROFILE = $sandboxUserProfile
-    $env:LOCALAPPDATA = $sandboxLocalAppData
-    $env:APPDATA = $sandboxAppData
-    $env:TEMP = $sandboxTemp
-    $env:TMP = $sandboxTemp
-    $env:TMPDIR = $sandboxTemp
-    $env:CARGO_HOME = Join-Path $ArtifactRoot "cargo-home-disabled"
-    $env:RUSTUP_HOME = Join-Path $ArtifactRoot "rustup-home-disabled"
+    $sandbox = Join-Path $ArtifactRoot ("smoke-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $sandbox | Out-Null
+    foreach ($name in $sandboxDirs) {
+        $dir = New-Item -ItemType Directory -Path (Join-Path $sandbox $name)
+        [Environment]::SetEnvironmentVariable($name, $dir.FullName, "Process")
+    }
+    $env:HOME = $env:USERPROFILE
+    $env:TMP = $env:TEMP
+    $env:TMPDIR = $env:TEMP
     $env:NO_COLOR = "1"
+    Push-Location -LiteralPath $sandbox
+    $enteredSandbox = $true
     Remove-RustFromProcessPath
 
     Write-LiveSmokeEvent -Phase "preflight" -Result "pass" -Details @{
@@ -196,7 +256,7 @@ try {
     $InstallerUrl = "https://github.com/$Repo/releases/download/$ResolvedTag/install.ps1"
     $installerPath = Join-Path $ArtifactRoot "install.ps1"
     try {
-        Invoke-WebRequest -Uri $InstallerUrl -UseBasicParsing -OutFile $installerPath -TimeoutSec 60
+        Invoke-WebRequest -Uri $InstallerUrl -UseBasicParsing -OutFile $installerPath -TimeoutSec 60 -UserAgent "ee-windows-installer-live-smoke"
         $DownloadedInstallerHash = (Get-FileHash -Path $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
     } catch {
         Fail-Smoke -Phase "download_installer" -Diagnosis "failed to download release install.ps1 with Invoke-WebRequest -OutFile: $($_.Exception.Message)"
@@ -211,6 +271,15 @@ try {
     $InstallerOutputPath = Join-Path $ArtifactRoot "installer-output.txt"
     $env:EE_INSTALL_SEMANTIC_SMOKE = "require"
     $psExe = Find-PowerShellHost
+    # A temporary USERPROFILE cannot redirect the persistent user PATH or
+    # the host's PowerShell profile. Never retry without this switch.
+    $tokens = $null
+    $parseErrors = $null
+    $installer = [System.Management.Automation.Language.Parser]::ParseFile($installerPath, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors.Count -or $null -eq $installer.ParamBlock -or
+        "NoShellIntegration" -notin @($installer.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })) {
+        Fail-Smoke -Phase "invoke_installer" -Diagnosis "Release installer must parse and support -NoShellIntegration for an isolated install"
+    }
     $installerArgs = @(
         "-NoLogo",
         "-NoProfile",
@@ -224,6 +293,7 @@ try {
         $installBin,
         "-Verify",
         "-NoConfigure",
+        "-NoShellIntegration",
         "-Force"
     )
     $installerOutput = @(& $psExe @installerArgs 2>&1)
@@ -255,9 +325,10 @@ try {
         install_dir = ConvertTo-DisplayPath -Path $installBin
         verify_flag = $true
         no_configure_flag = $true
+        no_shell_integration_flag = $true
     }
 
-    if (-not (Test-Path $InstalledBinary)) {
+    if (-not (Test-Path -LiteralPath $InstalledBinary -PathType Leaf)) {
         Fail-Smoke -Phase "verify_binary_version" -Diagnosis "installed ee.exe was not found at $(ConvertTo-DisplayPath -Path $InstalledBinary)"
     }
     $expectedVersion = $ResolvedTag.TrimStart("v")
@@ -265,7 +336,7 @@ try {
     $versionExitCode = $LASTEXITCODE
     $versionText = ($versionOutput -join "`n")
     $expectedPattern = '^\s*ee\s+v?' + [regex]::Escape($expectedVersion) + '\s*$'
-    if ($versionExitCode -ne 0 -or $versionText -cnotmatch $expectedPattern) {
+    if ($versionExitCode -ne 0 -or $versionOutput.Count -ne 1 -or $versionText -cnotmatch $expectedPattern) {
         Fail-Smoke -Phase "verify_binary_version" -Diagnosis "ee --version did not report $expectedVersion; exit=$versionExitCode output=$versionText" -Details @{
             exit_code = $versionExitCode
             output = $versionText
@@ -276,64 +347,23 @@ try {
         output = $versionText
     }
 
-    $doctorStderr = Join-Path $ArtifactRoot "doctor.stderr.txt"
-    $doctorOutput = @(& $InstalledBinary doctor --json 2> $doctorStderr)
-    $doctorExitCode = $LASTEXITCODE
-    $doctorText = ($doctorOutput -join "`n")
-    if ($doctorExitCode -ne 0) {
-        Fail-Smoke -Phase "doctor_json" -Diagnosis "ee doctor --json exited $doctorExitCode; output=$doctorText" -Details @{
-            exit_code = $doctorExitCode
-            output = $doctorText
-        }
-    }
-    try {
-        $doctorJson = $doctorText | ConvertFrom-Json
-        $doctorSchema = [string] $doctorJson.schema
-    } catch {
-        Fail-Smoke -Phase "doctor_json" -Diagnosis "ee doctor --json did not emit parseable JSON: $($_.Exception.Message)" -Details @{
-            output = $doctorText
-        }
-    }
+    $doctor = Invoke-LiveSmokeJson "doctor_json" "doctor" @("doctor")
     Write-LiveSmokeEvent -Phase "doctor_json" -Result "pass" -Details @{
-        exit_code = $doctorExitCode
-        schema = $doctorSchema
+        exit_code = 0
+        schema = $doctor.schema
     }
 
-    $semanticWorkspace = Join-Path $ArtifactRoot "semantic-first-use-workspace"
-    New-Item -ItemType Directory -Force -Path $semanticWorkspace | Out-Null
-    @(& $InstalledBinary init --workspace $semanticWorkspace --json 2>&1) | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Fail-Smoke -Phase "semantic_first_use_init" -Diagnosis "ee init failed for semantic first-use workspace"
-    }
-    @(& $InstalledBinary remember --workspace $semanticWorkspace --level semantic --kind fact --tags "install-smoke,semantic" --json "Windows live installer semantic first-use smoke memory for bundled model2vec retrieval." 2>&1) | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Fail-Smoke -Phase "semantic_first_use_remember" -Diagnosis "ee remember failed for semantic first-use workspace"
-    }
-    @(& $InstalledBinary index rebuild --workspace $semanticWorkspace --json 2>&1) | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Fail-Smoke -Phase "semantic_first_use_rebuild" -Diagnosis "ee index rebuild failed for semantic first-use workspace"
-    }
+    $semanticWorkspace = Join-Path $sandbox "semantic-first-use-workspace"
+    New-Item -ItemType Directory -Path $semanticWorkspace | Out-Null
+    $null = Invoke-LiveSmokeJson "semantic_first_use_init" "init" @("init", "--workspace", $semanticWorkspace)
+    $null = Invoke-LiveSmokeJson "semantic_first_use_remember" "remember" @(
+        "remember", "--workspace", $semanticWorkspace, "--level", "semantic", "--kind", "fact", "--tags", "install-smoke,semantic",
+        "Windows live installer semantic first-use smoke memory for bundled model2vec retrieval.")
+    $null = Invoke-LiveSmokeJson "semantic_first_use_rebuild" "index_rebuild" @("index", "rebuild", "--workspace", $semanticWorkspace)
 
-    $modelStderr = Join-Path $ArtifactRoot "model-status.stderr.txt"
-    $modelOutput = @(& $InstalledBinary model status --workspace $semanticWorkspace --json 2> $modelStderr)
-    $modelExitCode = $LASTEXITCODE
-    $modelText = ($modelOutput -join "`n")
-    if ($modelExitCode -ne 0) {
-        Fail-Smoke -Phase "semantic_model_status" -Diagnosis "ee model status --json exited $modelExitCode; output=$modelText" -Details @{
-            exit_code = $modelExitCode
-            output = $modelText
-        }
-    }
-    try {
-        $modelJson = $modelText | ConvertFrom-Json
-        $readiness = $modelJson.data.modelLifecycle.semanticReadiness
-    } catch {
-        Fail-Smoke -Phase "semantic_model_status" -Diagnosis "ee model status --json did not emit parseable JSON: $($_.Exception.Message)" -Details @{
-            output = $modelText
-        }
-    }
-    if ($modelJson.schema -cne "ee.response.v2" -or $modelJson.success -isnot [bool] -or
-        -not $modelJson.success -or $readiness.state -cne "available" -or $readiness.mode -cne "semantic") {
+    $model = Invoke-LiveSmokeJson "semantic_model_status" "model status" @("model", "status", "--workspace", $semanticWorkspace)
+    $readiness = $model.data.modelLifecycle.semanticReadiness
+    if ($readiness.state -cne "available" -or $readiness.mode -cne "semantic") {
         Fail-Smoke -Phase "semantic_model_status" -Diagnosis "semantic first-use smoke did not reach available/semantic readiness" -Details @{
             state = [string] $readiness.state
             mode = [string] $readiness.mode
@@ -345,5 +375,5 @@ try {
         selected_model_id = [string] $readiness.selectedModelId
     }
 } finally {
-    Restore-ProcessEnv
+    try { if ($enteredSandbox) { Pop-Location } } finally { Restore-ProcessEnv }
 }

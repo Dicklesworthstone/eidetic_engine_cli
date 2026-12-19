@@ -13,6 +13,7 @@ $readmePath = Join-Path $RepoRoot "README.md"
 $releaseWorkflowPath = Join-Path $RepoRoot ".github/workflows/release.yml"
 $conformancePath = Join-Path $RepoRoot "tests/CONFORMANCE.md"
 $liveSmokePath = Join-Path $RepoRoot "scripts/windows-installer-live-smoke.ps1"
+$mockedFlowPath = Join-Path $RepoRoot "scripts/windows-installer-mocked-flow-check.ps1"
 
 $logDir = Split-Path -Parent $LogPath
 if (-not [string]::IsNullOrWhiteSpace($logDir)) {
@@ -97,7 +98,8 @@ Assert-True `
     -Condition (Test-Path $liveSmokePath) `
     -Diagnosis "scripts/windows-installer-live-smoke.ps1 is missing from the repository"
 
-if (Test-Path $liveSmokePath) {
+$liveSmokeText = ""
+if (Test-Path -LiteralPath $liveSmokePath -PathType Leaf) {
     $liveSmokeTokens = $null
     $liveSmokeParseErrors = $null
     [System.Management.Automation.Language.Parser]::ParseFile($liveSmokePath, [ref] $liveSmokeTokens, [ref] $liveSmokeParseErrors) | Out-Null
@@ -107,7 +109,7 @@ if (Test-Path $liveSmokePath) {
         -Condition (@($liveSmokeParseErrors).Count -eq 0) `
         -Diagnosis "PowerShell parser reported errors in windows-installer-live-smoke.ps1: $liveSmokeParseErrorMessages"
 
-    $liveSmokeText = Get-Content -Raw -Path $liveSmokePath
+    $liveSmokeText = [string](Get-Content -Raw -LiteralPath $liveSmokePath)
     Assert-True `
         -Assertion "windows_live_smoke_downloads_release_installer_to_file" `
         -Condition (
@@ -343,7 +345,7 @@ if (Test-Path $installPath) {
     $shortCircuitEnd = $mainFunctionText.IndexOf("# Lock.", [Math]::Max(0, $shortCircuitStart))
     $pathRepairIndex = $mainFunctionText.IndexOf('Update-UserPath -Dir $InstallDir', [Math]::Max(0, $shortCircuitStart))
     $completionIndex = $mainFunctionText.IndexOf('Install-Completions -BinaryPath $binaryPath', [Math]::Max(0, $shortCircuitStart))
-    $verifyIndex = $mainFunctionText.IndexOf('if ($Verify) { Invoke-SelfTest -BinaryPath $binaryPath }', [Math]::Max(0, $shortCircuitStart))
+    $verifyIndex = $mainFunctionText.IndexOf('if ($Verify) { Invoke-SelfTest -BinaryPath $binaryPath -TargetVersion $Version }', [Math]::Max(0, $shortCircuitStart))
     $smokeGate = $mainFunctionText.IndexOf('if (-not (Test-InstallSemanticSmokeEnabled)) { return }', [Math]::Max(0, $verifyIndex))
     $smokeCall = $mainFunctionText.IndexOf('Invoke-SemanticFirstUseSmoke -BinaryPath $binaryPath', [Math]::Max(0, $shortCircuitEnd))
     $acquire = $mainFunctionText.IndexOf('if ($FromSource)', [Math]::Max(0, $shortCircuitEnd))
@@ -362,6 +364,22 @@ if (Test-Path $installPath) {
         ) `
         -Diagnosis "A matching version must repair PATH and completions, honor -Verify and run any requested smoke before acquisition"
 
+    $mockedFlowText = ""
+    if (Test-Path -LiteralPath $mockedFlowPath -PathType Leaf) {
+        $mockedFlowText = [string](Get-Content -Raw -LiteralPath $mockedFlowPath)
+    }
+    $guardedIntegration = 'if\s*\(-not \$NoShellIntegration\)\s*\{\s*Update-UserPath -Dir \$InstallDir\s+Install-Completions -BinaryPath \$binaryPath\s*\}'
+    Assert-True `
+        -Assertion "temporary_installers_leave_user_shell_untouched" `
+        -Condition (
+            $paramNames -contains "NoShellIntegration" -and
+            [regex]::Matches($mainFunctionText, $guardedIntegration).Count -eq 2 -and
+            $liveSmokeText.Contains('"-NoShellIntegration"') -and
+            $mockedFlowText.Contains('"-NoShellIntegration"') -and
+            $mockedFlowText -notmatch 'SetEnvironmentVariable\("PATH",[^\n]+"User"\)'
+        ) `
+        -Diagnosis "Temporary installs must skip persistent PATH and profile changes, including on reruns"
+
     $smokeFunction = $ast.Find({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
@@ -374,11 +392,13 @@ if (Test-Path $installPath) {
             $smokeText.Contains('.EnvironmentVariables.Clear()') -and
             $smokeText.Contains('.WorkingDirectory') -and
             $smokeText.Contains('EE_EMBED_MODEL_DIR') -and
+            $smokeText.Contains('--source-mode semantic_only --strict-source-mode') -and
+            $smokeText.Contains('Test-SemanticSmokeHit -Data $data -MemoryId $memoryId') -and
             $smokeText -notmatch 'EE_DATABASE_PATH|EE_INDEX_DIR|2>&1' -and
             $smokeText.Contains('.StandardOutput.ReadToEnd()') -and
             $smokeText.Contains('.StandardError.BaseStream.CopyToAsync')
         ) `
-        -Diagnosis "The installer smoke must isolate the child from parent storage and keep diagnostics out of JSON"
+        -Diagnosis "The installer smoke must isolate child storage, separate diagnostics from JSON and retrieve the saved memory through semantic search"
 
     Assert-True `
         -Assertion "install_ps1_semantic_smoke_warn_require_contract" `

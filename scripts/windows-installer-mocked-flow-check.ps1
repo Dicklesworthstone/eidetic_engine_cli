@@ -32,10 +32,9 @@ if (Test-Path $installPath) {
 
 $failures = New-Object "System.Collections.Generic.List[string]"
 $originalProcessEnv = @{}
-foreach ($name in @("APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "USERPROFILE", "PATH", "PSModulePath", "EE_REQUIRE_PROVENANCE", "EE_SKIP_VERIFY", "EE_INSTALL_REQUIRE_KEYLESS", "EE_MOCK_COSIGN_LOG", "EE_MOCK_MINISIGN_LOG", "EE_MOCK_VERIFIER_EXIT", "EE_MOCK_RELEASE_TAG", "NO_COLOR")) {
+foreach ($name in @("APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "USERPROFILE", "PATH", "PSModulePath", "EE_REQUIRE_PROVENANCE", "EE_SKIP_VERIFY", "EE_INSTALL_REQUIRE_KEYLESS", "EE_INSTALL_SEMANTIC_SMOKE", "EE_MOCK_COSIGN_LOG", "EE_MOCK_MINISIGN_LOG", "EE_MOCK_VERIFIER_EXIT", "EE_MOCK_RELEASE_TAG", "NO_COLOR")) {
     $originalProcessEnv[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
 }
-$originalUserPath = [Environment]::GetEnvironmentVariable("PATH", "User")
 
 function Set-ProcessEnv {
     param([string] $Name, [string] $Value)
@@ -44,9 +43,12 @@ function Set-ProcessEnv {
 
 function Restore-Environment {
     foreach ($entry in $originalProcessEnv.GetEnumerator()) {
-        [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, "Process")
+        if ($null -eq $entry.Value) {
+            [Environment]::SetEnvironmentVariable($entry.Key, [NullString]::Value, "Process")
+        } else {
+            [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, "Process")
+        }
     }
-    [Environment]::SetEnvironmentVariable("PATH", $originalUserPath, "User")
 }
 
 function Text-Contains {
@@ -301,7 +303,10 @@ function Invoke-RealVerificationChecks {
     $parseErrors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($installPath, [ref]$tokens, [ref]$parseErrors)
     if (@($parseErrors).Count -ne 0) { throw "install.ps1 failed to parse" }
-    foreach ($name in @("Test-Sha256", "Get-ReleaseVerifier", "Get-RequiredReleaseProof", "Test-Minisign", "Test-Sigstore", "Test-ReleaseSignature", "Get-ProvenanceField", "Get-ProvenanceString", "Test-ProvenanceDocument", "Test-ReleaseProvenance")) {
+    foreach ($name in @("Test-VersionOutput", "Read-SemanticSmokeResult", "Test-SemanticSmokeHit", "Install-ReleasePayload",
+                        "Test-Sha256", "Get-ReleaseVerifier", "Get-RequiredReleaseProof", "Test-Minisign",
+                        "Test-Sigstore", "Test-ReleaseSignature", "Get-ProvenanceField", "Get-ProvenanceString",
+                        "Test-ProvenanceDocument", "Test-ReleaseProvenance")) {
         $definition = $ast.Find({
             param($node)
             $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -323,15 +328,87 @@ function Invoke-RealVerificationChecks {
     function Write-Ok { param([string]$Message) }
     function Write-ErrorExit { param([string]$Message) throw $Message }
 
+    if (-not (Test-VersionOutput -Lines @("ee 0.20.1") -TargetVersion "v0.20.1") -or
+        -not (Test-VersionOutput -Lines @("ee 0.20.1-beta") -TargetVersion "v0.20.1-beta") -or
+        -not (Test-VersionOutput -Lines @("ee 0.20.1") -TargetVersion "") -or
+        (Test-VersionOutput -Lines @("ee 0.20.1", "extra") -TargetVersion "v0.20.1") -or
+        (Test-VersionOutput -Lines @() -TargetVersion "v0.20.1")) {
+        throw "Installer version checks must require one valid version line"
+    }
+    foreach ($wrong in @("tree 0.20.1", "ee 0.20.10", "ee 0.20.1-beta", "ee 0.20.1+dev")) {
+        if (Test-VersionOutput -Lines @($wrong) -TargetVersion "v0.20.1") {
+            throw "Installer accepted a different release: $wrong"
+        }
+    }
+
+    $search = @'
+{"schema":"ee.response.v2","success":true,"data":{"command":"search","status":"success","errors":[],
+ "request":{"sourceMode":"semantic_only","strictSourceMode":true},"resultCount":1,
+ "results":[{"memoryId":"saved","docId":"saved","source":"semantic_fast","score":0.5,"fastScore":0.5}]}}
+'@
+    $result = Read-SemanticSmokeResult $search "search"
+    if (-not (Test-SemanticSmokeHit $result "saved") -or (Test-SemanticSmokeHit $result "other")) {
+        throw "Semantic retrieval must identify the memory written by this install"
+    }
+    foreach ($bad in @("[$search]", $search.Replace('"success":true', '"success":false'),
+                       $search.Replace('"data":', '"error":{},"data":'), $search.Replace('"search"', '"remember"'))) {
+        $refused = $false
+        try { Read-SemanticSmokeResult $bad "search" | Out-Null } catch { $refused = $true }
+        if (-not $refused) { throw "Installer accepted an invalid search envelope" }
+    }
+    foreach ($bad in @($search.Replace('semantic_fast', 'lexical'), $search.Replace('strictSourceMode":true', 'strictSourceMode":false'),
+                       $search.Replace('"fastScore":0.5', '"fastScore":null'), $search.Replace('resultCount":1', 'resultCount":true'))) {
+        if (Test-SemanticSmokeHit (Read-SemanticSmokeResult $bad "search") "saved") {
+            throw "Installer accepted inconsistent semantic retrieval evidence"
+        }
+    }
+
     $minisign = Microsoft.PowerShell.Core\Get-Command minisign -ErrorAction SilentlyContinue
     if (-not $minisign) { throw "Real minisign is required for -VerificationOnly; put minisign on PATH." }
     $runRoot = Join-Path $ArtifactRoot ("verification-" + [guid]::NewGuid().ToString("N"))
     $fixtureRoot = Join-Path $runRoot "served"
     $downloadRoot = Join-Path $runRoot "downloaded"
     New-Item -ItemType Directory -Path $fixtureRoot, $downloadRoot | Out-Null
+    # Reusing a destination must never let an old executable stand in for a
+    # missing archive member, or make another program's directory disposable.
+    $Script:BinaryName = "ee.exe"
+    $destination = Join-Path $runRoot "installed"
+    $other = Join-Path $destination "unrelated"
+    $payloadDir = Join-Path $runRoot "payload"
+    $wrapped = Join-Path $payloadDir "wrapped"
+    New-Item -ItemType Directory -Path $other, $wrapped -Force | Out-Null
+    $targetExe = Join-Path $destination "ee.exe"
+    $otherExe = Join-Path $other "ee.exe"
+    [IO.File]::WriteAllText($targetExe, "prior")
+    [IO.File]::WriteAllText($otherExe, "other")
+    foreach ($layout in @("missing", "empty", "duplicate")) {
+        if ($layout -eq "empty") { [IO.File]::WriteAllText((Join-Path $payloadDir "ee.exe"), "") }
+        if ($layout -eq "duplicate") {
+            [IO.File]::WriteAllText((Join-Path $payloadDir "ee.exe"), "one")
+            [IO.File]::WriteAllText((Join-Path $wrapped "ee.exe"), "two")
+        }
+        $refused = $false
+        try { Install-ReleasePayload $payloadDir $targetExe } catch { $refused = $_.Exception.Message -match "exactly one" }
+        if (-not $refused -or [IO.File]::ReadAllText($targetExe) -cne "prior") {
+            throw "A $layout payload was accepted or changed an existing installation"
+        }
+    }
+    $single = Join-Path $runRoot "single"
+    $nested = New-Item -ItemType Directory -Path (Join-Path $single "subdirectory") -Force
+    [IO.File]::WriteAllText((Join-Path $nested.FullName "ee.exe"), "release")
+    Install-ReleasePayload $single $targetExe
+    if ([IO.File]::ReadAllText($targetExe) -cne "release" -or [IO.File]::ReadAllText($otherExe) -cne "other") {
+        throw "A nested release must replace only the intended executable"
+    }
+
     $secretKey = Join-Path $runRoot "fixture.key"
     $publicKey = Join-Path $runRoot "fixture.pub"
-    & $minisign.Source -G -E -W -s $secretKey -p $publicKey | Out-Null
+    # Match the Unix fixtures. Minisign 0.x and 1.x generate Ed25519 by
+    # default and do not accept the explicit selection used in 2.x.
+    $minisignVersion = & $minisign.Source -v 2>&1
+    $keygen = @("-G", "-W")
+    if (($minisignVersion -join " ") -notmatch '^minisign [01]\.') { $keygen += "-E" }
+    & $minisign.Source @keygen -s $secretKey -p $publicKey | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Could not generate disposable Ed25519 fixture key" }
     $Script:MinisignPublicKey = @(Get-Content -LiteralPath $publicKey)[1].Trim()
     $Script:RequireHistoricalKeyless = $false
@@ -447,7 +524,7 @@ function Invoke-RealVerificationChecks {
     $correctKey = $Script:MinisignPublicKey
     $otherSecretKey = Join-Path $runRoot "other-fixture.key"
     $otherPublicKey = Join-Path $runRoot "other-fixture.pub"
-    & $minisign.Source -G -E -W -s $otherSecretKey -p $otherPublicKey | Out-Null
+    & $minisign.Source @keygen -s $otherSecretKey -p $otherPublicKey | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Could not generate wrong-key control" }
     $Script:MinisignPublicKey = @(Get-Content -LiteralPath $otherPublicKey)[1].Trim()
     Invoke-VerificationCase "wrong_key_rejected_without_cosign_fallback" {
@@ -682,14 +759,16 @@ function Invoke-MockedScenario {
         Set-ProcessEnv -Name "EE_INSTALL_REQUIRE_KEYLESS" -Value $null
         Set-ProcessEnv -Name "EE_REQUIRE_PROVENANCE" -Value $(if ($Scenario.EnvRequireProvenance) { "1" } else { $null })
         Set-ProcessEnv -Name "EE_SKIP_VERIFY" -Value $(if ($Scenario.EnvSkipVerify) { "1" } else { $null })
-        [Environment]::SetEnvironmentVariable("PATH", $originalUserPath, "User")
+        # The payload exercises acquisition only. Never run an inherited
+        # model smoke or persist fixture paths in a real user profile.
+        Set-ProcessEnv -Name "EE_INSTALL_SEMANTIC_SMOKE" -Value "0"
 
         $artifactName = if ($Scenario.ArtifactMissing) { "missing.tar.xz" } else { $BaseArtifact.TarballName }
         $artifactUrl = "$($server.BaseUrl)/$artifactName"
         $checksum = if ($Scenario.BadChecksum) { "0" * 64 } else { $BaseArtifact.Checksum }
         $childArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $installPath,
             "-Version", $Scenario.Version, "-ArtifactUrl", $artifactUrl,
-            "-InstallDir", $installRoot, "-Checksum", $checksum, "-Force", "-Offline")
+            "-InstallDir", $installRoot, "-Checksum", $checksum, "-Force", "-Offline", "-NoShellIntegration")
         if ($Scenario.NoVerify) { $childArgs += "-NoVerify" }
         if ($Scenario.AllowUnverified) { $childArgs += "-AllowUnverified" }
         if ($Scenario.RequireProvenanceSwitch) { $childArgs += "-RequireProvenance" }

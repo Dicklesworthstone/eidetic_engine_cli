@@ -168,6 +168,51 @@ CHILD
 )
 expect_result success "reruns require the exact installed version and executable" test_version_identity
 
+test_installer_child_output() (
+  DEST="$HARNESS_TMP/child output"
+  BINARY=ee
+  VERSION=v0.20.1
+  export XDG_DATA_HOME="$DEST/data"
+  local target="$XDG_DATA_HOME/zsh/site-functions/_ee"
+  mkdir -p "$(dirname "$target")" || exit 1
+  cat > "$DEST/$BINARY" <<'CHILD'
+#!/usr/bin/env bash
+case "$1" in
+  --version)
+    case "$CASE" in
+      stderr) echo 'ee 0.20.1' >&2 ;;
+      stale) echo 'ee 0.20.1-beta' ;;
+      multiline) printf 'ee 0.20.1\nextra\n' ;;
+      *) echo 'ee 0.20.1' ;;
+    esac ;;
+  completion)
+    [[ "$2" != --help ]] || exit 0
+    case "$CASE" in
+      partial) echo 'unfinished'; exit 14 ;;
+      empty) exit 0 ;;
+      whitespace) echo '  ' ;;
+      *) echo '#compdef ee' ;;
+    esac ;;
+  doctor) exit 6 ;;
+  *) exit 19 ;;
+esac
+CHILD
+  chmod +x "$DEST/$BINARY" || exit 1
+  export CASE
+  for CASE in stderr stale multiline; do
+    if run_install_self_test; then echo "accepted invalid version: $CASE"; exit 1; fi
+  done
+  CASE=valid run_install_self_test || exit 1
+  printf 'previous\n' > "$target" || exit 1
+  for CASE in partial empty whitespace; do
+    if install_completions_for_shell zsh; then echo "accepted invalid completion: $CASE"; exit 1; fi
+    [[ "$(cat "$target")" == previous ]] || exit 1
+  done
+  CASE=valid install_completions_for_shell zsh || exit 1
+  [[ "$(cat "$target")" == '#compdef ee' ]]
+)
+expect_result success "verify checks stdout and failed completions preserve working scripts" test_installer_child_output
+
 echo "=== Release discovery ==="
 OWNER="Dicklesworthstone"
 REPO="eidetic_engine_cli"

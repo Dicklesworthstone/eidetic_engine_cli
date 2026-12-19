@@ -1012,16 +1012,21 @@ check_network() {
 # Already-installed detection
 # ───────────────────────────────────────────────────────────────────────────
 
-check_installed_version() {
-  local target="$1"
-  [ -x "$DEST/$BINARY" ] || return 1
-  local version_output=""
-  if ! version_output=$("$DEST/$BINARY" --version 2>/dev/null); then
-    return 1
-  fi
+version_output_matches() {
+  local version_output="$1" target="$2"
   # Compare the complete release, including any prerelease or build suffix.
-  local pattern='^[[:space:]]*(ee[[:space:]]+)?v?([0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?)[[:space:]]*$'
-  [[ "$version_output" =~ $pattern ]] && [ "${BASH_REMATCH[2]}" = "${target#v}" ]
+  # Untagged source builds have no requested version, but still need a
+  # single version line on stdout.
+  local pattern='^[[:blank:]]*(ee[[:blank:]]+)?v?([0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?)[[:blank:]]*$'
+  [[ "$version_output" =~ $pattern ]] || return 1
+  [ -z "$target" ] || [ "${BASH_REMATCH[2]}" = "${target#v}" ]
+}
+
+check_installed_version() {
+  local version_output=""
+  [ -x "$DEST/$BINARY" ] || return 1
+  version_output=$("$DEST/$BINARY" --version 2>/dev/null) || return 1
+  version_output_matches "$version_output" "$1"
 }
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -1122,7 +1127,12 @@ install_completions_for_shell() {
     warn "Failed to create completions directory for $shell"
     return 1
   fi
-  if "$bin" completion "$shell" > "$target" 2>/dev/null; then
+  # A failed generator may still print part of a script. Leave an existing
+  # working completion alone until the child exits successfully.
+  local generated
+  if generated=$("$bin" completion "$shell" 2>/dev/null) \
+     && [[ "$generated" =~ [^[:space:]] ]] \
+     && printf '%s\n' "$generated" > "$target"; then
     ok "Installed $shell completions to $target"
     return 0
   fi
@@ -1147,7 +1157,7 @@ run_install_self_test() {
 
   local version_output=""
   local version_status=0
-  if version_output=$("$DEST/$BINARY" --version 2>&1); then
+  if version_output=$("$DEST/$BINARY" --version); then
     version_status=0
   else
     version_status=$?
@@ -1157,6 +1167,10 @@ run_install_self_test() {
   fi
   if [ -z "$version_output" ]; then
     err "$BINARY --version returned no output"
+    return 1
+  fi
+  if ! version_output_matches "$version_output" "$VERSION"; then
+    err "$BINARY --version did not report ${VERSION:-a valid version}"
     return 1
   fi
   printf '%s\n' "$version_output"

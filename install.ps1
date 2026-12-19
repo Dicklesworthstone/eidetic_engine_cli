@@ -41,6 +41,10 @@
 .PARAMETER NoConfigure
     Skip agent integration instructions.
 
+.PARAMETER NoShellIntegration
+    Leave the user PATH and PowerShell profile directory unchanged. Use this
+    for temporary installs, then call ee.exe by its installed path.
+
 .PARAMETER NoVerify
     Removed: checksum verification cannot be skipped. Use AllowUnverified only
     to explicitly accept a missing signature verifier.
@@ -98,6 +102,7 @@ param(
     [switch]$Verify,
     [switch]$Quiet,
     [switch]$NoConfigure,
+    [switch]$NoShellIntegration,
     [switch]$NoVerify,
     [switch]$AllowUnverified,
     [switch]$RequireProvenance,
@@ -602,6 +607,18 @@ function Lock-Release {
 # Already-installed
 # ───────────────────────────────────────────────────────────────────────────
 
+function Test-VersionOutput {
+    param([string[]]$Lines, [string]$TargetVersion)
+    # Untagged source builds still need a valid version. A prerelease
+    # must never satisfy a request for the stable version.
+    if ($null -eq $Lines -or $Lines.Count -ne 1 -or
+        $Lines[0] -cnotmatch '^[ \t]*(?:ee[ \t]+)?v?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?)[ \t]*$') {
+        return $false
+    }
+    $installed = $Matches[1]
+    return (-not $TargetVersion -or $installed -ceq ($TargetVersion -creplace '^v', ''))
+}
+
 function Test-InstalledVersion {
     param([string]$BinaryPath, [string]$TargetVersion)
     if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) { return $false }
@@ -609,13 +626,7 @@ function Test-InstalledVersion {
         $versionOutput = @(& $BinaryPath --version 2>$null)
         $versionExitCode = $LASTEXITCODE
         if ($versionExitCode -ne 0) { return $false }
-        # A prerelease must never satisfy a request for the stable version.
-        if ($versionOutput.Count -ne 1 -or
-            $versionOutput[0] -cnotmatch '^\s*(?:ee\s+)?v?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?)\s*$') {
-            return $false
-        }
-        $installed = $Matches[1]
-        return ($installed -ceq ($TargetVersion -creplace '^v', ''))
+        return Test-VersionOutput -Lines $versionOutput -TargetVersion $TargetVersion
     } catch {
         return $false
     }
@@ -924,6 +935,28 @@ function Expand-Tarball {
     Write-ErrorExit "xz decompression unavailable. Install bsdtar (Windows 10 1803+ ships one), or 7-Zip from https://7-zip.org/."
 }
 
+function Install-ReleasePayload {
+    param([string]$PayloadDir, [string]$BinaryPath)
+    # A previous ee.exe in the destination says nothing about this archive.
+    $entries = @(Get-ChildItem -LiteralPath $PayloadDir -Recurse -Force -ErrorAction Stop)
+    foreach ($entry in $entries) {
+        if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Unexpected link in release archive"
+        }
+    }
+    $binaries = @($entries | Where-Object { -not $_.PSIsContainer -and $_.Name -eq $Script:BinaryName })
+    if ($binaries.Count -ne 1 -or $binaries[0].Length -eq 0) {
+        throw "Expected exactly one nonempty $Script:BinaryName in release archive"
+    }
+    if (Test-Path -LiteralPath $BinaryPath) {
+        $target = Get-Item -LiteralPath $BinaryPath -Force -ErrorAction Stop
+        if ($target.PSIsContainer -or ($target.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Expected a regular file at $BinaryPath"
+        }
+    }
+    Copy-Item -LiteralPath $binaries[0].FullName -Destination $BinaryPath -Force -ErrorAction Stop
+}
+
 # ───────────────────────────────────────────────────────────────────────────
 # PATH
 # ───────────────────────────────────────────────────────────────────────────
@@ -955,18 +988,24 @@ function Install-Completions {
         Write-Info "Shell completions: skipped (not supported in this build)"
         return
     }
-    $profileDir = Split-Path -Parent $PROFILE
-    if (-not (Test-Path $profileDir)) {
-        New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
-    }
-    $target = Join-Path $profileDir "ee-completion.ps1"
     try {
-        & $BinaryPath completion powershell > $target 2>$null
+        # Wait for successful, nonempty output before touching a working profile.
+        $generated = @(& $BinaryPath completion powershell 2>$null)
         $completionExitCode = $LASTEXITCODE
         if ($completionExitCode -ne 0) {
             Write-Warning2 "Failed to write PowerShell completions (exit code $completionExitCode)"
             return
         }
+        if ([string]::IsNullOrWhiteSpace(($generated -join "`n"))) {
+            Write-Warning2 "PowerShell completion generation returned no output"
+            return
+        }
+        $profileDir = Split-Path -Parent $PROFILE
+        if (-not (Test-Path -LiteralPath $profileDir)) {
+            New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
+        }
+        $target = Join-Path $profileDir "ee-completion.ps1"
+        Set-Content -LiteralPath $target -Value $generated -Encoding UTF8 -ErrorAction Stop
         Write-Ok "PowerShell completions written to $target"
         Write-Info "Add this to your `$PROFILE: . `"$target`""
     } catch {
@@ -979,21 +1018,24 @@ function Install-Completions {
 # ───────────────────────────────────────────────────────────────────────────
 
 function Invoke-SelfTest {
-    param([string]$BinaryPath)
+    param([string]$BinaryPath, [string]$TargetVersion)
     Write-Info "Running self-test"
     try {
-        $version = & $BinaryPath --version 2>&1
+        $versionOutput = @(& $BinaryPath --version 2>$null)
         $versionExitCode = $LASTEXITCODE
-        if ($versionExitCode -ne 0) {
-            Write-ErrorExit "ee --version failed with exit code ${versionExitCode}: $version"
-        }
-        if ([string]::IsNullOrWhiteSpace(($version | Out-String))) {
-            Write-ErrorExit "ee --version returned no output"
-        }
-        Write-Host "  $version"
     } catch {
         Write-ErrorExit "Failed to run ee --version: $_"
     }
+    if ($versionExitCode -ne 0) {
+        Write-ErrorExit "ee --version failed with exit code $versionExitCode"
+    }
+    if ([string]::IsNullOrWhiteSpace(($versionOutput -join "`n"))) {
+        Write-ErrorExit "ee --version returned no output"
+    }
+    if (-not (Test-VersionOutput -Lines $versionOutput -TargetVersion $TargetVersion)) {
+        Write-ErrorExit "ee --version did not report a valid version matching the install request"
+    }
+    Write-Host "  $versionOutput"
     try {
         $doctor = & $BinaryPath doctor --json 2>&1
         if ($LASTEXITCODE -eq 0) {
@@ -1027,6 +1069,47 @@ function Complete-SemanticSmokeFailure {
         Write-ErrorExit $Message
     }
     Write-Warning2 $Message
+}
+
+function Read-SemanticSmokeResult {
+    param([string]$Body, [string]$Operation)
+    # ConvertFrom-Json can unwrap a one-element array in the pipeline.
+    if (-not $Body.TrimStart().StartsWith("{")) { throw "Expected one ee response" }
+    $response = $Body | ConvertFrom-Json -ErrorAction Stop
+    if ($response.schema -isnot [string] -or $response.schema -cne "ee.response.v2" -or
+        $response.success -isnot [bool] -or -not $response.success -or
+        $null -ne $response.PSObject.Properties["error"] -or $response.data -isnot [pscustomobject]) {
+        throw "Invalid ee response"
+    }
+    $data = $response.data
+    if ($Operation -eq "model status") {
+        if ($data.schema -isnot [string] -or $data.schema -cne "ee.model.status.v2") {
+            throw "Expected model status"
+        }
+    } elseif ($data.command -isnot [string] -or $data.command -cne $Operation.Replace(" ", "_")) {
+        throw "Unexpected ee command"
+    }
+    return $data
+}
+
+function Test-SemanticSmokeHit {
+    param($Data, [string]$MemoryId)
+    if (-not $MemoryId -or $Data.status -isnot [string] -or $Data.status -cne "success" -or
+        $Data.errors -isnot [array] -or $Data.errors.Count -ne 0 -or
+        $Data.request.sourceMode -isnot [string] -or $Data.request.sourceMode -cne "semantic_only" -or
+        $Data.request.strictSourceMode -isnot [bool] -or -not $Data.request.strictSourceMode -or
+        ($Data.resultCount -isnot [int] -and $Data.resultCount -isnot [long]) -or $Data.resultCount -ne 1 -or
+        $Data.results -isnot [array] -or $Data.results.Count -ne 1) { return $false }
+    $hit = $Data.results[0]
+    if ($hit.memoryId -isnot [string] -or $hit.memoryId -cne $MemoryId -or
+        $hit.docId -isnot [string] -or $hit.docId -cne $MemoryId -or
+        $hit.source -isnot [string] -or $hit.source -cnotin @("semantic_fast", "semantic_quality")) { return $false }
+    $semantic = if ($hit.source -ceq "semantic_fast") { $hit.fastScore } else { $hit.qualityScore }
+    foreach ($score in @($hit.score, $semantic)) {
+        if (($score -isnot [double] -and $score -isnot [int] -and $score -isnot [long]) -or
+            [double]::IsNaN($score) -or [double]::IsInfinity($score)) { return $false }
+    }
+    return $true
 }
 
 function Invoke-SemanticFirstUseSmoke {
@@ -1068,13 +1151,17 @@ function Invoke-SemanticFirstUseSmoke {
 
         # All arguments are constants. Paths with spaces stay out of the
         # command line, including on Windows PowerShell 5.1.
-        foreach ($command in @(
+        $memoryId = $null
+        $retrieved = $false
+        :smoke foreach ($command in @(
             'init --workspace . --json',
             'remember --workspace . --level semantic --kind fact --tags "install-smoke,semantic" --json "Release installer semantic first-use smoke memory for bundled model2vec retrieval."',
             'index rebuild --workspace . --json',
-            'model status --workspace . --json'
+            'model status --workspace . --json',
+            'search --workspace . --source-mode semantic_only --strict-source-mode --limit 1 --relevance-floor 0 --json "bundled model2vec retrieval"'
         )) {
-            $stage = "ee " + ($command -split ' --', 2)[0]
+            $operation = ($command -split ' --', 2)[0]
+            $stage = "ee $operation"
             $info.Arguments = $command
             $child = [Diagnostics.Process]::Start($info)
             try {
@@ -1087,18 +1174,47 @@ function Invoke-SemanticFirstUseSmoke {
             } finally {
                 $child.Dispose()
             }
+            $data = Read-SemanticSmokeResult -Body $body -Operation $operation
+            switch ($operation) {
+                "init" {
+                    if ($data.status -isnot [string] -or $data.status -cne "created" -or
+                        $data.actionErrors -isnot [array] -or $data.actionErrors.Count) { throw "Workspace not created" }
+                }
+                "remember" {
+                    if ($data.persisted -isnot [bool] -or -not $data.persisted -or
+                        $data.memoryId -isnot [string] -or $data.memoryId -cnotmatch '^mem_[0-7][0-9A-HJKMNP-TV-Z]{25}$') {
+                        throw "Memory not persisted"
+                    }
+                    $memoryId = $data.memoryId
+                }
+                "index rebuild" {
+                    if ($data.status -isnot [string] -or $data.status -cne "success" -or
+                        $data.errors -isnot [array] -or $data.errors.Count -or
+                        ($data.memories_indexed -isnot [int] -and $data.memories_indexed -isnot [long]) -or
+                        $data.memories_indexed -ne 1) {
+                        throw "Smoke memory not indexed"
+                    }
+                }
+                "model status" {
+                    $readiness = $data.modelLifecycle.semanticReadiness
+                    if ($readiness.state -isnot [string] -or $readiness.state -cne "available" -or
+                        $readiness.mode -isnot [string] -or $readiness.mode -cne "semantic" -or
+                        $readiness.selectedModelId -isnot [string] -or [string]::IsNullOrWhiteSpace($readiness.selectedModelId)) {
+                        break smoke
+                    }
+                }
+                "search" {
+                    $retrieved = Test-SemanticSmokeHit -Data $data -MemoryId $memoryId
+                    if (-not $retrieved) { throw "Semantic search did not return the smoke memory" }
+                }
+            }
         }
-        $stage = "ee model status JSON validation"
-        $statusJson = $body | ConvertFrom-Json -ErrorAction Stop
-        $readiness = $statusJson.data.modelLifecycle.semanticReadiness
-        $ready = $statusJson.schema -ceq "ee.response.v2" -and $statusJson.success -is [bool] -and
-            $statusJson.success -and $readiness.state -ceq "available" -and $readiness.mode -ceq "semantic"
     } catch {
         Complete-SemanticSmokeFailure "Semantic first-use smoke failed during $stage"
         return
     }
-    if ($ready) {
-        Write-Ok "Semantic first-use smoke: model status is semantic/available"
+    if ($retrieved) {
+        Write-Ok "Semantic first-use smoke: model status is semantic/available and search returned the saved memory"
     } else {
         Complete-SemanticSmokeFailure "Semantic first-use smoke did not reach semanticReadiness.state=available mode=semantic"
     }
@@ -1266,14 +1382,19 @@ function Show-Summary {
     Write-Host "  Binary:     $BinaryPath"
     if ($VersionTag) { Write-Host "  Version:    $VersionTag" }
     Write-Host "  Target:     $Target"
+    $invoke = "ee"
+    if ($NoShellIntegration) {
+        $invoke = "& '" + $BinaryPath.Replace("'", "''") + "'"
+        Write-Host "  PATH and PowerShell profile unchanged. Use the installed path in place of ee."
+    }
     Write-Host ""
     Write-Host "  Get started:"
-    Write-Host "    ee init --workspace ."
-    Write-Host "    ee pack `"<task>`" --workspace . --max-tokens 4000"
-    Write-Host "    ee --help"
+    Write-Host "    $invoke init --workspace ."
+    Write-Host "    $invoke pack `"<task>`" --workspace . --max-tokens 4000"
+    Write-Host "    $invoke --help"
     Write-Host ""
-    Write-Host "  Inspect health: ee doctor --json"
-    Write-Host "  Uninstall:      Remove-Item `"$BinaryPath`""
+    Write-Host "  Inspect health: $invoke doctor --json"
+    Write-Host "  Uninstall:      Remove-Item -LiteralPath '$($BinaryPath.Replace("'", "''"))'"
     Write-Host "                  (config in %APPDATA%\ee\ persists; remove manually if desired)"
 }
 
@@ -1351,9 +1472,11 @@ function Main {
     if ($reuse) {
         Write-Ok "$Script:ProjectName $Version is already installed at $binaryPath"
         Write-Info "Use -Force to reinstall"
-        Update-UserPath -Dir $InstallDir
-        Install-Completions -BinaryPath $binaryPath
-        if ($Verify) { Invoke-SelfTest -BinaryPath $binaryPath }
+        if (-not $NoShellIntegration) {
+            Update-UserPath -Dir $InstallDir
+            Install-Completions -BinaryPath $binaryPath
+        }
+        if ($Verify) { Invoke-SelfTest -BinaryPath $binaryPath -TargetVersion $Version }
         if (-not (Test-InstallSemanticSmokeEnabled)) { return }
     }
 
@@ -1410,28 +1533,18 @@ function Main {
                 }
                 Test-ReleaseProvenance -TarballPath $tarballPath -ArtifactUrl $effectiveUrl -VersionTag $Version -Target $target
 
-                Expand-Tarball -TarballPath $tarballPath -DestDir $InstallDir
-
-                # The release tarball top-level is just `ee.exe`; account for any subdir layout.
-                $finalBinary = Join-Path $InstallDir $Script:BinaryName
-                if (-not (Test-Path $finalBinary)) {
-                    $found = Get-ChildItem -Path $InstallDir -Filter $Script:BinaryName -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-                    if ($found) {
-                        Move-Item $found.FullName $finalBinary -Force
-                        $parent = Split-Path -Parent $found.FullName
-                        if ($parent -ne $InstallDir) {
-                            Remove-Item -Recurse -Force $parent -ErrorAction SilentlyContinue
-                        }
-                    } else {
-                        Write-ErrorExit "$Script:BinaryName not found after extraction"
-                    }
-                }
-                Write-Ok "Installed to $finalBinary"
+                $payloadDir = Join-Path $tempDir "payload"
+                New-Item -ItemType Directory -Path $payloadDir -ErrorAction Stop | Out-Null
+                Expand-Tarball -TarballPath $tarballPath -DestDir $payloadDir
+                Install-ReleasePayload -PayloadDir $payloadDir -BinaryPath $binaryPath
+                Write-Ok "Installed to $binaryPath"
             }
 
-            Update-UserPath -Dir $InstallDir
-            Install-Completions -BinaryPath $binaryPath
-            if ($Verify) { Invoke-SelfTest -BinaryPath $binaryPath }
+            if (-not $NoShellIntegration) {
+                Update-UserPath -Dir $InstallDir
+                Install-Completions -BinaryPath $binaryPath
+            }
+            if ($Verify) { Invoke-SelfTest -BinaryPath $binaryPath -TargetVersion $Version }
             Invoke-SemanticFirstUseSmoke -BinaryPath $binaryPath -SmokeRoot $tempDir
             Show-AgentIntegration -Agents $agents -BinaryPath $binaryPath
             Show-Summary -BinaryPath $binaryPath -VersionTag $Version -Target $target
