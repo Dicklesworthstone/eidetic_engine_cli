@@ -2452,6 +2452,10 @@ pub fn create_backup(options: &BackupCreateOptions) -> Result<BackupCreateReport
     let records_path = backup_path.join(RECORDS_FILE);
     let manifest_path = backup_path.join(MANIFEST_FILE);
     let created_at = Utc::now().to_rfc3339();
+    // Snapshot topology and cached algorithm output contain source memory
+    // IDs. Rewriting those opaque payloads would invalidate their hashes.
+    let include_graph_cache =
+        options.include_graph_cache && !options.redaction_level.redacts_identifiers();
     let mut degraded = backup_degradations(
         &workspace_path,
         &database_path,
@@ -2630,12 +2634,18 @@ pub fn create_backup(options: &BackupCreateOptions) -> Result<BackupCreateReport
                     &mut degraded,
                 ));
             }
-            if options.include_graph_cache {
+            if include_graph_cache {
                 payloads.extend(collect_graph_cache_payloads(
                     &connection,
                     workspace_id,
                     &created_at,
                     &mut degraded,
+                ));
+            } else if options.include_graph_cache {
+                degraded.push(BackupDegradation::warning(
+                    "graph_cache_identifiers_redacted",
+                    "omitted graph caches because the restored memories will have new identifiers",
+                    "run ee graph snapshot refresh --graph all in the restored workspace",
                 ));
             }
             let mesh = backup_mesh_summary(&connection, workspace_id, &mut degraded);
@@ -2776,7 +2786,7 @@ pub fn create_backup(options: &BackupCreateOptions) -> Result<BackupCreateReport
         redaction_level: options.redaction_level,
         export_scope: ExportScope::All,
         include_derived: options.include_derived,
-        include_graph_cache: options.include_graph_cache,
+        include_graph_cache,
         graph_cache_schema_version: connection.schema_version().ok().flatten(),
         total_records: stats.total_records,
         memory_count: stats.memory_count,
@@ -3669,7 +3679,7 @@ fn verify_backup_manifest(
             issues.push(
                 BackupVerificationIssue::warning(
                     PRIVATE_COMPANION_SKIPPED,
-                    "keep this archive private. Restore will skip a raw index or lab file that cannot be restored safely",
+                    "keep this archive private. Restore will skip an incompatible graph, index or lab file",
                 )
                 .with_path(derived.path.clone()),
             );
@@ -3860,7 +3870,7 @@ fn restore_backup_to_side_path_with_recovery_hooks(
         restore_degraded.push(BackupDegradation::warning(
             PRIVATE_COMPANION_SKIPPED,
             format!(
-                "{} optional raw index or lab files excluded from restore",
+                "{} optional graph, index or lab files excluded from restore",
                 skipped_files.len()
             ),
             "keep the source archive private and inspect ee backup verify for excluded files",
@@ -4712,6 +4722,17 @@ fn can_restore_file_companion(
     inspect: &BackupInspectReport,
     asset: &BackupDerivedAssetReport,
 ) -> bool {
+    if asset.path.starts_with("derived/graph/") || asset.kind.starts_with("graph_") {
+        // Older archives may carry the original IDs even though primary
+        // records are reminted. Never install that topology in a new store.
+        return asset.path.starts_with("derived/graph/")
+            && asset.kind.starts_with("graph_")
+            && inspect
+                .redaction_level
+                .as_deref()
+                .and_then(|level| level.parse::<RedactionLevel>().ok())
+                .is_some_and(|level| !level.redacts_identifiers());
+    }
     let private = inspect.redaction_level.as_deref() == Some("none");
     if asset.path.starts_with("derived/lab/episode_files/") {
         let Some(name) = asset
@@ -5405,6 +5426,16 @@ fn restore_graph_snapshot_asset(
 ) -> Result<(), DomainError> {
     let snapshot = required_object(value, "snapshot")?;
     let id = required_json_str(snapshot, "id")?;
+    let status = required_json_str(snapshot, "status")?
+        .parse::<crate::db::GraphSnapshotStatus>()
+        .map_err(|_| DomainError::Import {
+            message: "backup graph snapshot has an invalid status".to_owned(),
+            repair: Some("restore with --skip-graph-cache and refresh graph snapshots".to_owned()),
+        })?;
+    let expires_at = match snapshot.get("expiresAt") {
+        None | Some(JsonValue::Null) => None,
+        Some(_) => Some(graph_asset_timestamp(snapshot, "expiresAt")?.to_owned()),
+    };
     let graph_type = required_json_str(snapshot, "graphType")?
         .parse::<GraphSnapshotType>()
         .map_err(|error| DomainError::Import {
@@ -5417,7 +5448,7 @@ fn restore_graph_snapshot_asset(
         repair: Some("recreate the backup after rebuilding graph snapshots".to_owned()),
     })?;
     connection
-        .insert_graph_snapshot(
+        .insert_graph_snapshot_at(
             id,
             &CreateGraphSnapshotInput {
                 workspace_id: restored_workspace_id.to_owned(),
@@ -5429,11 +5460,10 @@ fn restore_graph_snapshot_asset(
                 metrics_json,
                 content_hash: required_json_str(snapshot, "contentHash")?.to_owned(),
                 source_generation: required_json_u32(snapshot, "sourceGeneration")?,
-                expires_at: snapshot
-                    .get("expiresAt")
-                    .and_then(JsonValue::as_str)
-                    .map(str::to_owned),
+                expires_at,
             },
+            graph_asset_timestamp(snapshot, "createdAt")?,
+            status,
         )
         .map_err(|error| DomainError::Import {
             message: format!("failed restoring graph snapshot '{id}': {error}"),
@@ -5449,13 +5479,16 @@ fn restore_graph_algorithm_witness_asset(
     let witness = required_object(value, "witness")?;
     let snapshot_id = required_json_str(witness, "snapshotId")?.to_owned();
     connection
-        .insert_graph_algorithm_witness(&CreateGraphAlgorithmWitnessInput {
-            workspace_id: restored_workspace_id.to_owned(),
-            snapshot_id: snapshot_id.clone(),
-            algorithm: required_json_str(witness, "algorithm")?.to_owned(),
-            params_json: json_field_to_string(witness, "params")?,
-            witness_json: json_field_to_string(witness, "witness")?,
-        })
+        .insert_graph_algorithm_witness_at(
+            &CreateGraphAlgorithmWitnessInput {
+                workspace_id: restored_workspace_id.to_owned(),
+                snapshot_id: snapshot_id.clone(),
+                algorithm: required_json_str(witness, "algorithm")?.to_owned(),
+                params_json: json_field_to_string(witness, "params")?,
+                witness_json: json_field_to_string(witness, "witness")?,
+            },
+            graph_asset_timestamp(witness, "recordedAt")?,
+        )
         .map_err(|error| DomainError::Import {
             message: format!(
                 "failed restoring graph algorithm witness for snapshot '{snapshot_id}': {error}"
@@ -5472,19 +5505,33 @@ fn restore_graph_algorithm_result_asset(
     let result = required_object(value, "result")?;
     let snapshot_id = required_json_str(result, "snapshotId")?.to_owned();
     connection
-        .upsert_graph_algorithm_result(&CreateGraphAlgorithmResultInput {
-            workspace_id: restored_workspace_id.to_owned(),
-            snapshot_id: snapshot_id.clone(),
-            algorithm: required_json_str(result, "algorithm")?.to_owned(),
-            params_hash: required_json_str(result, "paramsHash")?.to_owned(),
-            result_json: json_field_to_string(result, "result")?,
-            ttl_seconds: required_json_u64(result, "ttlSeconds")?,
-        })
+        .upsert_graph_algorithm_result_at(
+            &CreateGraphAlgorithmResultInput {
+                workspace_id: restored_workspace_id.to_owned(),
+                snapshot_id: snapshot_id.clone(),
+                algorithm: required_json_str(result, "algorithm")?.to_owned(),
+                params_hash: required_json_str(result, "paramsHash")?.to_owned(),
+                result_json: json_field_to_string(result, "result")?,
+                ttl_seconds: required_json_u64(result, "ttlSeconds")?,
+            },
+            graph_asset_timestamp(result, "computedAt")?,
+        )
         .map_err(|error| DomainError::Import {
             message: format!(
                 "failed restoring graph algorithm result for snapshot '{snapshot_id}': {error}"
             ),
             repair: Some("restore to a fresh --side-path and retry".to_owned()),
+        })
+}
+
+fn graph_asset_timestamp<'a>(value: &'a JsonValue, field: &str) -> Result<&'a str, DomainError> {
+    value
+        .get(field)
+        .and_then(JsonValue::as_str)
+        .filter(|text| chrono::DateTime::parse_from_rfc3339(text).is_ok())
+        .ok_or_else(|| DomainError::Import {
+            message: format!("backup graph asset has a missing or invalid '{field}' timestamp"),
+            repair: Some("restore with --skip-graph-cache and refresh graph snapshots".to_owned()),
         })
 }
 
@@ -19253,8 +19300,8 @@ mod tests {
         let backup = Path::new(&created.backup_path);
         let (_, mut manifest) = read_backup_manifest(backup).map_err(|e| e.message())?;
         let keys = StoreAuthRoot::open(workspace_keys_dir(&workspace)).map_err(|e| e.message())?;
-        // Older writers included both directories and restored them to one
-        // destination. Authenticate the original inventory, including collisions.
+        // Older writers included colliding lab paths, raw indexes and graphs
+        // with the old IDs. Authenticate all assets before testing exclusion.
         let extra = [
             (
                 "derived/lab/episode_files/home/collision.json",
@@ -19265,6 +19312,12 @@ mod tests {
                 "lab_episode",
             ),
             ("derived/index/meta.json", "index_manifest"),
+            ("derived/graph/snapshots/old.json", "graph_snapshot"),
+            (
+                "derived/graph/witnesses/old.json",
+                "graph_algorithm_witness",
+            ),
+            ("derived/graph/results/old.json", "graph_algorithm_result"),
         ];
         let assets = manifest["derived"].as_array_mut().ok_or("missing assets")?;
         for (name, kind) in extra {
@@ -19301,10 +19354,11 @@ mod tests {
                 workspace_path: workspace.clone(),
                 backup_path: backup.to_path_buf(),
                 side_path: side_path.clone(),
-                restore_graph_cache: false,
+                restore_graph_cache: true,
                 dry_run,
             })
             .map_err(|e| e.message())?;
+            assert_eq!(report.restored_graph_cache_count, 0);
             assert!(
                 report
                     .degraded
@@ -19477,6 +19531,46 @@ mod tests {
     }
 
     #[test]
+    fn graph_restore_rejects_invalid_lifecycle_before_insert() -> TestResult {
+        let (_tempdir, workspace, database) = fixture().map_err(|e| e.message())?;
+        let db = DbConnection::open_file(&database).map_err(|e| e.to_string())?;
+        let workspace_id = load_workspace(&db, &workspace).map_err(|e| e.message())?.id;
+        let valid = json!({"snapshot": {
+            "id": "gsnap_0000000000000000000000001",
+            "graphType": "memory_links", "snapshotVersion": 1,
+            "schemaVersion": "ee.graph.snapshot.v1", "sourceGeneration": 1,
+            "nodeCount": 1, "edgeCount": 0, "metrics": {},
+            "contentHash": "blake3:graph-cache-fixture",
+            "createdAt": "2022-05-21T10:30:00Z", "expiresAt": null,
+            "status": "stale"
+        }});
+        for (field, bad) in [
+            ("status", json!("unknown")),
+            ("status", JsonValue::Null),
+            ("createdAt", json!("yesterday")),
+            ("expiresAt", json!(123)),
+            ("expiresAt", json!("never")),
+        ] {
+            let mut broken = valid.clone();
+            broken["snapshot"][field] = bad;
+            assert!(restore_graph_snapshot_asset(&db, &workspace_id, &broken).is_err());
+        }
+        assert!(
+            db.list_graph_snapshots(&workspace_id, None, 1)
+                .map_err(|e| e.to_string())?
+                .is_empty()
+        );
+        restore_graph_snapshot_asset(&db, &workspace_id, &valid).map_err(|e| e.message())?;
+        let snapshots = db
+            .list_graph_snapshots(&workspace_id, None, 1)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].status, crate::db::GraphSnapshotStatus::Stale);
+        assert_eq!(snapshots[0].expires_at, None);
+        Ok(())
+    }
+
+    #[test]
     fn include_graph_cache_preserves_graph_cache_assets_through_restore() -> TestResult {
         let (tempdir, workspace, database) = fixture().map_err(|error| error.message())?;
         let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
@@ -19488,8 +19582,11 @@ mod tests {
             .ok_or_else(|| "missing fixture workspace".to_owned())?
             .id;
         let snapshot_id = "gsnap_0000000000000000000000001";
+        let created_at = "2022-05-21T12:30:00.111+02:00";
+        let recorded_at = "2022-05-21T10:30:01Z";
+        let computed_at = "2022-05-21T10:30:02Z";
         connection
-            .insert_graph_snapshot(
+            .insert_graph_snapshot_at(
                 snapshot_id,
                 &CreateGraphSnapshotInput {
                     workspace_id: workspace_id.clone(),
@@ -19501,28 +19598,36 @@ mod tests {
                     metrics_json: json!({"pagerank": {"mem": 0.5}}).to_string(),
                     content_hash: "blake3:graph-cache-fixture".to_owned(),
                     source_generation: 9,
-                    expires_at: None,
+                    expires_at: Some("2022-05-22T10:30:02Z".to_owned()),
                 },
+                created_at,
+                crate::db::GraphSnapshotStatus::Archived,
             )
             .map_err(|error| error.to_string())?;
         connection
-            .insert_graph_algorithm_witness(&CreateGraphAlgorithmWitnessInput {
-                workspace_id: workspace_id.clone(),
-                snapshot_id: snapshot_id.to_owned(),
-                algorithm: "pagerank".to_owned(),
-                params_json: json!({"alpha": 0.85}).to_string(),
-                witness_json: json!({"pathDecisionHash": "blake3:witness"}).to_string(),
-            })
+            .insert_graph_algorithm_witness_at(
+                &CreateGraphAlgorithmWitnessInput {
+                    workspace_id: workspace_id.clone(),
+                    snapshot_id: snapshot_id.to_owned(),
+                    algorithm: "pagerank".to_owned(),
+                    params_json: json!({"alpha": 0.85}).to_string(),
+                    witness_json: json!({"pathDecisionHash": "blake3:witness"}).to_string(),
+                },
+                recorded_at,
+            )
             .map_err(|error| error.to_string())?;
         connection
-            .upsert_graph_algorithm_result(&CreateGraphAlgorithmResultInput {
-                workspace_id,
-                snapshot_id: snapshot_id.to_owned(),
-                algorithm: "pagerank".to_owned(),
-                params_hash: "blake3:params".to_owned(),
-                result_json: json!({"scores": {"mem": 0.5}}).to_string(),
-                ttl_seconds: 3600,
-            })
+            .upsert_graph_algorithm_result_at(
+                &CreateGraphAlgorithmResultInput {
+                    workspace_id,
+                    snapshot_id: snapshot_id.to_owned(),
+                    algorithm: "pagerank".to_owned(),
+                    params_hash: "blake3:params".to_owned(),
+                    result_json: json!({"scores": {"mem": 0.5}}).to_string(),
+                    ttl_seconds: 3600,
+                },
+                computed_at,
+            )
             .map_err(|error| error.to_string())?;
         drop(connection);
 
@@ -19532,12 +19637,41 @@ mod tests {
             database_path: Some(database),
             output_dir: Some(out),
             label: Some("graph-cache".to_owned()),
-            redaction_level: RedactionLevel::Standard,
+            redaction_level: RedactionLevel::Minimal,
             include_derived: false,
             include_graph_cache: true,
             dry_run: false,
         };
         let created = create_backup(&options).map_err(|e| e.message())?;
+        for redaction_level in [RedactionLevel::Standard, RedactionLevel::Paranoid] {
+            for dry_run in [true, false] {
+                let redacted = create_backup(&BackupCreateOptions {
+                    redaction_level,
+                    dry_run,
+                    include_derived: true,
+                    ..options.clone()
+                })
+                .map_err(|e| e.message())?;
+                assert!(!redacted.include_graph_cache);
+                assert!(
+                    redacted
+                        .derived
+                        .iter()
+                        .all(|a| !a.kind.starts_with("graph_"))
+                );
+                assert!(
+                    redacted
+                        .degraded
+                        .iter()
+                        .any(|entry| entry.code == "graph_cache_identifiers_redacted")
+                );
+                assert!(
+                    !Path::new(&redacted.backup_path)
+                        .join("derived/graph")
+                        .exists()
+                );
+            }
+        }
         let without_graph = create_backup(&BackupCreateOptions {
             include_derived: true,
             include_graph_cache: false,
@@ -19660,6 +19794,15 @@ mod tests {
             )
             .map_err(|error| error.to_string())?;
         ensure_equal(snapshots.len(), 1, "restored graph snapshot count")?;
+        assert_eq!(
+            snapshots[0].status,
+            crate::db::GraphSnapshotStatus::Archived
+        );
+        assert_eq!(snapshots[0].created_at, created_at);
+        assert_eq!(
+            snapshots[0].expires_at.as_deref(),
+            Some("2022-05-22T10:30:02Z")
+        );
         ensure_equal(
             snapshots[0].content_hash.as_str(),
             "blake3:graph-cache-fixture",
@@ -19669,10 +19812,13 @@ mod tests {
             .list_graph_algorithm_witnesses(&restored_workspace_id, snapshot_id, Some("pagerank"))
             .map_err(|error| error.to_string())?;
         ensure_equal(witnesses.len(), 1, "restored witness count")?;
+        assert_eq!(witnesses[0].recorded_at, recorded_at);
         let results = restored_connection
             .list_graph_algorithm_results(&restored_workspace_id, snapshot_id, Some("pagerank"))
             .map_err(|error| error.to_string())?;
         ensure_equal(results.len(), 1, "restored result count")?;
+        assert_eq!(results[0].computed_at, computed_at);
+        assert_eq!(results[0].ttl_seconds, 3600);
 
         let skip_side_path = tempdir.path().join("restore-graph-cache-skip-side-path");
         let skipped = restore_backup_to_side_path(&BackupRestoreOptions {

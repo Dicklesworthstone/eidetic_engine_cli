@@ -45683,11 +45683,25 @@ pub struct CreateGraphAlgorithmResultInput {
 impl DbConnection {
     /// Insert a new graph snapshot.
     pub fn insert_graph_snapshot(&self, id: &str, input: &CreateGraphSnapshotInput) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
+        self.insert_graph_snapshot_at(
+            id,
+            input,
+            &Utc::now().to_rfc3339(),
+            GraphSnapshotStatus::Valid,
+        )
+    }
 
+    /// Restore the recorded age and lifecycle state in the original insert.
+    pub(crate) fn insert_graph_snapshot_at(
+        &self,
+        id: &str,
+        input: &CreateGraphSnapshotInput,
+        created_at: &str,
+        status: GraphSnapshotStatus,
+    ) -> Result<()> {
         self.execute_for(
             DbOperation::Execute,
-            "INSERT INTO graph_snapshots (id, workspace_id, snapshot_version, schema_version, graph_type, node_count, edge_count, metrics_json, content_hash, source_generation, created_at, expires_at, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'valid')",
+            "INSERT INTO graph_snapshots (id, workspace_id, snapshot_version, schema_version, graph_type, node_count, edge_count, metrics_json, content_hash, source_generation, created_at, expires_at, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             &[
                 Value::Text(id.to_string()),
                 Value::Text(input.workspace_id.clone()),
@@ -45699,8 +45713,9 @@ impl DbConnection {
                 Value::Text(input.metrics_json.clone()),
                 Value::Text(input.content_hash.clone()),
                 Value::from_u64_clamped(u64::from(input.source_generation)),
-                Value::Text(now),
+                Value::Text(created_at.to_owned()),
                 input.expires_at.as_ref().map_or(Value::Null, |t| Value::Text(t.clone())),
+                Value::Text(status.as_str().to_owned()),
             ],
         )?;
 
@@ -46104,8 +46119,14 @@ impl DbConnection {
         &self,
         input: &CreateGraphAlgorithmWitnessInput,
     ) -> Result<()> {
-        let recorded_at = Utc::now().to_rfc3339();
+        self.insert_graph_algorithm_witness_at(input, &Utc::now().to_rfc3339())
+    }
 
+    pub(crate) fn insert_graph_algorithm_witness_at(
+        &self,
+        input: &CreateGraphAlgorithmWitnessInput,
+        recorded_at: &str,
+    ) -> Result<()> {
         self.execute_for(
             DbOperation::Execute,
             "INSERT INTO graph_algorithm_witnesses (workspace_id, snapshot_id, algorithm, params_json, witness_json, recorded_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -46115,7 +46136,7 @@ impl DbConnection {
                 Value::Text(input.algorithm.clone()),
                 Value::Text(input.params_json.clone()),
                 Value::Text(input.witness_json.clone()),
-                Value::Text(recorded_at),
+                Value::Text(recorded_at.to_owned()),
             ],
         )?;
 
@@ -46208,7 +46229,15 @@ impl DbConnection {
         &self,
         input: &CreateGraphAlgorithmResultInput,
     ) -> Result<()> {
-        let computed_at = Utc::now().to_rfc3339();
+        self.upsert_graph_algorithm_result_at(input, &Utc::now().to_rfc3339())
+    }
+
+    /// Recovery must not restart the TTL on a cached result.
+    pub(crate) fn upsert_graph_algorithm_result_at(
+        &self,
+        input: &CreateGraphAlgorithmResultInput,
+        computed_at: &str,
+    ) -> Result<()> {
         let ttl_seconds =
             sqlite_u64_value("graph algorithm result ttl_seconds", input.ttl_seconds)?;
 
@@ -46221,7 +46250,7 @@ impl DbConnection {
                 Value::Text(input.algorithm.clone()),
                 Value::Text(input.params_hash.clone()),
                 Value::Text(input.result_json.clone()),
-                Value::Text(computed_at),
+                Value::Text(computed_at.to_owned()),
                 ttl_seconds,
             ],
         )?;

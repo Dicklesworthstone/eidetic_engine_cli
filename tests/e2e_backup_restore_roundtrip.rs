@@ -4596,6 +4596,100 @@ impl KindRoundTrip {
     }
 }
 
+#[cfg(feature = "graph")]
+#[test]
+fn backup_restore_preserves_graph_history_only_for_matching_memory_ids() -> TestResult {
+    use ee::db::GraphSnapshotStatus;
+
+    let world = KindRoundTrip::new("ee-graph-history-")?;
+    let ws = world.ws();
+    let remember = |text: &str| -> Result<String, String> {
+        let response = run_ee(&[
+            "remember",
+            text,
+            "--level",
+            "semantic",
+            "--kind",
+            "fact",
+            "--workspace",
+            &ws,
+            "--json",
+        ])?;
+        Ok(json_str(&response, "/data/memory_id", "remember")?.to_owned())
+    };
+    let first = remember("Review the birch checklist before deployment")?;
+    let second = remember("Record the hyacinth checklist after the release")?;
+    run_ee(&[
+        "--workspace",
+        &ws,
+        "--json",
+        "link",
+        &first,
+        &second,
+        "--relation",
+        "supports",
+    ])?;
+    for _ in 0..2 {
+        run_ee(&["--workspace", &ws, "--json", "graph", "snapshot", "refresh"])?;
+    }
+
+    let history = |db: DbConnection, path: &Path| -> Result<_, String> {
+        let id = workspace_id_from_db(&db, path)?;
+        let rows = db
+            .list_graph_snapshots(&id, Some(GraphSnapshotType::MemoryLinks), 10)
+            .map_err(|e| e.to_string())?;
+        let mut result = Vec::new();
+        for row in rows {
+            let metrics: JsonValue =
+                serde_json::from_str(&row.metrics_json).map_err(|e| e.to_string())?;
+            let nodes = metrics["nodes"].as_array().ok_or("missing graph nodes")?;
+            for memory_id in [&first, &second] {
+                ensure(
+                    nodes
+                        .iter()
+                        .any(|node| node["memoryId"] == memory_id.as_str()),
+                    format!("missing memory {memory_id} in graph {}", row.id),
+                )?;
+            }
+            result.push((row.status, row.id, row.created_at, row.content_hash));
+        }
+        Ok(result)
+    };
+    let source = history(world.source_db()?, &world.workspace)?;
+    ensure_equal(&source.len(), &2, "source graph history")?;
+    ensure_equal(&source[0].0, &GraphSnapshotStatus::Valid, "latest graph")?;
+    ensure_equal(&source[1].0, &GraphSnapshotStatus::Archived, "older graph")?;
+    world.backup_minimal_and_restore()?;
+    ensure_equal(
+        &history(world.restored_db()?, &world.side_path)?,
+        &source,
+        "restored graph history",
+    )?;
+
+    // Graph files are normally written even without --include-derived.
+    let standard = run_ee(&[
+        "backup",
+        "create",
+        "--workspace",
+        &ws,
+        "--redaction",
+        "standard",
+        "--json",
+    ])?;
+    ensure_equal(
+        &standard
+            .pointer("/data/graphCache/included")
+            .and_then(JsonValue::as_bool),
+        &Some(false),
+        "standard graph cache inclusion",
+    )?;
+    let backup = json_str(&standard, "/data/backupPath", "backup create")?;
+    ensure(
+        !Path::new(backup).join("derived/graph").exists(),
+        "standard backup kept graph files with source memory IDs",
+    )
+}
+
 /// bd-1n0np.23.2: sentinel specs survive backup -> restore unchanged, every
 /// field of every spec, including the memory each belongs to.
 #[test]
