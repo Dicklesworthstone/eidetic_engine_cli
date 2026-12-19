@@ -850,12 +850,13 @@ where
         return Ok(Some(result));
     }
 
-    let result =
-        load_cached_algorithm_result(spec, params_hash, stale_persistent_eviction_emitted)?;
-    if let Some(result) = &result {
-        store_in_memory_algorithm_result(cache_key, result, spec.ttl_seconds);
-    }
-    Ok(result)
+    let Some((result, expires_at)) =
+        load_cached_algorithm_result(spec, params_hash, stale_persistent_eviction_emitted)?
+    else {
+        return Ok(None);
+    };
+    store_in_memory_algorithm_result(cache_key, &result, expires_at);
+    Ok(Some(result))
 }
 
 fn store_cached_algorithm_result_with_memory<R>(
@@ -868,10 +869,13 @@ fn store_cached_algorithm_result_with_memory<R>(
 where
     R: Clone + Send + Serialize + Sync + 'static,
 {
+    let expires_at = Instant::now().checked_add(Duration::from_secs(spec.ttl_seconds));
     if persistent_cache_is_writable(spec) {
         store_cached_algorithm_result(spec, params_hash, result, compute_elapsed_ms)?;
     }
-    store_in_memory_algorithm_result(cache_key, result, spec.ttl_seconds);
+    if let Some(expires_at) = expires_at {
+        store_in_memory_algorithm_result(cache_key, result, expires_at);
+    }
     Ok(())
 }
 
@@ -923,13 +927,12 @@ where
         .map(|result| (*result).clone())
 }
 
-fn store_in_memory_algorithm_result<R>(cache_key: &str, result: &R, ttl_seconds: u64)
+fn store_in_memory_algorithm_result<R>(cache_key: &str, result: &R, expires_at: Instant)
 where
     R: Clone + Send + Sync + 'static,
 {
     static CLEANUP_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-    let expires_at = Instant::now().checked_add(Duration::from_secs(ttl_seconds));
     // bd-1nan9: write lock; this path mutates (inserts the fresh
     // entry and runs the periodic GC). Counterpart to the .read()
     // path in `load_in_memory_algorithm_result`.
@@ -956,7 +959,7 @@ where
         cache_key.to_owned(),
         InMemoryAlgorithmResult {
             result: Arc::new(result.clone()),
-            expires_at,
+            expires_at: Some(expires_at),
         },
     );
 }
@@ -974,7 +977,7 @@ fn load_cached_algorithm_result<R>(
     spec: &AlgorithmResultCacheSpec<'_>,
     params_hash: &str,
     stale_persistent_eviction_emitted: &mut bool,
-) -> GraphResult<Option<R>>
+) -> GraphResult<Option<(R, Instant)>>
 where
     R: DeserializeOwned,
 {
@@ -982,7 +985,10 @@ where
     let Some(row) = row else {
         return Ok(None);
     };
-    if !cached_algorithm_result_is_fresh(&row) {
+    // A restored row may be almost expired. Convert its remaining wall-clock
+    // lifetime to a monotonic deadline before deserialization or lock waits.
+    let observed_at = Instant::now();
+    let Some(remaining) = cached_algorithm_result_remaining(&row, Utc::now()) else {
         if !*stale_persistent_eviction_emitted {
             emit_cache_evict(CacheEvictEvent {
                 reason: CacheEvictReason::TtlExpired,
@@ -999,10 +1005,13 @@ where
             *stale_persistent_eviction_emitted = true;
         }
         return Ok(None);
-    }
-
+    };
+    let lifetime = remaining.min(Duration::from_secs(spec.ttl_seconds));
+    let Some(expires_at) = observed_at.checked_add(lifetime) else {
+        return Ok(None);
+    };
     match serde_json::from_str(&row.result_json) {
-        Ok(result) => Ok(Some(result)),
+        Ok(result) => Ok(Some((result, expires_at))),
         Err(error) => {
             tracing::warn!(
                 target: "ee::graph",
@@ -1142,20 +1151,20 @@ const fn graph_error_audit_severity(error: &GraphError) -> &'static str {
     }
 }
 
-fn cached_algorithm_result_is_fresh(row: &StoredGraphAlgorithmResult) -> bool {
-    let Ok(computed_at) = DateTime::parse_from_rfc3339(&row.computed_at) else {
-        return false;
-    };
-    let Ok(ttl_seconds) = i64::try_from(row.ttl_seconds) else {
-        return true;
-    };
-    let Some(ttl) = chrono::Duration::try_seconds(ttl_seconds) else {
-        return false;
-    };
-    computed_at
-        .with_timezone(&Utc)
-        .checked_add_signed(ttl)
-        .is_some_and(|expires_at| expires_at > Utc::now())
+fn cached_algorithm_result_remaining(
+    row: &StoredGraphAlgorithmResult,
+    now: DateTime<Utc>,
+) -> Option<Duration> {
+    let computed_at = DateTime::parse_from_rfc3339(&row.computed_at)
+        .ok()?
+        .with_timezone(&Utc);
+    if computed_at > now {
+        return None;
+    }
+    let ttl = chrono::Duration::try_seconds(i64::try_from(row.ttl_seconds).ok()?)?;
+    let expires_at = computed_at.checked_add_signed(ttl)?;
+    let remaining = (expires_at - now).to_std().ok()?;
+    (!remaining.is_zero()).then_some(remaining)
 }
 
 pub fn run_with_sampling<R, Exact, Approx>(
@@ -2554,14 +2563,17 @@ mod tests {
             &params,
         ))?;
         connection
-            .upsert_graph_algorithm_result(&CreateGraphAlgorithmResultInput {
-                workspace_id: workspace_id.to_owned(),
-                snapshot_id: snapshot_id.to_owned(),
-                algorithm: "pagerank".to_owned(),
-                params_hash: legacy_hash.clone(),
-                result_json: r#"{"scores":[["mem_legacy",0.75]]}"#.to_owned(),
-                ttl_seconds: 300,
-            })
+            .upsert_graph_algorithm_result_at(
+                &CreateGraphAlgorithmResultInput {
+                    workspace_id: workspace_id.to_owned(),
+                    snapshot_id: snapshot_id.to_owned(),
+                    algorithm: "pagerank".to_owned(),
+                    params_hash: legacy_hash.clone(),
+                    result_json: r#"{"scores":[["mem_legacy",0.75]]}"#.to_owned(),
+                    ttl_seconds: 3600,
+                },
+                &(Utc::now() - chrono::Duration::minutes(50)).to_rfc3339(),
+            )
             .map_err(|error| error.to_string())?;
 
         let spec = AlgorithmResultCacheSpec {
@@ -2571,7 +2583,7 @@ mod tests {
             snapshot_content_hash,
             algorithm: "pagerank",
             params: &params,
-            ttl_seconds: 300,
+            ttl_seconds: 3600,
         };
         let run = graph_result(run_with_result_cache(&spec, || {
             Ok(serde_json::json!({"scores":[["mem_new",0.25]]}))
@@ -2581,6 +2593,23 @@ mod tests {
         assert_ne!(run.params_hash, legacy_hash);
         assert_eq!(run.result["scores"][0][0], "mem_legacy");
 
+        // The persistent hit was already 50 minutes old. Inspect the actual
+        // promoted entry without sleeping or relying on a second DB lookup.
+        let key = format!(
+            "{workspace_id}\0{snapshot_id}\0pagerank\0{}",
+            run.params_hash
+        );
+        let expires_at = IN_MEMORY_ALGORITHM_RESULTS
+            .get()
+            .ok_or("missing algorithm cache")?
+            .read()
+            .map_err(|e| e.to_string())?
+            .get(&key)
+            .and_then(|entry| entry.expires_at)
+            .ok_or("missing promoted deadline")?;
+        let remaining = expires_at.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero() && remaining <= Duration::from_secs(601));
+
         let rows = connection
             .list_graph_algorithm_results(workspace_id, snapshot_id, Some("pagerank"))
             .map_err(|error| error.to_string())?;
@@ -2588,6 +2617,38 @@ mod tests {
         assert_eq!(rows[0].params_hash, legacy_hash);
 
         connection.close().map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn restored_graph_result_lifetime_respects_exact_expiry_and_clock_bounds() -> TestResult {
+        let mut row = StoredGraphAlgorithmResult {
+            workspace_id: "ws".to_owned(),
+            snapshot_id: "snapshot".to_owned(),
+            algorithm: "pagerank".to_owned(),
+            params_hash: "params".to_owned(),
+            result_json: "{}".to_owned(),
+            computed_at: "2022-05-21T12:30:00.125+02:00".to_owned(),
+            ttl_seconds: 1,
+        };
+        let now = DateTime::parse_from_rfc3339("2022-05-21T10:30:01Z")
+            .map_err(|e| e.to_string())?
+            .with_timezone(&Utc);
+        assert_eq!(
+            cached_algorithm_result_remaining(&row, now),
+            Some(Duration::from_millis(125))
+        );
+        for offset in [-1000, 125, 126] {
+            let outside = now + chrono::Duration::milliseconds(offset);
+            assert_eq!(cached_algorithm_result_remaining(&row, outside), None);
+        }
+        for ttl in [0, i64::MAX as u64, u64::MAX] {
+            row.ttl_seconds = ttl;
+            assert_eq!(cached_algorithm_result_remaining(&row, now), None);
+        }
+        row.ttl_seconds = 60;
+        row.computed_at = "unknown".to_owned();
+        assert_eq!(cached_algorithm_result_remaining(&row, now), None);
+        Ok(())
     }
 
     #[test]
@@ -2666,13 +2727,15 @@ mod tests {
                 &params_hash,
                 &mut stale_persistent_eviction_emitted,
             ))
-            .expect("first expired persistent cache lookup should not fail");
+            .expect("first expired persistent cache lookup should not fail")
+            .map(|(result, _)| result);
             second_loaded = graph_result(load_cached_algorithm_result::<serde_json::Value>(
                 &spec,
                 &params_hash,
                 &mut stale_persistent_eviction_emitted,
             ))
-            .expect("second expired persistent cache lookup should not fail");
+            .expect("second expired persistent cache lookup should not fail")
+            .map(|(result, _)| result);
         });
 
         assert_eq!(first_loaded, None);
@@ -2717,7 +2780,7 @@ mod tests {
     #[test]
     fn expired_in_memory_cache_load_returns_none_with_deferred_evict_event() -> TestResult {
         let cache_key = "expired_in_memory_cache_load_returns_none_with_deferred_evict_event";
-        store_in_memory_algorithm_result(cache_key, &123_u64, 0);
+        store_in_memory_algorithm_result(cache_key, &123_u64, Instant::now());
 
         // Read path: returns None, emits NO evict event (deferred).
         let mut loaded = Some(123_u64);
@@ -2742,7 +2805,11 @@ mod tests {
                 "expired_in_memory_cache_load_returns_none_with_deferred_evict_event::sentinel::{sentinel}"
             );
             let events = capture_graph_events(|| {
-                store_in_memory_algorithm_result(&sentinel_key, &0_u64, 600);
+                store_in_memory_algorithm_result(
+                    &sentinel_key,
+                    &0_u64,
+                    Instant::now() + Duration::from_secs(600),
+                );
             });
             for event in events_with_target(&events, CACHE_EVICT_EVENT) {
                 if event.fields.get("reason").map(String::as_str) == Some("ttl_expired") {
