@@ -47,23 +47,23 @@
 # Output (--json): one `ee.release_probe.v1` object on stdout, keyed by the
 # archive SHA-256 and the binary's self-reported gitCommit, with one row per
 # check: id, kind, expected, observed, pass.
-# Live runs include the near-tie pack stage. --output also retains a sibling
+# Live runs and replays require the near-tie pack stage. --output retains a sibling
 # .near-tie directory. Stage both together in a fresh private directory.
 #
 # Exit: 0 every check passed, 1 a check failed, 2 self-test failure,
 #       3 environment error or incomplete verdict (checksum, download, missing
 #       tool, missing model, neural precondition false).
 #
-# The work directory is kept and its path printed on stderr; nothing is
-# deleted by this script.
+# The work directory must be new or empty. It is kept and its path printed
+# on stderr. Use --replay to inspect a previous capture.
 
 set -uo pipefail
 umask 077
 
 SCHEMA="ee.release_probe.v1"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-PACK_STAGE_REQUIRED=0
+SCRIPT_DIR="$(CDPATH='' cd -P -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)" || exit 3
+ROOT="$(CDPATH='' cd -P -- "$SCRIPT_DIR/.." && pwd -P)" || exit 3
+PACK_STAGE_REQUIRED=1
 # Captured before HOME is redirected into the isolated tree.
 OPERATOR_HOME="${HOME:-}"
 
@@ -77,17 +77,61 @@ need() {
 }
 
 sha256_of() {
+    # Hash stdin so a backslash or newline in a parent directory cannot
+    # trigger filename escaping (and a leading backslash on the digest).
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | awk '{print $1}'
+        sha256sum < "$1" | awk '{print $1}'
     else
-        shasum -a 256 "$1" | awk '{print $1}'
+        shasum -a 256 < "$1" | awk '{print $1}'
     fi
 }
 
 # Resolve symlinks in the path itself. On macOS /tmp and /var are symlinks, and
 # ee's store paths disagree with a symlinked workspace root.
 physical_dir() {
-    (cd "$1" && pwd -P)
+    (CDPATH='' cd -P -- "$1" && pwd -P)
+}
+
+prepare_probe_workdir() {
+    # No previous executable, receipts or index may contribute to this run.
+    local root empty
+    root="$(ee_storage_root "$1")" || exit 3
+    mkdir -p "$root" || die_env "cannot create probe work directory"
+    if ! empty="$(find "$root" -prune -type d -empty -print)" || [ "$empty" != "$root" ]; then
+        die_env "probe work directory must be empty; use --replay for prior captures"
+    fi
+    mkdir "$root/capture" "$root/archive" "$root/unpacked" || die_env "cannot create probe directories"
+    printf '%s' "$root"
+}
+
+probe_binary() {
+    # Inspect the whole extraction, including directories and links named
+    # ee. Never select a winner by traversal order or following a link.
+    python3 -IBS - "$1" <<'PY'
+import os
+import stat
+import sys
+
+binary = None
+for root, dirs, files in os.walk(sys.argv[1], onerror=sys.exit):
+    if "ee" not in dirs and "ee" not in files:
+        continue
+    path = os.path.join(root, "ee")
+    entry = os.lstat(path)
+    if binary is not None or not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1 or not entry.st_size:
+        sys.exit("expected exactly one nonempty, unlinked ee executable")
+    binary = path
+if binary is None:
+    sys.exit("no ee executable in archive")
+print(binary)
+PY
+}
+
+check_model_copy() {
+    # Recursive copies can preserve links to the operator's model files.
+    # Check the actual destination before the first model receipt is written.
+    local unusual
+    [ -d "$1" ] && unusual="$(find "$1" ! -type d ! -type f -print)" && [ -z "$unusual" ]
 }
 
 # --------------------------------------------------------------------------
@@ -133,8 +177,8 @@ capture() {
 
 run_probe() {
     local ws="$WORK/workspace"
-    mkdir -p "$ws"
-    ws="$(physical_dir "$ws")"
+    mkdir "$ws" || die_env "cannot create a fresh probe workspace"
+    ws="$(physical_dir "$ws")" || die_env "cannot resolve the probe workspace"
 
     capture version version --json
     capture init init --workspace "$ws" --json
@@ -579,15 +623,21 @@ grade() {
         if [ -f "$CAP/binary.sha256" ]; then
             IFS= read -r binary_sha <"$CAP/binary.sha256" || true
         fi
-        if near_tie="$(python3 "$SCRIPT_DIR/lib/release_pack_determinism.py" grade \
-            --captures "$CAP/near-tie")" && [ -n "$commit" ] && [ -n "$binary_sha" ] &&
-            jq -e --arg commit "$commit" --arg sha "$binary_sha" \
-                '.pass == true and .sourceCommit == $commit and .binarySha256 == $sha' \
-                <<<"$near_tie" >/dev/null; then
+        if ! near_tie="$(python3 "$SCRIPT_DIR/lib/release_pack_determinism.py" grade \
+            --captures "$CAP/near-tie")"; then
+            near_tie="${near_tie:-missing or invalid near-tie captures}"
+        elif ! [[ "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+            near_tie="missing or invalid binary gitCommit for near-tie comparison"
+        elif ! [[ "$binary_sha" =~ ^[0-9a-f]{64}$ ]]; then
+            near_tie="missing or invalid binary digest for near-tie comparison"
+        elif ! jq -e --arg commit "$commit" --arg sha "$binary_sha" \
+                '.sourceCommit == $commit and .binarySha256 == $sha' <<<"$near_tie" >/dev/null; then
+            near_tie="near-tie captures disagree with binary gitCommit or digest"
+        elif jq -e '.pass == true' <<<"$near_tie" >/dev/null; then
             near_tie_ok=true
         fi
         row pack_near_tie_determinism check \
-            "12 live and 12 fixed packs in each mode preserve ordered typed decisions and durable source state" \
+            "12 live and 12 fixed packs per mode preserve decisions and durable state for the same commit and binary" \
             "${near_tie:-<missing pack stage>}" "$near_tie_ok"
     fi
     if [ "$GRADE_PRE_FAIL" -gt 0 ]; then
@@ -642,7 +692,7 @@ print_human() {
 emit() {
     local verdict_obj="$1" verdict
     verdict="$(printf '%s' "$verdict_obj" | jq -r .verdict)"
-    if [ "$verdict" = "pass" ] && { [ "$PACK_STAGE_REQUIRED" = 1 ] || [ -d "$CAP/near-tie" ]; }; then
+    if [ "$verdict" = "pass" ]; then
         # Live generation and staging must accept the exact same inventory.
         # Retain a fresh copy before publishing any local pass receipt.
         python3 -B -I -c '
@@ -740,11 +790,14 @@ mutate() {
 
 self_test() {
     need jq
+    # Only the small, single-check fixtures omit native evidence. The
+    # separate CLI processes below always grade the full native inventory.
+    local PACK_STAGE_REQUIRED=0
     local root failures=0 tmp_base="${TMPDIR:-/tmp}"
     if [[ "$(uname -s 2>/dev/null || true)" == Darwin && "$tmp_base" == /Volumes/* && -d /private/tmp ]]; then
         tmp_base="/private/tmp"
     fi
-    root="$(mktemp -d "${tmp_base}/ee-release-probe-selftest.XXXXXX")"
+    root="$(mktemp -d "${tmp_base}/ee-release-probe-selftest.XXXXXX")" || die_env "cannot create self-test directory"
     printf 'release_binary_probe self-test workdir: %s\n' "$root" >&2
     fixture_ok "$root/_template"
     cp -R "$root/_template" "$root/work"
@@ -781,7 +834,7 @@ self_test() {
     }
     case_dir() {
         case "$1" in
-            empty_world | skeleton_top | no_model_no_fetch | out_bad | rel_cap | target_match | target_mismatch)
+            empty_world | skeleton_top | no_model_no_fetch | rel_cap | target_match | target_mismatch)
                 local d="$root/$1"
                 cp -R "$root/_template" "$d"
                 printf '%s' "$d"
@@ -948,18 +1001,46 @@ sys.exit(0 if probe["inventory"] == NATIVE_INVENTORY
     d="$(case_dir target_mismatch)"; printf 'aarch64-apple-darwin\n' >"$d/expected_target"
     expect "mismatched target triple rejected" "$d" fail "target_triple_matches"
 
-    # --output writes only on pass, never on fail.
-    local out_pass="$root/out-pass.json" out_fail="$root/out-fail.json" rc_out
-    d="$(case_dir out_good)"
+    # Exercise the public replay path on the same input before and after
+    # adding the mandatory pack stage. A missing directory cannot drop a check.
+    local rdir="$root/rel-good" rsha sha_good="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    local out_pass="$rdir/release-probe-aarch64-apple-darwin.json" out_fail="$root/out-fail.json" rc_out
+    mkdir -p "$rdir"
+    printf 'fake archive bytes' >"$rdir/ee-aarch64-apple-darwin.tar.xz"
+    rsha="$(sha256_of "$rdir/ee-aarch64-apple-darwin.tar.xz")"
+    d="$(case_dir rel_cap)"
+    mutate "$d" version ".data.build.targetTriple = \"aarch64-apple-darwin\" | .data.source.gitCommit = \"$sha_good\""
+    printf 'aarch64-apple-darwin\n' >"$d/expected_target"
+    printf '%s\n' "$rsha" >"$d/archive.sha256"
+    printf '%s\n' "$rsha" >"$d/binary.sha256"
+    "$0" --replay "$d" --output "$out_fail" --json >"$root/partial.json" 2>"$root/partial.err"
+    rc_out=$?
+    if [ "$rc_out" -ne 1 ] || [ -e "$out_fail" ] ||
+        ! jq -e '.failed == ["pack_near_tie_determinism"] and (.checks | length == 15)' "$root/partial.json" >/dev/null; then
+        printf '  FAIL  replay without near-tie directory did not fail its pack check\n' >&2
+        failures=$((failures + 1))
+    fi
+    python3 -BI - "$SCRIPT_DIR/lib" "$d" <<'PY' || die_env "cannot prepare native replay fixture"
+import json, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+from emit_proof_capsule import _near_tie_test_captures
+root = pathlib.Path(sys.argv[2])
+data = json.loads((root / "version.json").read_bytes())["data"]
+_near_tie_test_captures(root / "near-tie", {
+    "gitCommit": data["source"]["gitCommit"], "version": data["version"],
+    "targetTriple": data["build"]["targetTriple"], "sha256": (root / "binary.sha256").read_text().strip(),
+})
+PY
     ( "$0" --replay "$d" --output "$out_pass" --json >/dev/null ) 2>/dev/null
     rc_out=$?
-    if [ "$rc_out" -eq 0 ] && [ -s "$out_pass" ] && [ "$(jq -r .verdict "$out_pass")" = "pass" ]; then
+    if [ "$rc_out" -eq 0 ] && [ -s "${out_pass%.json}.near-tie/events.jsonl" ] &&
+        jq -e '.verdict == "pass" and (.checks | length == 15)' "$out_pass" >/dev/null; then
         printf '  ok    %-40s -> exit 0 + file written\n' "--output written on pass" >&2
     else
         printf '  FAIL  %-40s -> exit %s file=%s\n' "--output written on pass" "$rc_out" "$out_pass" >&2
         failures=$((failures + 1))
     fi
-    d="$(case_dir out_bad)"; printf '1\n' >"$d/index_status.exit"
+    printf '1\n' >"$d/index_status.exit"
     ( "$0" --replay "$d" --output "$out_fail" --json >/dev/null ) 2>/dev/null
     rc_out=$?
     if [ "$rc_out" -eq 1 ] && [ ! -e "$out_fail" ]; then
@@ -970,15 +1051,6 @@ sys.exit(0 if probe["inventory"] == NATIVE_INVENTORY
     fi
 
     # --verify-release-dir positive and negative controls.
-    local rdir="$root/rel-good" rsha
-    mkdir -p "$rdir"
-    printf 'fake archive bytes' >"$rdir/ee-aarch64-apple-darwin.tar.xz"
-    rsha="$(sha256_of "$rdir/ee-aarch64-apple-darwin.tar.xz")"
-    d="$(case_dir rel_cap)"
-    mutate "$d" version '.data.build.targetTriple = "aarch64-apple-darwin"'
-    printf 'aarch64-apple-darwin\n' >"$d/expected_target"
-    printf '%s\n' "$rsha" >"$d/archive.sha256"
-    ( "$0" --replay "$d" --output "$rdir/release-probe-aarch64-apple-darwin.json" --json >/dev/null ) 2>/dev/null
     ( "$0" --verify-release-dir "$rdir" ) 2>/dev/null
     rc_out=$?
     if [ "$rc_out" -eq 0 ]; then
@@ -1013,7 +1085,6 @@ sys.exit(0 if probe["inventory"] == NATIVE_INVENTORY
     fi
 
     # --verify-release-dir --proof-capsule positive and negative controls (.76).
-    local sha_good="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     local sha_other="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     local cap_repo="$root/cap_repo"
     mkdir -p "$cap_repo/scripts"
@@ -1194,14 +1265,60 @@ EOF
         printf '  FAIL  %-40s -> exit %s want 3\n' "checksum mismatch refuses" "$rc" >&2
         failures=$((failures + 1))
     fi
-    ( verify_checksum "$blob" "$(sha256_of "$blob")" ) 2>/dev/null
+    local digest observed
+    digest="$(sha256_of "$blob")" || die_env "cannot hash self-test archive"
+    observed="$(verify_checksum "$blob" "$(printf '%s' "$digest" | tr 'a-f' 'A-F')")"
     rc=$?
-    if [ "$rc" -eq 0 ]; then
+    if [ "$rc" -eq 0 ] && [ "$observed" = "$digest" ]; then
         printf '  ok    %-40s -> exit 0\n' "checksum match accepted" >&2
     else
         printf '  FAIL  %-40s -> exit %s want 0\n' "checksum match accepted" "$rc" >&2
         failures=$((failures + 1))
     fi
+
+    local fresh payload nested
+    fresh="$(prepare_probe_workdir "$root/isolated")" || die_env "cannot set up archive controls"
+    mkdir "$fresh/model" || die_env "cannot set up model controls"
+    ln -s "$fresh/model" "$fresh/alias" || die_env "cannot set up linked model"
+    if ! check_model_copy "$fresh/model" || check_model_copy "$fresh/alias"; then
+        printf '  FAIL  model directory link check\n' >&2
+        failures=$((failures + 1))
+    fi
+    ln -s "$blob" "$fresh/model/receipt" || die_env "cannot set up linked receipt"
+    if check_model_copy "$fresh/model"; then
+        printf '  FAIL  linked model entry reached probe\n' >&2
+        failures=$((failures + 1))
+    fi
+    payload="$fresh/unpacked"
+    nested="$payload/"$'nested\nrelease'
+    mkdir "$nested" || die_env "cannot set up payload control"
+    printf 'payload' > "$nested/ee" || die_env "cannot write payload control"
+    if [ "$(probe_binary "$payload")" != "$nested/ee" ]; then
+        printf '  FAIL  nested archive path did not survive selection\n' >&2
+        failures=$((failures + 1))
+    fi
+    if (prepare_probe_workdir "$fresh") >"$root/reuse.out" 2>"$root/reuse.err" ||
+        ! grep -qF 'work directory must be empty' "$root/reuse.err"; then
+        printf '  FAIL  prior work directory reached acquisition\n' >&2
+        failures=$((failures + 1))
+    fi
+    local layout input
+    for layout in missing empty duplicate linked directory hardlink; do
+        input="$root/$layout-payload"
+        mkdir -p "$input/other" || die_env "cannot set up $layout archive"
+        case "$layout" in
+            missing) ;;
+            empty) : >"$input/ee" ;;
+            duplicate) cp "$nested/ee" "$input/ee" && cp "$nested/ee" "$input/other/ee" ;;
+            linked) cp "$nested/ee" "$input/ee" && ln -s ../ee "$input/other/ee" ;;
+            directory) cp "$nested/ee" "$input/ee" && mkdir "$input/other/ee" ;;
+            hardlink) ln "$nested/ee" "$input/ee" ;;
+        esac || die_env "cannot create $layout archive control"
+        if probe_binary "$input" >"$input/path" 2>"$input/error" || [ -s "$input/path" ]; then
+            printf '  FAIL  accepted %s archive\n' "$layout" >&2
+            failures=$((failures + 1))
+        fi
+    done
 
     if [ "$failures" -eq 0 ]; then
         printf 'release_binary_probe self-test: PASS\n' >&2
@@ -1213,13 +1330,14 @@ EOF
 
 verify_checksum() {
     local file="$1" want="$2" got
-    got="$(sha256_of "$file")"
+    got="$(sha256_of "$file")" || die_env "cannot hash $file"
     want="$(printf '%s' "$want" | tr 'A-F' 'a-f')"
     if [ -z "$want" ] || [ "$got" != "$want" ]; then
         printf 'release_binary_probe: checksum mismatch for %s: got %s want %s; refusing to execute it\n' \
             "$file" "$got" "${want:-<none>}" >&2
         exit 3
     fi
+    printf '%s' "$got"
 }
 
 infer_target_from_archive() {
@@ -1421,7 +1539,7 @@ while [ $# -gt 0 ]; do
             ;;
         --json) JSON=1; shift ;;
         --self-test) SELF_TEST=1; shift ;;
-        -h | --help) sed -n '2,48p' "$0"; exit 0 ;;
+        -h | --help) sed -n '2,58p' "$0"; exit 0 ;;
         *) die_env "unknown argument: $1 (see --help)" ;;
     esac
 done
@@ -1434,6 +1552,8 @@ if [ -n "$CANDIDATE_SHA" ] || [ -n "$CANDIDATE_VERSION" ] || [ -n "$DSR_MANIFEST
     [ "$SELF_TEST" = 0 ] && [ -z "$REPLAY" ] && [ -z "$ARCHIVE" ] ||
         die_env "candidate verification cannot be combined with another probe mode"
 fi
+# shellcheck source=scripts/lib/e2e_tmproot.sh
+source "$SCRIPT_DIR/lib/e2e_tmproot.sh" || die_env "cannot load storage isolation"
 [ "$SELF_TEST" = 1 ] && self_test
 
 need jq
@@ -1455,10 +1575,8 @@ need python3
 if [ -z "$WORKDIR" ]; then
     WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/ee-release-probe.XXXXXX")" || die_env "cannot create a work directory"
 fi
-mkdir -p "$WORKDIR" || die_env "cannot create $WORKDIR"
-WORK="$(physical_dir "$WORKDIR")"
+WORK="$(prepare_probe_workdir "$WORKDIR")" || exit 3
 CAP="$WORK/capture"
-mkdir -p "$CAP" "$WORK/archive" "$WORK/unpacked"
 printf 'release_binary_probe workdir: %s\n' "$WORK" >&2
 
 archive_file="$WORK/archive/$(basename "$ARCHIVE")"
@@ -1474,34 +1592,30 @@ case "$ARCHIVE" in
         ;;
     *)
         [ -f "$ARCHIVE" ] || die_env "archive not found: $ARCHIVE"
-        cp "$ARCHIVE" "$archive_file"
+        cp "$ARCHIVE" "$archive_file" || die_env "cannot copy $ARCHIVE"
         if [ -z "$SHA" ]; then
             [ -f "$ARCHIVE.sha256" ] || die_env "no --sha256 given and $ARCHIVE.sha256 does not exist"
             SHA="$(awk '{print $1}' "$ARCHIVE.sha256")"
         fi
         ;;
 esac
-verify_checksum "$archive_file" "$SHA"
-ARCHIVE_SHA="$(sha256_of "$archive_file")"
-printf '%s\n' "$ARCHIVE_SHA" >"$CAP/archive.sha256"
+ARCHIVE_SHA="$(verify_checksum "$archive_file" "$SHA")" || exit 3
+printf '%s\n' "$ARCHIVE_SHA" >"$CAP/archive.sha256" || die_env "cannot record archive digest"
 if [ -z "$EXPECTED_TARGET" ]; then
     EXPECTED_TARGET="$(infer_target_from_archive "$ARCHIVE")"
 fi
 if [ -n "$EXPECTED_TARGET" ]; then
-    printf '%s\n' "$EXPECTED_TARGET" >"$CAP/expected_target"
+    printf '%s\n' "$EXPECTED_TARGET" >"$CAP/expected_target" || die_env "cannot record expected target"
 fi
 
 tar -xf "$archive_file" -C "$WORK/unpacked" || die_env "could not unpack $archive_file"
-EE_BIN="$(command find "$WORK/unpacked" -type f -name ee | head -n 1)"
-[ -n "$EE_BIN" ] || die_env "no 'ee' executable inside $archive_file (Windows archives are not supported)"
-chmod +x "$EE_BIN"
+EE_BIN="$(probe_binary "$WORK/unpacked")" || die_env "invalid ee payload in $archive_file"
+chmod u+x "$EE_BIN" || die_env "cannot make the extracted ee executable"
 binary_sha="$(sha256_of "$EE_BIN")" || die_env "cannot hash unpacked executable"
 printf '%s\n' "$binary_sha" >"$CAP/binary.sha256" || die_env "cannot record unpacked executable digest"
 
 # An inherited database or index path takes precedence over --workspace.
 # Isolate both the CLI and the Python pack probe before the first capture.
-# shellcheck source=scripts/lib/e2e_tmproot.sh
-source "$SCRIPT_DIR/lib/e2e_tmproot.sh" || die_env "cannot load storage isolation"
 ee_isolate_data_dirs "$WORK" || die_env "cannot isolate the release probe"
 export EE_WORKSPACE_REGISTRY="$WORK/workspace-registry.json" EE_NO_COLOR=1
 unset EE_EMBED_MODEL_DIR EE_EMBED_MODEL_FIXTURE_DIR
@@ -1512,16 +1626,17 @@ if [ -z "$MODEL_CACHE" ]; then
 fi
 if [ -d "$MODEL_CACHE/potion-multilingual-128M" ]; then
     # Clone, never link: the probe must not be able to mutate the operator's cache.
-    cp -Rc "$MODEL_CACHE/potion-multilingual-128M" "$XDG_DATA_HOME/ee/models/" 2>/dev/null ||
-        cp -R --reflink=auto "$MODEL_CACHE/potion-multilingual-128M" "$XDG_DATA_HOME/ee/models/" 2>/dev/null ||
-        cp -R "$MODEL_CACHE/potion-multilingual-128M" "$XDG_DATA_HOME/ee/models/" ||
+    cp -RPc "$MODEL_CACHE/potion-multilingual-128M" "$XDG_DATA_HOME/ee/models/" 2>/dev/null ||
+        cp -RP --reflink=auto "$MODEL_CACHE/potion-multilingual-128M" "$XDG_DATA_HOME/ee/models/" 2>/dev/null ||
+        cp -RP "$MODEL_CACHE/potion-multilingual-128M" "$XDG_DATA_HOME/ee/models/" ||
         die_env "could not clone the model cache from $MODEL_CACHE"
+    check_model_copy "$XDG_DATA_HOME/ee/models/potion-multilingual-128M" ||
+        die_env "expected a private model copy without links or special files"
 else
     printf 'release_binary_probe: no Model2Vec cache at %s; the neural precondition will fail and the verdict will be incomplete\n' \
         "$MODEL_CACHE" >&2
 fi
 
-PACK_STAGE_REQUIRED=1
 run_probe
 grade
 emit "$(verdict_json "$ARCHIVE" "$ARCHIVE_SHA")"
