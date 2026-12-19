@@ -60,7 +60,10 @@ SETUP = {
 }
 ROOTS = {"HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"}
 # end_temp_workspace can restore these even after a fresh child setup.
-SAVED_ROOTS = {name: f"_HARNESS_SAVED_{name}" for name in ROOTS | {"XDG_RUNTIME_DIR", "EE_PROFILE"}}
+SAVED_ROOTS = {
+    name: f"_HARNESS_SAVED_{name}"
+    for name in ROOTS | {"XDG_RUNTIME_DIR", "EE_PROFILE", "EE_L2_PACK_CACHE_DIR"}
+}
 REDIRECTS = {
     "EE_DATABASE_PATH", "EE_INDEX_DIR", "EE_WORKSPACE", "EE_WORKSPACE_REGISTRY", "EE_PROFILE",
     "EE_SHARDS_DIR", "XDG_RUNTIME_DIR", "EE_FLIGHT_RECORDER_DIR",
@@ -928,6 +931,10 @@ def self_test() -> int:
     arm("temporary setup clears the profile", isolation_status(profile + spawn) == "isolated")
     arm("teardown restores a profile override",
         isolation_status(profile + finish + spawn) == "unresolved")
+    cache = harness + setup + "export EE_L2_PACK_CACHE_DIR=/other\n" + temporary
+    arm("temporary setup isolates the pack cache", isolation_status(cache + spawn) == "isolated")
+    arm("teardown restores a pack cache redirect",
+        isolation_status(cache + finish + spawn) == "unresolved")
     reader = 'read_pack() { "$EE_BIN" pack query; }\n'
     capture = 'result="$(read_pack "$query")"\n'
     prepare = source + "prepare() { " + setup.strip() + "; }\n"

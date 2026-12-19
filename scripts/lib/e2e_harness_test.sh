@@ -148,6 +148,7 @@ fi
     export HOME="$orig_home" USERPROFILE="/orig/platform-home"
     export XDG_DATA_HOME="/orig/xdg-data" XDG_RUNTIME_DIR="/orig/xdg-runtime"
     export EE_PROFILE=thorough
+    export EE_L2_PACK_CACHE_DIR="$WORK/parent-cache" EE_L2_PACK_CACHE_BYTES=2048 EE_L2_PACK_CACHE_DISABLE=1
     unset EE_EMBED_DOWNLOAD EE_EMBED_MODEL_DIR
     export EE_EMBED_MODEL_FIXTURE_DIR="$WORK/models"
     ws_isolated=
@@ -156,6 +157,8 @@ fi
     if [ -z "$ws_isolated" ] || [ "$HOME" != "$physical_ws/home" ] || [ "$XDG_DATA_HOME" != "$physical_ws/xdg/data" ] \
         || [ "$XDG_CONFIG_HOME" != "$physical_ws/xdg/config" ] \
         || [ "$XDG_CACHE_HOME" != "$physical_ws/xdg/cache" ] \
+        || [ "${EE_L2_PACK_CACHE_DIR:-}" != "$physical_ws/xdg/cache/ee/pack-l2" ] \
+        || [ -n "${EE_L2_PACK_CACHE_BYTES+set}${EE_L2_PACK_CACHE_DISABLE+set}" ] \
         || [ "$XDG_STATE_HOME" != "$physical_ws/xdg/state" ] \
         || [ "${XDG_RUNTIME_DIR:-}" != "$physical_ws/xdg/run" ] \
         || [ "${USERPROFILE:-}" != "$HOME" ] \
@@ -168,17 +171,20 @@ fi
     if [ "$HOME" != "$orig_home" ] || [ "$XDG_DATA_HOME" != "/orig/xdg-data" ] \
         || [ "${USERPROFILE:-}" != "/orig/platform-home" ] \
         || [ "${EE_PROFILE:-}" != thorough ] \
+        || [ "${EE_L2_PACK_CACHE_DIR:-}" != "$WORK/parent-cache" ] \
+        || [ "${EE_L2_PACK_CACHE_BYTES:-}" != 2048 ] || [ "${EE_L2_PACK_CACHE_DISABLE:-}" != 1 ] \
         || [ "${XDG_RUNTIME_DIR:-}" != "/orig/xdg-runtime" ] \
         || [ -n "${EE_EMBED_MODEL_DIR+set}" ] || [ -n "${EE_EMBED_DOWNLOAD+set}" ]; then
         exit 2
     fi
-    unset USERPROFILE XDG_RUNTIME_DIR EE_PROFILE
+    unset USERPROFILE XDG_RUNTIME_DIR EE_PROFILE EE_L2_PACK_CACHE_DIR EE_L2_PACK_CACHE_BYTES EE_L2_PACK_CACHE_DISABLE
     export EE_EMBED_MODEL_DIR="$WORK/explicit"
     ws_second=
     with_temp_workspace ws_second
     [ -n "$ws_second" ] && [ "${USERPROFILE:-}" -ef "$ws_second/home" ] || exit 3
-    export EE_PROFILE=compact
+    export EE_PROFILE=compact EE_L2_PACK_CACHE_BYTES=1024 EE_L2_PACK_CACHE_DISABLE=0
     end_temp_workspace
+    [ -z "${EE_L2_PACK_CACHE_DIR+set}${EE_L2_PACK_CACHE_BYTES+set}${EE_L2_PACK_CACHE_DISABLE+set}" ] || exit 4
     [ -z "${USERPROFILE+set}${XDG_RUNTIME_DIR+set}${EE_PROFILE+set}" ] && [ "${EE_EMBED_MODEL_DIR:-}" = "$WORK/explicit" ] || exit 4
 )
 if [ "$?" = "0" ]; then

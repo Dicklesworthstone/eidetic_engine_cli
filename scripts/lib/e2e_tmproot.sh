@@ -76,7 +76,8 @@ ee_clear_storage_overrides() {
         EE_DEMO_EVIDENCE_ROOT EE_SHARD_FANOUT_ENABLED EE_SCIENCE_BACKEND_PATH \
         EE_MESH_ENABLED EE_MESH_MODE EE_TAILSCALE_BINARY_OVERRIDE EE_TAILSCALE_PROBE_SOCKET_OVERRIDE \
         EE_ALLOW_TRACKED_STORE EE_REFLECTION_HMAC_KEY_PATH EE_REFLECTION_HMAC_KEY_ID \
-        EE_FLIGHT_RECORDER_DIR EE_AMBIENT_CONTEXT_STATE_DIR EE_L2_PACK_CACHE_DIR; do
+        EE_FLIGHT_RECORDER_DIR EE_AMBIENT_CONTEXT_STATE_DIR \
+        EE_L2_PACK_CACHE_DIR EE_L2_PACK_CACHE_BYTES EE_L2_PACK_CACHE_DISABLE; do
         # On Bash 3.2, unsetting a command-prefix assignment to a function
         # can expose a second, inherited value with the same name.
         unset "$key" || exit 3
@@ -165,7 +166,8 @@ ee_isolate_data_dirs() {
     # entire layout before mkdir can follow one and create files elsewhere.
     for dir in "$home_dir" "$xdg_dir" "$xdg_dir/data" "$xdg_dir/config" \
         "$xdg_dir/cache" "$xdg_dir/state" "$xdg_dir/data/ee" "$xdg_dir/config/ee" \
-        "$xdg_dir/cache/ee" "$xdg_dir/state/ee" "$xdg_dir/run" "$xdg_dir/run/ee"; do
+        "$xdg_dir/cache/ee" "$xdg_dir/cache/ee/pack-l2" "$xdg_dir/state/ee" \
+        "$xdg_dir/run" "$xdg_dir/run/ee"; do
         if [ -L "$dir" ]; then
             printf 'Cannot isolate ee storage through a symbolic link: %s\n' "$dir" >&2
             exit 3
@@ -184,6 +186,9 @@ ee_isolate_data_dirs() {
     export XDG_DATA_HOME="$xdg_dir/data" || exit 3
     export XDG_CONFIG_HOME="$xdg_dir/config" || exit 3
     export XDG_CACHE_HOME="$xdg_dir/cache" || exit 3
+    # The pack cache defaults to shared /dev/shm or the caller's temp
+    # directory, independent of HOME and XDG_CACHE_HOME.
+    export EE_L2_PACK_CACHE_DIR="$xdg_dir/cache/ee/pack-l2" || exit 3
     export XDG_STATE_HOME="$xdg_dir/state" || exit 3
     export XDG_RUNTIME_DIR="$xdg_dir/run" || exit 3
     export EE_EMBED_DOWNLOAD=off || exit 3

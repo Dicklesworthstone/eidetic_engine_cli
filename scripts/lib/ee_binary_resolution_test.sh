@@ -73,6 +73,7 @@ printf 'ok fresh shell isolates storage despite an inherited source guard\n'
     export EE_TAILSCALE_BINARY_OVERRIDE="$SCRATCH_ROOT/parent-bin/tailscale"
     export EE_TAILSCALE_PROBE_SOCKET_OVERRIDE="$SCRATCH_ROOT/parent.sock"
     export EE_FLIGHT_RECORDER_DIR=parent EE_L2_PACK_CACHE_DIR=parent EE_AMBIENT_CONTEXT_STATE_DIR=parent
+    export EE_L2_PACK_CACHE_BYTES=invalid EE_L2_PACK_CACHE_DISABLE=invalid
     export EE_ALLOW_TRACKED_STORE=1 EE_REFLECTION_HMAC_KEY_PATH=parent EE_REFLECTION_HMAC_KEY_ID=parent
     export EE_EMBED_MODEL_FIXTURE_DIR="$SCRATCH_ROOT/models"
     export EE_EMBED_BACKEND=remote EE_EMBED_REMOTE_URL=http://127.0.0.1:1
@@ -85,6 +86,7 @@ printf 'ok fresh shell isolates storage despite an inherited source guard\n'
     ee_isolate_data_dirs "$SCRATCH_ROOT/child"
     assert_eq "$USERPROFILE" "$HOME" "isolate the platform home"
     assert_eq "$XDG_RUNTIME_DIR" "$SCRATCH_ROOT/child/xdg/run" "private runtime root"
+    assert_eq "$EE_L2_PACK_CACHE_DIR" "$XDG_CACHE_HOME/ee/pack-l2" "private pack cache root"
     for dir in "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"; do
         [[ "$dir" == "$SCRATCH_ROOT/child/"* && -d "$dir" ]] || exit 1
     done
@@ -96,7 +98,7 @@ printf 'ok fresh shell isolates storage despite an inherited source guard\n'
         CASS_DATA_DIR CASS_DB_PATH EE_CASS_BINARY CODEX_HOME CLAUDE_CONFIG_DIR \
         GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_OBJECT_DIRECTORY GIT_CONFIG_GLOBAL GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT \
         EE_ALLOW_TRACKED_STORE EE_REFLECTION_HMAC_KEY_PATH EE_REFLECTION_HMAC_KEY_ID \
-        EE_FLIGHT_RECORDER_DIR EE_L2_PACK_CACHE_DIR EE_AMBIENT_CONTEXT_STATE_DIR \
+        EE_FLIGHT_RECORDER_DIR EE_L2_PACK_CACHE_BYTES EE_L2_PACK_CACHE_DISABLE EE_AMBIENT_CONTEXT_STATE_DIR \
         EE_EMBED_BACKEND EE_EMBED_REMOTE_URL EE_EMBED_REMOTE_MODEL \
         EE_EMBED_REMOTE_DIMENSION EE_EMBED_REMOTE_API_KEY EE_EMBED_MODEL_PATH; do
         if [[ -n "${!var+x}" ]]; then
@@ -121,6 +123,7 @@ BASH
     assert_eq "$HOME" "$SCRATCH_ROOT/epic/.home" "overhaul hidden home"
     assert_eq "$XDG_CONFIG_HOME" "$SCRATCH_ROOT/epic/.xdg/config" "overhaul hidden config"
     assert_eq "$XDG_RUNTIME_DIR" "$SCRATCH_ROOT/epic/.xdg/run" "overhaul hidden runtime"
+    assert_eq "$EE_L2_PACK_CACHE_DIR" "$SCRATCH_ROOT/epic/.xdg/cache/ee/pack-l2" "overhaul private pack cache"
 )
 
 # A hook can export an absolute index path. Exercise the same Git calls as
@@ -146,10 +149,12 @@ fi
 
 (
     export HOME="$SCRATCH_ROOT/host" XDG_DATA_HOME="$SCRATCH_ROOT/host-data" EE_EMBED_DOWNLOAD=auto
-    HOME=prefix XDG_DATA_HOME=prefix EE_EMBED_DOWNLOAD=auto ee_isolate_data_dirs "$SCRATCH_ROOT/prefix"
+    HOME=prefix XDG_DATA_HOME=prefix EE_EMBED_DOWNLOAD=auto EE_L2_PACK_CACHE_DIR=prefix \
+        ee_isolate_data_dirs "$SCRATCH_ROOT/prefix"
     assert_eq "$HOME" "$SCRATCH_ROOT/prefix/home" "function assignment cannot restore parent HOME"
     assert_eq "$XDG_DATA_HOME" "$SCRATCH_ROOT/prefix/xdg/data" "function assignment cannot restore parent data"
     assert_eq "$EE_EMBED_DOWNLOAD" off "function assignment cannot restore downloads"
+    assert_eq "$EE_L2_PACK_CACHE_DIR" "$XDG_CACHE_HOME/ee/pack-l2" "function assignment cannot redirect pack cache"
 )
 
 if command -v zsh >/dev/null 2>&1; then
@@ -170,6 +175,7 @@ for var in HOME USERPROFILE XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STA
     EE_DEMO_EVIDENCE_ROOT EE_SHARD_FANOUT_ENABLED EE_SCIENCE_BACKEND_PATH \
     EE_MESH_ENABLED EE_MESH_MODE EE_TAILSCALE_BINARY_OVERRIDE EE_TAILSCALE_PROBE_SOCKET_OVERRIDE \
     CASS_DATA_DIR CASS_DB_PATH EE_CASS_BINARY CODEX_HOME CLAUDE_CONFIG_DIR \
+    EE_L2_PACK_CACHE_DIR EE_L2_PACK_CACHE_BYTES EE_L2_PACK_CACHE_DISABLE \
     GIT_INDEX_FILE XDG_RUNTIME_DIR EE_PROFILE EE_EMBED_BACKEND EE_EMBED_REMOTE_API_KEY EE_EMBED_MODEL_PATH EE_EMBED_DOWNLOAD; do
     rc=0
     (
@@ -181,7 +187,8 @@ for var in HOME USERPROFILE XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STA
     assert_eq "$rc" 3 "refuse read-only $var before a child can inherit it"
 done
 
-for link in root root-dot home xdg xdg/config xdg/data/ee xdg/run xdg/run/ee .home .xdg .xdg/state .xdg/cache/ee .xdg/run; do
+for link in root root-dot home xdg xdg/config xdg/data/ee xdg/cache/ee/pack-l2 xdg/run xdg/run/ee \
+    .home .xdg .xdg/state .xdg/cache/ee .xdg/cache/ee/pack-l2 .xdg/run; do
     case_dir="$(mktemp -d "$SCRATCH_ROOT/isolation.XXXXXX")"
     target="$case_dir/outside"
     workspace="$case_dir/ws"
