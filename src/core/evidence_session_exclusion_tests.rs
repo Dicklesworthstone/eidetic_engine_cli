@@ -676,22 +676,29 @@ fn acceptance_1_similar_sessions_durable_exclusion_survives_restart_reimport_ext
     );
     options.persist_pack = false;
     options.as_of = Some(Utc::now() + chrono::Duration::minutes(1));
-    let read_pack = || -> Result<_, crate::core::context::ContextPackError> {
-        let (response, queries) =
-            crate::db::capture_query_sql_for_test(|| run_context_pack(&options));
+    let read_pack = |pinned: bool| -> Result<_, crate::core::context::ContextPackError> {
+        let (run, queries) = crate::db::capture_query_sql_for_test(|| {
+            run_context_pack_with_performance(&options, "pack")
+        });
+        let run = run?;
+        assert_eq!(
+            run.performance["data"]["dbReads"]["readSnapshot"]["pinned"],
+            pinned
+        );
+        assert!(run.response.data.ledger_pack_id.is_none());
         let batches = queries
             .iter()
             .filter(|sql| sql.contains("FROM evidence_spans e WHERE e.id IN"))
             .count();
-        Ok((response?, batches))
+        Ok((run.response, batches))
     };
-    let (pinned, pinned_batches) = read_pack()?;
+    let (pinned, pinned_batches) = read_pack(true)?;
     {
         use std::io::Write;
         let mut config = fs::File::create_new(workspace.join(".ee/config.toml"))?;
         config.write_all(b"[storage.read_pool]\npin_snapshot = false\n")?;
     }
-    let (unpinned, unpinned_batches) = read_pack()?;
+    let (unpinned, unpinned_batches) = read_pack(false)?;
     assert_eq!((pinned_batches, unpinned_batches), (1, 2));
     assert!(pinned.data.pack.hash.is_some());
     assert_eq!(pinned.data.pack.hash, unpinned.data.pack.hash);

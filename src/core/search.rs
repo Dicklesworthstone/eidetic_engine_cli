@@ -12870,22 +12870,18 @@ async fn run_search_inner_with_performance(
                 read_connection,
                 pinned_evidence.as_ref(),
             );
-            // A transaction opened here ends before pack assembly. Only
-            // transfer rows if we borrowed the pack caller's existing pin.
-            if let Some(mut rows) = pinned_evidence
-                && !rows.is_empty()
-                && let SearchSelection::Candidates(Some(outputs)) = &mut selection
-                && let Some(destination) = outputs.evidence.as_deref_mut()
-                && source_snapshot
-                    .as_ref()
-                    .is_some_and(|pin| !pin.owns_transaction())
-            {
-                for hit in &raw_hits {
-                    if let Some((id, row)) = rows.remove_entry(&hit.doc_id) {
-                        destination.insert(id, row);
-                    }
+            // A transaction opened here ends before pack assembly. Keep
+            // rows through ranking only if we borrowed the caller's pin.
+            let borrowed_pin = source_snapshot
+                .as_ref()
+                .is_some_and(|pin| !pin.owns_transaction());
+            let pack_evidence = match &mut selection {
+                SearchSelection::Candidates(Some(outputs)) if borrowed_pin => {
+                    outputs.evidence.take()
                 }
+                _ => None,
             }
+            .zip(pinned_evidence);
             trace.record_elapsed(
                 "search::evidenceLiveAdmissionVisibility",
                 evidence_visibility_start,
@@ -13015,6 +13011,17 @@ async fn run_search_inner_with_performance(
             trace.record_elapsed("search::qualityScoring", quality_start);
             let truncate_start = Instant::now();
             selection.select(&mut above_floor, effective_limit, &options.query);
+            // The scoring pool can be several times the pack limit. Move
+            // only winners, after visibility, deduplication and the cutoff.
+            if let Some((destination, mut rows)) = pack_evidence
+                && !rows.is_empty()
+            {
+                for hit in &above_floor {
+                    if let Some((id, row)) = rows.remove_entry(&hit.doc_id) {
+                        destination.insert(id, row);
+                    }
+                }
+            }
             trace.record_elapsed("search::truncate", truncate_start);
             let preload_start = Instant::now();
             preload_returned_search_memories(
@@ -30988,6 +30995,49 @@ mod tests {
                 assert_eq!(admitted[0].doc_id, evidence_id);
                 assert_eq!(admitted[0].metadata, visible[0].metadata);
             }
+            // Both documents match "visibility canary". The complete memory
+            // match wins the single slot. A why-not probe must still see the
+            // admitted runner-up, but pack must not inherit its source body.
+            let cutoff_options = SearchOptions {
+                query: safe_phrase.to_owned(),
+                limit: 1,
+                source_mode: SearchSourceMode::LexicalOnly,
+                strict_source_mode: true,
+                no_global: true,
+                ..initial_options.clone()
+            };
+            let mut probe = CandidatePoolProbe {
+                target: evidence_id.clone(),
+                cutoff: None,
+                below_floor: None,
+            };
+            let mut transferred = BTreeMap::new();
+            let returned = crate::core::run_cli_future(async {
+                run_context_search_with_prepared_generation(
+                    &asupersync::Cx::for_testing(),
+                    &cutoff_options,
+                    &reader,
+                    None,
+                    None,
+                    Deterministic::from_seed(0),
+                    None,
+                    None,
+                    Some(PackSearchOutputs {
+                        probe: Some(&mut probe),
+                        evidence: Some(&mut transferred),
+                    }),
+                )
+                .await
+            })
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+            assert_eq!(returned.report.results.len(), 1);
+            assert_eq!(returned.report.results[0].doc_id, memory_id);
+            assert_eq!(
+                probe.cutoff,
+                Some(CandidatePoolCutoff { rank: 2, limit: 1 })
+            );
+            assert!(transferred.is_empty());
             snapshot.finish().map_err(|error| error.to_string())?;
         }
 

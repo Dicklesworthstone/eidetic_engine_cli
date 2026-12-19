@@ -4666,12 +4666,15 @@ pub fn unrelated_context() -> u64 {{
         let request = ContextRequest::new(ContextRequestInput::for_query("release evidence"))
             .map_err(|error| error.to_string())?;
 
-        for (count, present) in [
-            (0_usize, true),
-            (1, true),
-            (32, true),
-            (257, true),
-            (257, false),
+        for (count, present, supplied) in [
+            (0_usize, true, 0),
+            (1, true, 0),
+            (32, true, 0),
+            (257, true, 0),
+            (257, false, 0),
+            (257, true, 129), // exactly one page left
+            (257, true, 257),
+            (257, false, 257), // all supplied rows are unrelated
         ] {
             let mut hits = spans[..count]
                 .iter()
@@ -4717,12 +4720,27 @@ pub fn unrelated_context() -> u64 {{
             connection
                 .begin_read_snapshot()
                 .map_err(|error| error.to_string())?;
+            // Search pays for these reads within the same transaction.
+            // Count only the additional work done by the two pack lanes.
+            let supplied_ids = spans[..supplied]
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>();
+            let rows = connection
+                .get_evidence_spans_with_sessions(&supplied_ids)
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .filter(|row| row.is_search_admitted(&workspace_id))
+                .map(|row| (row.span.id.clone(), row))
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(rows.len(), supplied);
             let (result, queries) = crate::db::capture_query_sql_for_test(|| {
                 let mut degraded = Vec::new();
-                let batch = super::preload_evidence_pack_hits(
+                let batch = super::preload_evidence_pack_hits_with_rows(
                     &connection,
                     workspace,
                     &search,
+                    rows,
                     &mut degraded,
                 );
                 assert_eq!(
@@ -4773,9 +4791,10 @@ pub fn unrelated_context() -> u64 {{
                 .iter()
                 .filter(|sql| sql.contains("FROM evidence_spans e WHERE e.id IN ("))
                 .collect::<Vec<_>>();
+            let missing = if present { count - supplied } else { count };
             assert_eq!(
                 body_reads.len(),
-                count.div_ceil(128),
+                missing.div_ceil(128),
                 "both lanes must share one bind-safe hydration, including all-missing batches: {body_reads:?}"
             );
             assert!(
@@ -4788,7 +4807,7 @@ pub fn unrelated_context() -> u64 {{
                 .iter()
                 .filter(|sql| sql.contains("FROM sessions WHERE id ="))
                 .count();
-            let expected_session_seeks = if present { count.div_ceil(128) } else { 0 };
+            let expected_session_seeks = if present { missing.div_ceil(128) } else { 0 };
             assert_eq!(
                 session_seeks, expected_session_seeks,
                 "shared hydration must seek each chunk's unique session once without fallback point reads: {queries:?}"
