@@ -1469,6 +1469,61 @@ def measured_rows(command, code, payload, err):
     return data["results"]
 
 
+def markdown_explanation(value):
+    """Match pack::escape_markdown_text for the prose outside transcript fences."""
+    # Preserve literal slashes and intraword underscores. Decoding the rendered
+    # text instead would also accept missing escapes that change its meaning.
+    def word(char):
+        return char.isalnum() or char == "_"
+
+    out = []
+    for line in value.split("\n"):
+        prefix, digits = True, False
+        for i, char in enumerate(line):
+            if char == "\r":
+                continue
+            prev = line[i - 1] if i else ""
+            after = line[i + 1:i + 2]
+            escape = (char in "\\`[]" or (char == "!" and after == "[")
+                      or (char == "~" and "~" in (prev, after))
+                      or (char in "*_" and not (word(prev) and word(after))))
+            if prefix:
+                if char == "#" or (after in ("", " ", "\t") and
+                                   (char in "+-" or (digits and char in ".)"))):
+                    escape = True
+                elif char in "-=":
+                    rule = line[i:].partition("\r")[0].replace(" ", "").replace("\t", "")
+                    escape = len(rule) >= (3 if char == "-" else 1) and not rule.strip(char)
+                if "0" <= char <= "9":
+                    digits = True
+                elif char not in " \t\f":
+                    prefix = False
+            if escape:
+                out.append("\\")
+            out.append(char)
+        out.append("\n")
+    return html.escape("".join(out[:-1]), quote=False)
+
+
+def rendered_evidence_start(text):
+    """Locate the single section heading outside the renderer's fenced bodies."""
+    start = fence = None
+    for match in re.finditer(r"^(`{3,})$|^## Evidence$", text, re.MULTILINE):
+        delimiter = match.group(1)
+        if fence is not None:
+            if delimiter == fence:
+                fence = None
+        elif delimiter:
+            fence = delimiter
+        elif start is not None or not text.startswith("\n\n", match.end()):
+            raise Harness("duplicate or malformed rendered evidence heading")
+        else:
+            start = match.end() + 2
+    if fence is not None:
+        raise Harness("unterminated rendered pack fence")
+    return start
+
+
 def check_rendered_evidence(pack, items):
     """Verify the Markdown consumed by agent_consume_pack against the scored CASS items."""
     text, digest = pack.get("text"), pack.get("hash")
@@ -1480,13 +1535,11 @@ def check_rendered_evidence(pack, items):
     # Walk the evidence section in order. A copy in the task, another
     # ranked item or an omission must never stand in for the cited body.
     evidence = [item for item in items if item.get("entityKind") == "evidence_span"]
-    marker = "\n## Evidence\n\n"
-    start = text.find(marker)
-    if (start >= 0) != bool(evidence):
+    offset = rendered_evidence_start(text)
+    if (offset is not None) != bool(evidence):
         raise Harness("rendered evidence section disagrees with the selection")
-    if not evidence:
+    if offset is None:
         return
-    offset = start + len(marker)
     for item in evidence:
         if (item["section"] != "evidence" or item.get("trust") != {
                 "class": "cass_evidence", "subclass": "imported_transcript_excerpt", "posture": "advisory"}):
@@ -1496,18 +1549,16 @@ def check_rendered_evidence(pack, items):
         fence = "`" * max(3, longest + 1)
         body = content if content.endswith("\n") else content + "\n"
         uri = f"cass-session://{item['sessionId']}#L{item['startLine']}-{item['endLine']}"
-        # The authored tasks need HTML escaping in explanations (AsRef<str>).
         # Fenced transcript bytes, including embedded backticks, stay literal.
         block = (f"### {item['rank']}. {item['evidenceSpanId']} ({item.get('estimatedTokens')} tokens)\n\n"
                  f"{fence}\n{body}{fence}\n\n"
-                 f"**Why:** {html.escape(item['why'], quote=False)}\n\n"
+                 f"**Why:** {markdown_explanation(item['why'])}\n\n"
                  "**Trust:** `cass_evidence` / `advisory`\n\n"
                  f"**Provenance:**\n- `{uri}` (cass-session)\n\n")
         if not text.startswith(block, offset):
             raise Harness("rendered evidence differs from its ranked selection")
         offset += len(block)
-    if (not text.startswith(("## Omitted\n", "## Peripheral Index\n", "## Degradations\n", "---\n"), offset)
-            or text.find(marker, offset - 1) >= 0):
+    if not text.startswith(("## Omitted\n", "## Peripheral Index\n", "## Degradations\n", "---\n"), offset):
         raise Harness("unexpected content after rendered evidence")
 
 
@@ -4460,9 +4511,26 @@ def self_test(ee=None, keep=False):
 
         arm("measure rendered passage with fenced text and escaped explanation",
             measure_rendered(markdown, rendered) == [rendered])
+        punctuated = dict(rendered, why=r"matched '[v] `cargo` C:\path ![x] foo_bar *ok* ~~old~~ & <new>'")
+        explanation = r"matched '\[v\] \`cargo\` C:\\path \!\[x\] foo_bar \*ok\* \~\~old\~\~ &amp; &lt;new&gt;'"
+        escaped = markdown.replace("compare &lt;versions&gt;", explanation)
+        arm("measure Markdown punctuation in the matched task",
+            measure_rendered(escaped, punctuated) == [punctuated])
+        arm("escape headings, lists and rules in multiline explanations",
+            markdown_explanation("# title\r\n1. test\n 2) item\n+ add\n---\n===\n-end") ==
+            "\\# title\n1\\. test\n 2\\) item\n\\+ add\n\\---\n\\===\n-end")
+        quoted = "````\n## Evidence\n\n```\n````\n\n"
+        arm("ignore quoted evidence headings in an earlier fenced body",
+            measure_rendered(markdown.replace("## Evidence", quoted + "## Evidence"), rendered) == [rendered])
         for label, text, item in (
             ("missing", None, rendered),
             ("passage echoed outside the section", passage + markdown.replace("literal", "changed"), rendered),
+            ("missing Markdown escape", escaped.replace(r"\[v", "[v"), punctuated),
+            ("spurious Markdown escape", escaped.replace("foo_bar", r"foo\_bar"), punctuated),
+            ("heading only inside code", markdown.replace("## Evidence", "`````\n## Evidence")
+             .replace("---\n", "---\n`````\n"), rendered),
+            ("malformed second heading", markdown.replace("---\n", "---\n## Evidence\nchanged\n"), rendered),
+            ("unclosed fence", markdown.replace("---\n", "---\n```\n"), rendered),
             ("short fence", markdown.replace("````", "```"), rendered),
             ("rank", markdown.replace("1. ev_a", "2. ev_a"), rendered),
             ("identity", markdown.replace("ev_a", "ev_b"), rendered),
