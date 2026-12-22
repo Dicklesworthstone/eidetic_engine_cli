@@ -138,6 +138,12 @@ ee outcome trace <memory-id> --workspace . --json
 | You need a safe handoff | `ee handoff create --workspace . --out <capsule.json> --json` |
 | You need a support artifact | `ee support bundle --out <dir> --workspace . --json` |
 
+### Companion skill
+
+The [eidetic-engine-cli skill](https://jeffreys-skills.md/skills/eidetic-engine-cli?utm_source=github&utm_campaign=eidetic_engine_cli) on Jeffrey's Skills.md teaches Claude Code, Codex and other coding
+agents to get context before a task, save rules and search earlier memory with ee.
+It needs a paid subscription; ee works without it.
+
 ---
 
 ## Quick Example
